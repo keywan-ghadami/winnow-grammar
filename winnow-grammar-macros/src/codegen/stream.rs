@@ -45,7 +45,7 @@ impl Codegen<'_> {
             .collect();
         let names: Vec<&syn::Ident> = rule.params.iter().map(|p| &p.name).collect();
         let rt_error = self.rt_error();
-        let emits_bound = self.emits_bound();
+        let emits_bound = self.path_emits_bound(path);
         let end_def = |end_fn: &syn::Ident, ws: &syn::Ident| {
             quote_spanned! {span=>
                 #[allow(dead_code, non_snake_case)]
@@ -543,7 +543,8 @@ impl Codegen<'_> {
         let p_typed = typed(&params);
         let (input_ty, rt_error, state_bound) =
             (self.input_ty(), self.rt_error(), self.state_bound());
-        let emits_bound = self.emits_bound();
+        let emits_bound = self.path_emits_bound(path);
+        *self.current_rule.borrow_mut() = level.rule.clone();
         helpers.extend(quote_spanned! {span=>
             #[allow(dead_code, non_snake_case, unused_variables, unused_mut, clippy::let_unit_value)]
             fn #prefix_fn<'a, __WgC: ::winnow_grammar::Ctx<State: ::std::fmt::Debug + Clone #state_bound> #emits_bound, __WgEr: #rt_error>(
@@ -616,7 +617,8 @@ impl Codegen<'_> {
         let s_typed = typed(&s_in);
         let (input_ty, rt_error, state_bound) =
             (self.input_ty(), self.rt_error(), self.state_bound());
-        let emits_bound = self.emits_bound();
+        let emits_bound = self.path_emits_bound(path);
+        *self.current_rule.borrow_mut() = level.rule.clone();
         helpers.extend(quote_spanned! {span=>
             #[allow(dead_code, non_snake_case, unused_variables, unused_mut, clippy::let_unit_value)]
             fn #suffix_fn<'a, __WgC: ::winnow_grammar::Ctx<State: ::std::fmt::Debug + Clone #state_bound> #emits_bound, __WgEr: #rt_error>(
@@ -671,7 +673,10 @@ impl Codegen<'_> {
         let input_ty = self.input_ty();
         let rt_error = self.rt_error();
         let state_bound = self.state_bound();
-        let emits_bound = self.emits_bound();
+        let emits_bound = {
+            let items = self.rule_emit_items(stream_rule);
+            quote! { #(+ ::winnow_grammar::Emits<#items>)* }
+        };
         let item_ret = &item_rule.return_type;
         let item_inner = self.inner_name(&item_rule.name.to_string(), self.edge_copy());
         let item_fn = self.step_name(format!("__stream_{}_item", stream_rule));

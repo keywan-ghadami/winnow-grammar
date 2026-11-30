@@ -102,6 +102,21 @@ grammar! {
     }
 }
 
+grammar! {
+    grammar Two {
+        // Two `each` rules of different item types share the whitespace and
+        // `sep`; only what lies below an emit takes the emitter's items, so
+        // both compile, and each emits its own.
+        #[stream(each)]
+        pub words -> usize = n:fold(word, || 0usize, |n: usize, _w: &str| n + 1) -> { n }
+        #[stream(each)]
+        pub nums -> usize = n:fold(num, || 0usize, |n: usize, _v: i64| n + 1) -> { n }
+        word -> &'a str = w:raw_ident sep -> { _state.emit(w); w }
+        num -> i64 = v:i64 sep -> { v }
+        sep -> () = ";" -> { }
+    }
+}
+
 /// At most `step` bytes a read; counts what it handed out.
 struct Trickle<'d, 'c> {
     data: &'d [u8],
@@ -386,4 +401,24 @@ fn an_emit_through_the_context_itself_in_an_each_parse_panics() {
         SMALL,
         |_: &String| ControlFlow::<usize>::Continue(()),
     );
+}
+
+/// Two `#[stream(each)]` rules of different item types in one grammar: the
+/// rules both reach take neither's items, so each entry parses and emits.
+#[test]
+fn two_each_rules_of_different_item_types_share_their_rules() {
+    let mut words = Vec::new();
+    let r = Two::parse_words_str_each("a; b;", &mut ctx(Diagnose::Replay), |w: &&str| {
+        words.push(w.to_string());
+        ControlFlow::<usize>::Continue(())
+    });
+    assert_eq!(r.unwrap(), ControlFlow::Continue(2));
+    assert_eq!(words, ["a", "a", "b", "b"]);
+    let mut nums = Vec::new();
+    let r = Two::parse_nums_str_each("1; 2;", &mut ctx(Diagnose::Replay), |v: &i64| {
+        nums.push(*v);
+        ControlFlow::<usize>::Continue(())
+    });
+    assert_eq!(r.unwrap(), ControlFlow::Continue(2));
+    assert_eq!(nums, [1, 2]);
 }

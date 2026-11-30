@@ -41,8 +41,12 @@ impl<C: Ctx + ?Sized> Act<'_, C> {
 An action calls `_state.emit(value)`. In a grammar with a `#[stream(each)]`
 rule `_state` is `&mut Act(&mut input.state)`: it reads and changes the
 context as `&mut ParseContext` did, through `Deref`, and its `emit` goes to
-the input's context `C`. Every rule's context parameter is bound by the
-items of the grammar's `each` rules, `__WgC: Emits<Item<'a>>`. `T` is the
+the input's context `C`. A rule's context parameter is bound by the items
+of the `each` rules that reach it, `__WgC: Emits<Item<'a>>`, where an action
+that names `emit` lies at or below it (the rules in between pass their
+context on); a rule no emit lies below takes nothing, so two `each` rules of
+different item types share the whitespace and their tokens. A rule both
+reach that emits cannot take both types, and does not compile. `T` is the
 fold's item type **with its lifetimes**: an emitted item may view the input
 as an item does. `each` keeps its signature,
 `impl for<'a> FnMut(&Item<'a>) -> ControlFlow<B>`; an emitted value is shown
