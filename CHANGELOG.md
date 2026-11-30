@@ -5,6 +5,26 @@
 
 ### Added
 
+- **An emitted item views its input (ADR 28, revised).** The emit sink is
+  typed by the items of `each` with their lifetimes: an action's
+  `_state.emit(item)` may hand over an item that borrows the input
+  (`&'a str`) - from a reader's buffer for the turn, or from the input in
+  memory - with no copy and no count (Nikaia #2834; ADR-stream-buffers-v1
+  D2). In a grammar with a `#[stream(each)]` rule `_state` is a
+  `winnow_grammar::Act` (a `Deref` to the `ParseContext`) and every rule is
+  bound `__WgC: Emits<Item<'a>>`; each step of an `_each` entry parses with
+  a sink of its own (`Emitting`) and hands it to `each` where the step is
+  taken. An emit of another type no longer panics: it does not compile. The
+  `TypeId`-checked `EmitSink` and the rewrite of the item type to `'static`
+  are gone, and with them the driver's discards. An emit through the
+  context itself during an `_each` parse panics (it would be lost).
+  `parse_<rule>_reader_each_held` hands `each` beside every item the counted
+  buffer of its step (`Option<&rt::BufView>`, under `Counting::Shared`), so
+  that items may leave the thread on one count per buffer. Callgrind, 200 000
+  rows: a `_reader_each` 91.5 M -> 81.9 M Ir, one emitting per item 113.3 M
+  -> 85.7 M, `_str_each` 69.4 M -> 69.2 M, a reader without `each`
+  unchanged.
+
 - **A `#[stream]` reader's pool takes the counting step it is given
   (`Reading::counting`, `rt::Counting`).** Nikaia's ADR-stream-buffers-v1 D5
   names four: `None` (the default) reads into one buffer and reuses it in

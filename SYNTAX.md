@@ -1391,10 +1391,18 @@ emits again, and only what the step that is taken emitted is handed on, so
 `each` sees every value once. `Break` on an emitted value ends the parse
 there, as `Break` on an item does.
 
-* The item type with `'static` for its lifetimes is what is emitted: an item
-  that borrows the input (`&'a str`) can be emitted only as one that borrows
-  nothing (`&'static str`). A value of another type panics.
-* Outside `parse_<rule>_reader_each` - in memory, from `parse_<rule>_reader`,
+* What is emitted is the item type with its lifetimes: an emitted item may
+  view the input as an item does (`&'a str`), for as long - one turn of a
+  reader, the whole parse of an input in memory - with no copy and no count
+  (Nikaia's ADR-stream-buffers-v1 D2). A value of another type does not
+  compile. A grammar whose `#[stream(each)]` rules have different item types
+  cannot emit from a rule both reach.
+* In a grammar with a `#[stream(each)]` rule, `_state` is a
+  `winnow_grammar::Act` over the input's context: it reads and changes the
+  context as `&mut ParseContext` does, and its `emit` reaches the step's
+  sink. An emit through the context itself (`Ctx::cx_mut(&mut input.state)`)
+  panics during an `_each` parse, where it would be lost.
+* Outside the `_each` entries - in memory, from `parse_<rule>_reader`,
   in a rule no stream calls - `emit` does nothing and returns `false`. A
   grammar without `#[stream(each)]` generates the code it generated before.
 * Inside an item an emit is what a write to the state is (*What
@@ -1402,8 +1410,15 @@ there, as `Break` on an item does.
   emitted, once its item is taken. Where a lost branch must not count,
   return the value and emit it from the action of the rule that chose.
 
-`tests/stream_emit_test.rs` checks this; `docs/adr/adr28-emit-sink.md` is the
-record.
+An item that is to leave the parse's thread takes a handle on its buffer:
+`parse_<rule>_reader_each_held` hands `each` beside every item the counted
+buffer of its step (`Option<&rt::BufView>`, `Some` where `reading.counting`
+is `Counting::Shared`), `'static` and `Send`; the items of one buffer may go
+over together on one clone of it, each as a range (`BufView::locate`,
+`BufView::slice`). The buffer is not read into again while a clone lives.
+
+`tests/stream_emit_test.rs` and `tests/stream_each_test.rs` check this;
+`docs/adr/adr28-emit-sink.md` is the record.
 
 ### A broken record: `recover` in the item
 

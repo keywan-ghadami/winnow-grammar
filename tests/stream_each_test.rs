@@ -447,3 +447,69 @@ fn every_counting_step_sees_the_same_items() {
         }
     }
 }
+
+/// A walk whose items leave the parse's thread (Nikaia's
+/// ADR-grammar-typed-read-v2 D7, the rows with a thread): under
+/// `Counting::Shared`, `parse_<rule>_reader_each_held` hands `each` the
+/// counted buffer of the step beside each item, and the items of one buffer
+/// go over together on one count (ADR-stream-buffers-v1 D5, step 4, fused),
+/// as ranges of it - no text copied on the parse's side. A buffer a batch
+/// still holds is not read into again: the stream moves on to another.
+#[test]
+fn a_threaded_walk_sends_items_with_a_handle_on_their_buffer() {
+    use std::sync::mpsc::sync_channel;
+    use winnow_grammar::rt::{BufView, Counting};
+    type Batch = (BufView, Vec<(std::ops::Range<usize>, i64)>);
+    let input = entries(60);
+    let want = items_in_memory(&input);
+    for mode in MODES {
+        for step in STEPS {
+            let (tx, rx) = sync_channel::<Batch>(1);
+            let consumer = std::thread::spawn(move || {
+                let mut got = Vec::new();
+                for (view, items) in rx {
+                    for (r, v) in items {
+                        got.push((String::from_utf8(view.slice(r).to_vec()).unwrap(), v));
+                    }
+                }
+                got
+            });
+            let mut batch: Option<Batch> = None;
+            let r = Docs::parse_doc_reader_each_held(
+                Trickle {
+                    data: input.as_bytes(),
+                    step,
+                    read: &Cell::new(0),
+                },
+                &mut ctx(mode),
+                Reading {
+                    counting: Counting::Shared,
+                    buffers: 8,
+                    ..SMALL
+                },
+                |&(k, v): &(&str, i64), turn: Option<&BufView>| {
+                    let turn = turn.expect("a step under Counting::Shared has its buffer");
+                    if batch
+                        .as_ref()
+                        .is_some_and(|(b, items)| !b.same_buffer(turn) || items.len() == 8)
+                    {
+                        tx.send(batch.take().unwrap()).unwrap();
+                    }
+                    let (view, items) = batch.get_or_insert_with(|| (turn.clone(), Vec::new()));
+                    items.push((
+                        view.locate(k.as_bytes())
+                            .expect("the item views its buffer"),
+                        v,
+                    ));
+                    ControlFlow::<usize>::Continue(())
+                },
+            );
+            if let Some(b) = batch.take() {
+                tx.send(b).unwrap();
+            }
+            drop(tx);
+            assert!(r.is_ok(), "{mode:?} step {step}: {r:?}");
+            assert_eq!(consumer.join().unwrap(), want, "{mode:?} step {step}");
+        }
+    }
+}

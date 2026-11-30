@@ -45,10 +45,11 @@ impl Codegen<'_> {
             .collect();
         let names: Vec<&syn::Ident> = rule.params.iter().map(|p| &p.name).collect();
         let rt_error = self.rt_error();
+        let emits_bound = self.emits_bound();
         let end_def = |end_fn: &syn::Ident, ws: &syn::Ident| {
             quote_spanned! {span=>
                 #[allow(dead_code, non_snake_case)]
-                fn #end_fn<'a, __WgC: ::winnow_grammar::Ctx<State: ::std::fmt::Debug + Clone #state_bound>, __WgEr: #rt_error>(
+                fn #end_fn<'a, __WgC: ::winnow_grammar::Ctx<State: ::std::fmt::Debug + Clone #state_bound> #emits_bound, __WgEr: #rt_error>(
                     input: &mut #input_ty,
                 ) -> ::winnow::Result<(), ::winnow::error::ErrMode<__WgEr>> {
                     ::winnow_grammar::rt::skip_trivia(#ws, input)
@@ -83,7 +84,7 @@ impl Codegen<'_> {
             self.plain_steps.set(false);
         }
         let finish = |plain: bool| {
-            let call = step_call(&view, &end_fn, &[], plain);
+            let call = step_call(&view, &end_fn, &[], plain, false);
             let keep = step_keep(&kind, &view, &end_fn, &[]);
             quote! { #call, #keep }
         };
@@ -232,7 +233,7 @@ impl Codegen<'_> {
         let each_arg = if each.is_empty() {
             quote! {}
         } else {
-            quote! { each }
+            quote! { move |__i, _| each(__i) }
         };
         quote_spanned! {span=>
             #[doc = #doc]
@@ -266,23 +267,29 @@ impl Codegen<'_> {
         let k = self.edge_k;
         let reach = self.reach;
         let each_fn = format_ident!("parse_{}_reader_each", rule.name, span = span);
+        let held_fn = format_ident!("parse_{}_reader_each_held", rule.name, span = span);
+        let held_doc = format!(
+            " [`parse_{}_reader_each`], showing `each` beside every item the counted\n              buffer of its step, where `reading.counting` is `Counting::Shared`: an\n              `rt::BufView` that keeps the buffer as it is, `'static` and `Send`, so\n              that an item may leave this thread with a handle on its buffer and no\n              copy (Nikaia's ADR-stream-buffers-v1 D7). One count serves every item of\n              the step (`BufView::locate`, `BufView::slice`). `None` under any other\n              step, and for what an action between steps emitted.",
+            rule.name
+        );
         let slice_each_fn = format_ident!("parse_{}_slice_each", rule.name, span = span);
         let slice_doc = slice_doc(&format!("parse_{}_reader_each", rule.name));
+        self.each_body.set(true);
         let body = self.with_plain_calls(false, || {
             self.stream_level(path, 0, view, &mut TokenStream::new(), true)
         });
         let slice_body = self.with_plain_calls(true, || {
             self.stream_level(path, 0, view, &mut TokenStream::new(), true)
         });
+        self.each_body.set(false);
         let item = self.stream_item_type(path);
-        let emitted = emitted_type(&item);
         let whole_each_fn = format_ident!("__wg_{}_whole_each", rule.name, span = span);
         let str_each = self.str_entry(
             rule,
             &whole_each_fn,
             &quote! { ::core::result::Result<::core::ops::ControlFlow<__WgB, #ret>, ::winnow_grammar::ParseError> },
             (params, names),
-            &[quote! { each: impl for<'a> FnMut(&#item) -> ::core::ops::ControlFlow<__WgB>, }],
+            &[quote! { mut each: impl for<'a> FnMut(&#item) -> ::core::ops::ControlFlow<__WgB>, }],
         );
         quote_spanned! {span=>
             /// [`#reader_fn`], showing `each` every item of the fold as
@@ -300,14 +307,27 @@ impl Codegen<'_> {
                 #(#params,)*
                 mut each: impl for<'a> FnMut(&#item) -> ::core::ops::ControlFlow<__WgB>,
             ) -> ::core::result::Result<::core::ops::ControlFlow<__WgB, #ret>, ::winnow_grammar::ParseError> {
+                #held_fn(reader, context, reading, #(#names,)* move |__i, _| each(__i))
+            }
+
+            #[doc = #held_doc]
+            #[allow(dead_code, non_snake_case, unused_mut, unused_variables, clippy::let_unit_value)]
+            #vis fn #held_fn<__WgS: ::std::fmt::Debug + Clone #state_bound, __WgB>(
+                reader: impl ::std::io::Read,
+                context: &mut ::winnow_grammar::ParseContext<__WgS>,
+                reading: ::winnow_grammar::rt::Reading,
+                #(#params,)*
+                mut each: impl for<'a> FnMut(&#item, ::core::option::Option<&::winnow_grammar::rt::BufView>) -> ::core::ops::ControlFlow<__WgB>,
+            ) -> ::core::result::Result<::core::ops::ControlFlow<__WgB, #ret>, ::winnow_grammar::ParseError> {
                 let mut __broken: ::core::option::Option<__WgB> = ::core::option::Option::None;
                 let __again = false;
                 let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, _, __WgS, #reach>::new(
                     reader, context, reading, #k,
                 );
-                // `emit` in an action reaches `each` from here on; dropping
-                // `__stream` closes the sink again (ADR 28).
-                __stream.context().emits.open::<#emitted>();
+                // An emit reaches `each` through `_state` from here on, never
+                // through the context itself; dropping `__stream` clears it
+                // again (ADR 28).
+                __stream.context().emitting = true;
                 let __value = #body;
                 __stream.finish(#finish)?;
                 ::core::result::Result::Ok(::core::ops::ControlFlow::Continue(__value))
@@ -319,7 +339,7 @@ impl Codegen<'_> {
                 checked: bool,
                 context: &mut ::winnow_grammar::ParseContext<__WgS>,
                 #(#params,)*
-                mut each: impl for<'a> FnMut(&#item) -> ::core::ops::ControlFlow<__WgB>,
+                mut each: impl for<'a> FnMut(&#item, ::core::option::Option<&::winnow_grammar::rt::BufView>) -> ::core::ops::ControlFlow<__WgB>,
             ) -> ::core::result::Result<::core::ops::ControlFlow<__WgB, #ret>, ::winnow_grammar::ParseError> {
                 let mut __run = |context: &mut ::winnow_grammar::ParseContext<__WgS>, __again: bool, #(#params),*|
                     -> ::core::result::Result<::core::ops::ControlFlow<__WgB, #ret>, ::winnow_grammar::ParseError>
@@ -328,7 +348,7 @@ impl Codegen<'_> {
                     let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, _, __WgS, #reach, true>::whole(
                         input, checked, context, #k,
                     );
-                    __stream.context().emits.open::<#emitted>();
+                    __stream.context().emitting = true;
                     let __value = #slice_body;
                     __stream.finish(#slice_finish)?;
                     ::core::result::Result::Ok(::core::ops::ControlFlow::Continue(__value))
@@ -344,9 +364,9 @@ impl Codegen<'_> {
                 input: &[u8],
                 context: &mut ::winnow_grammar::ParseContext<__WgS>,
                 #(#params,)*
-                each: impl for<'a> FnMut(&#item) -> ::core::ops::ControlFlow<__WgB>,
+                mut each: impl for<'a> FnMut(&#item) -> ::core::ops::ControlFlow<__WgB>,
             ) -> ::core::result::Result<::core::ops::ControlFlow<__WgB, #ret>, ::winnow_grammar::ParseError> {
-                #whole_each_fn(input, false, context, #(#names,)* each)
+                #whole_each_fn(input, false, context, #(#names,)* move |__i, _| each(__i))
             }
 
             #str_each
@@ -369,14 +389,9 @@ impl Codegen<'_> {
         let v = &rule.variants[0];
         let at = level.at;
         let (prefix, prefix_cut) = self.stream_prefix(path, j, view, helpers);
-        // `_reader_each`: what a step emitted goes to `each` once it matched.
-        let deliver = if each {
-            let item = self.stream_item_type(path);
-            deliver_emits(&emitted_type(&item))
-        } else {
-            TokenStream::new()
-        };
-        let after_prefix = deliver.clone();
+        // `_each`: a prefix and a suffix hand what they emitted to `each`
+        // inside their step (`step_call`), the action right after it returned.
+        let item = self.stream_item_type(path);
 
         // --- The element at `at`: the next rule's level, or the fold.
         let (middle, middle_value) = match path.levels.get(j + 1) {
@@ -399,11 +414,6 @@ impl Codegen<'_> {
             None => quote! {},
         };
         let suffix = self.stream_suffix(path, j, view, helpers, binding.as_ref(), path_param);
-        let after_suffix = if suffix.is_empty() {
-            TokenStream::new()
-        } else {
-            deliver.clone()
-        };
 
         // --- The action, between steps, with the context.
         let ret = &rule.return_type;
@@ -428,17 +438,41 @@ impl Codegen<'_> {
         // The action names `_state` as an action in memory does: the binding
         // is the user's, not the macro's.
         let state = proc_macro2::Ident::new("_state", Span::call_site());
+        // `_each`: the action emits into a sink of its own, typed by the
+        // items, handed to `each` once it returned (ADR 28).
+        let (bind_state, deliver) = if each {
+            let elided = elided_type(&item);
+            (
+                quote_spanned! {span=>
+                    let mut __wg_emitting: ::winnow_grammar::Emitting<_, #elided> = ::winnow_grammar::Emitting {
+                        cx: __stream.context(),
+                        sink: ::winnow_grammar::Sink::new(),
+                    };
+                    let #state = &mut ::winnow_grammar::Act(&mut __wg_emitting);
+                },
+                quote_spanned! {span=>
+                    for __e in __wg_emitting.sink {
+                        if let ::core::ops::ControlFlow::Break(__b) = ::winnow_grammar::rt::stream::see(__again, &mut each, &__e, ::core::option::Option::None) {
+                            return ::core::result::Result::Ok(::core::ops::ControlFlow::Break(__b));
+                        }
+                    }
+                },
+            )
+        } else {
+            (
+                quote_spanned! {span=> let #state = __stream.context(); },
+                TokenStream::new(),
+            )
+        };
         quote_spanned! {span=>
             {
                 #scope_begin
                 #prefix
-                #after_prefix
                 #middle
                 #bind_path
                 #suffix
-                #after_suffix
                 #scope_end
-                let #state = __stream.context();
+                #bind_state
                 let __r: ::winnow::Result<#ret, ::winnow::error::ErrMode<::winnow_grammar::ParseError>> =
                     (|| ::core::result::Result::Ok(#action))();
                 let __level = match __r {
@@ -509,9 +543,10 @@ impl Codegen<'_> {
         let p_typed = typed(&params);
         let (input_ty, rt_error, state_bound) =
             (self.input_ty(), self.rt_error(), self.state_bound());
+        let emits_bound = self.emits_bound();
         helpers.extend(quote_spanned! {span=>
             #[allow(dead_code, non_snake_case, unused_variables, unused_mut, clippy::let_unit_value)]
-            fn #prefix_fn<'a, __WgC: ::winnow_grammar::Ctx<State: ::std::fmt::Debug + Clone #state_bound>, __WgEr: #rt_error>(
+            fn #prefix_fn<'a, __WgC: ::winnow_grammar::Ctx<State: ::std::fmt::Debug + Clone #state_bound> #emits_bound, __WgEr: #rt_error>(
                 #input: &mut #input_ty,
                 #(#p_typed),*
             ) -> ::winnow::Result<((#(#c_types,)*), (#(#a_types,)*)), ::winnow::error::ErrMode<__WgEr>> {
@@ -523,10 +558,19 @@ impl Codegen<'_> {
         });
         let a_names = names(&next_params);
         let rules = path_rules(path, j);
-        let prefix_call = step_call(view, &prefix_fn, &clones(&params), self.plain_calls.get());
+        let prefix_call = step_call(
+            view,
+            &prefix_fn,
+            &clones(&params),
+            self.plain_calls.get(),
+            self.each_body.get(),
+        );
         let prefix_keep = step_keep(&self.stream_kind(), view, &prefix_fn, &clones(&params));
+        let stopped = chunk_stopped(self.each_body.get());
         let prefix = quote_spanned! {span=>
-            let ((#(#c_names,)*), (#(#a_names,)*)) = __stream.chunk(&[#(#rules),*], #prefix_call, #prefix_keep)?;
+            let __wg_chunk = __stream.chunk(&[#(#rules),*], #prefix_call, #prefix_keep);
+            #stopped
+            let ((#(#c_names,)*), (#(#a_names,)*)) = __wg_chunk?;
         };
         (prefix, prefix_cut)
     }
@@ -572,9 +616,10 @@ impl Codegen<'_> {
         let s_typed = typed(&s_in);
         let (input_ty, rt_error, state_bound) =
             (self.input_ty(), self.rt_error(), self.state_bound());
+        let emits_bound = self.emits_bound();
         helpers.extend(quote_spanned! {span=>
             #[allow(dead_code, non_snake_case, unused_variables, unused_mut, clippy::let_unit_value)]
-            fn #suffix_fn<'a, __WgC: ::winnow_grammar::Ctx<State: ::std::fmt::Debug + Clone #state_bound>, __WgEr: #rt_error>(
+            fn #suffix_fn<'a, __WgC: ::winnow_grammar::Ctx<State: ::std::fmt::Debug + Clone #state_bound> #emits_bound, __WgEr: #rt_error>(
                 #input: &mut #input_ty,
                 #(#s_typed),*
             ) -> ::winnow::Result<(#(#r_types,)*), ::winnow::error::ErrMode<__WgEr>> {
@@ -585,10 +630,19 @@ impl Codegen<'_> {
             }
         });
         let rules = path_rules(path, j);
-        let suffix_call = step_call(view, &suffix_fn, &clones(&s_in), self.plain_calls.get());
+        let suffix_call = step_call(
+            view,
+            &suffix_fn,
+            &clones(&s_in),
+            self.plain_calls.get(),
+            self.each_body.get(),
+        );
         let suffix_keep = step_keep(&self.stream_kind(), view, &suffix_fn, &clones(&s_in));
+        let stopped = chunk_stopped(self.each_body.get());
         quote_spanned! {span=>
-            let (#(#r_names,)*) = __stream.chunk(&[#(#rules),*], #suffix_call, #suffix_keep)?;
+            let __wg_chunk = __stream.chunk(&[#(#rules),*], #suffix_call, #suffix_keep);
+            #stopped
+            let (#(#r_names,)*) = __wg_chunk?;
         }
     }
 
@@ -617,6 +671,7 @@ impl Codegen<'_> {
         let input_ty = self.input_ty();
         let rt_error = self.rt_error();
         let state_bound = self.state_bound();
+        let emits_bound = self.emits_bound();
         let item_ret = &item_rule.return_type;
         let item_inner = self.inner_name(&item_rule.name.to_string(), self.edge_copy());
         let item_fn = self.step_name(format!("__stream_{}_item", stream_rule));
@@ -676,7 +731,7 @@ impl Codegen<'_> {
         };
         helpers.extend(quote_spanned! {span=>
             #[allow(dead_code, non_snake_case, unused_variables, unused_mut)]
-            fn #item_fn<'a, __WgC: ::winnow_grammar::Ctx<State: ::std::fmt::Debug + Clone #state_bound>, __WgEr: #rt_error>(
+            fn #item_fn<'a, __WgC: ::winnow_grammar::Ctx<State: ::std::fmt::Debug + Clone #state_bound> #emits_bound, __WgEr: #rt_error>(
                 #input: &mut #input_ty,
                 #sep_param
                 #(#a_names: #a_types),*
@@ -764,8 +819,7 @@ impl Codegen<'_> {
                 __acc = ::core::option::Option::Some(__step(__a, __v));
             }
         };
-        let emitted = each.then(|| emitted_type(&self.stream_item_type(path)));
-        let (tap, stopped) = each_tap(emitted.as_ref());
+        let (tap, stopped) = each_tap(each);
         let (bounds, at_max, short) = fold_bounds(computed.as_deref(), *min, *max);
         let item_keep = item_keep(
             &self.stream_kind(),
@@ -780,7 +834,7 @@ impl Codegen<'_> {
         // tracked copy had one caller and was taken into it. Its fast pass
         // runs with `EdgeEmpty`, so that what the tracked copy reaches is
         // compiled apart from the plain copy (ADR 27 §3, *Per-mode copies*).
-        let plain_item = self.plain_item_call(&item_fn, &sep_arg, &args);
+        let parse_item = self.item_parse(each, &item_fn, &sep_arg, &args);
         quote_spanned! {span=>
             #bounds
             let mut __acc = ::core::option::Option::Some((#init)());
@@ -788,13 +842,7 @@ impl Codegen<'_> {
             let mut __n = 0usize;
             while __stream.items(&[#(#rules),*], &mut __n, #[inline(always)] |input: &mut #held_view, pass: &::winnow_grammar::rt::stream::Pass, __item: usize| {
                 #at_max
-                let __v = #plain_item if pass.diagnose() {
-                    #item_fn::<_, ::winnow_grammar::ParseError>(input, #sep_arg #(#args),*)
-                        .map_err(::winnow_grammar::rt::stream::Fail::from)?
-                } else {
-                    #item_fn::<_, ::winnow_grammar::rt::stream::EdgeEmpty>(input, #sep_arg #(#args),*)
-                        .map_err(::winnow_grammar::rt::stream::Fail::from)?
-                };
+                #parse_item
                 if ::winnow_grammar::rt::stream::commit(input, pass) {
                     #tap
                     #apply
@@ -806,6 +854,41 @@ impl Codegen<'_> {
             #stopped
             #short
             let __path = __acc.take().expect("the accumulator is there");
+        }
+    }
+
+    /// The item step's call of its item function, binding `__v`. Under
+    /// `_each` the item parses with a sink for what its actions emit, typed
+    /// by the items with the window's lifetime, bound as `__wg_sink`; the
+    /// tap hands it to `each` before the item, where the fold takes it
+    /// (ADR 28).
+    fn item_parse(
+        &self,
+        each: bool,
+        item_fn: &syn::Ident,
+        sep_arg: &TokenStream,
+        args: &[TokenStream],
+    ) -> TokenStream {
+        let span = Span::mixed_site();
+        let plain_item = self.plain_item_call(item_fn, sep_arg, args);
+        let parse = quote_spanned! {span=>
+            #plain_item if pass.diagnose() {
+                #item_fn::<_, ::winnow_grammar::ParseError>(input, #sep_arg #(#args),*)
+                    .map_err(::winnow_grammar::rt::stream::Fail::from)?
+            } else {
+                #item_fn::<_, ::winnow_grammar::rt::stream::EdgeEmpty>(input, #sep_arg #(#args),*)
+                    .map_err(::winnow_grammar::rt::stream::Fail::from)?
+            }
+        };
+        if each {
+            quote_spanned! {span=>
+                let (__r, __wg_sink) = ::winnow_grammar::rt::stream::emitting(input, #[inline(always)] |input| {
+                    ::core::result::Result::<_, ::winnow_grammar::rt::stream::Fail>::Ok(#parse)
+                });
+                let __v = __r?;
+            }
+        } else {
+            quote_spanned! {span=> let __v = #parse; }
         }
     }
 
@@ -837,7 +920,7 @@ impl Codegen<'_> {
     }
 
     /// The type of the items of a path's fold: its item rule's.
-    fn stream_item_type(&self, path: &StreamPath) -> syn::Type {
+    pub fn stream_item_type(&self, path: &StreamPath) -> syn::Type {
         let level = path.levels.last().expect("a path has a level");
         let ModelPattern::Fold { pattern, .. } =
             &self.rule(&level.rule).variants[0].pattern[level.at]
@@ -940,7 +1023,13 @@ fn slice_doc(reader: &str) -> String {
 
 /// The closure `Stream::chunk` runs a step function `f` with: in the
 /// diagnosing pass with `ParseError`, otherwise with `EmptyError`.
-fn step_call(view: &TokenStream, f: &syn::Ident, args: &[TokenStream], plain: bool) -> TokenStream {
+fn step_call(
+    view: &TokenStream,
+    f: &syn::Ident,
+    args: &[TokenStream],
+    plain: bool,
+    each: bool,
+) -> TokenStream {
     let span = Span::mixed_site();
     // With the input all there, the step function from the plain rules:
     // the end of the window cannot be what a parse depended on.
@@ -960,16 +1049,40 @@ fn step_call(view: &TokenStream, f: &syn::Ident, args: &[TokenStream], plain: bo
     } else {
         quote! {}
     };
+    let call = quote_spanned! {span=>
+        #plain_call
+        if pass.diagnose() {
+            #f::<_, ::winnow_grammar::ParseError>(input, #(#args),*)
+                .map_err(::winnow_grammar::rt::stream::Fail::from)
+        } else {
+            #f::<_, ::winnow_grammar::rt::stream::EdgeEmpty>(input, #(#args),*)
+                .map_err(::winnow_grammar::rt::stream::Fail::from)
+        }
+    };
+    if !each {
+        return quote_spanned! {span=>
+            |input: &mut #view, pass: &::winnow_grammar::rt::stream::Pass, _: usize| {
+                #call
+            }
+        };
+    }
+    // `_each`: the step parses with a sink for what its actions emit, typed
+    // by the items with the window's lifetime, and hands it to `each` where
+    // the stream takes the attempt - inside the step, while the window it
+    // views is there (ADR 28). A `Break` there ends the parse: kept in
+    // `__broken`, returned once `chunk` came back.
     quote_spanned! {span=>
         |input: &mut #view, pass: &::winnow_grammar::rt::stream::Pass, _: usize| {
-            #plain_call
-            if pass.diagnose() {
-                #f::<_, ::winnow_grammar::ParseError>(input, #(#args),*)
-                    .map_err(::winnow_grammar::rt::stream::Fail::from)
-            } else {
-                #f::<_, ::winnow_grammar::rt::stream::EdgeEmpty>(input, #(#args),*)
-                    .map_err(::winnow_grammar::rt::stream::Fail::from)
+            let (__r, __wg_sink) = ::winnow_grammar::rt::stream::emitting(input, |input| { #call });
+            if __r.is_ok() && !__wg_sink.is_empty() && ::winnow_grammar::rt::stream::taken(input, pass) {
+                for __e in __wg_sink {
+                    if let ::core::ops::ControlFlow::Break(__b) = ::winnow_grammar::rt::stream::see(__again, &mut each, &__e, ::winnow_grammar::Ctx::cx(&input.state).turn.as_ref()) {
+                        __broken = ::core::option::Option::Some(__b);
+                        return ::core::result::Result::Err(::winnow_grammar::rt::stream::Fail::Stop);
+                    }
+                }
             }
+            __r
         }
     }
 }
@@ -1117,21 +1230,21 @@ fn at_max_check(
 /// For `_reader_each`: the check that hands each item to the caller before
 /// the step takes it (and stops the parse on `Break`), and the check after
 /// the loop that returns that `Break`. Empty otherwise.
-fn each_tap(emitted: Option<&syn::Type>) -> (TokenStream, TokenStream) {
+fn each_tap(each: bool) -> (TokenStream, TokenStream) {
     let span = Span::mixed_site();
     // `_reader_each`: the caller sees the item before the step takes it,
     // and may stop the parse there - and before the item, what its parse
     // emitted (ADR 28).
-    if let Some(emitted) = emitted {
+    if each {
         (
             quote_spanned! {span=>
-                for __e in ::winnow_grammar::Ctx::cx_mut(&mut input.state).emits.drain::<#emitted>() {
-                    if let ::core::ops::ControlFlow::Break(__b) = ::winnow_grammar::rt::stream::see(__again, &mut each, &__e) {
+                for __e in __wg_sink {
+                    if let ::core::ops::ControlFlow::Break(__b) = ::winnow_grammar::rt::stream::see(__again, &mut each, &__e, ::winnow_grammar::Ctx::cx(&input.state).turn.as_ref()) {
                         __broken = ::core::option::Option::Some(__b);
                         return ::core::result::Result::Err(::winnow_grammar::rt::stream::Fail::Stop);
                     }
                 }
-                if let ::core::ops::ControlFlow::Break(__b) = ::winnow_grammar::rt::stream::see(__again, &mut each, &__v) {
+                if let ::core::ops::ControlFlow::Break(__b) = ::winnow_grammar::rt::stream::see(__again, &mut each, &__v, ::winnow_grammar::Ctx::cx(&input.state).turn.as_ref()) {
                     __broken = ::core::option::Option::Some(__b);
                     return ::core::result::Result::Err(::winnow_grammar::rt::stream::Fail::Stop);
                 }
@@ -1147,41 +1260,33 @@ fn each_tap(emitted: Option<&syn::Type>) -> (TokenStream, TokenStream) {
     }
 }
 
-/// For `_reader_each`: hands what the step just taken emitted to `each`,
-/// oldest first, and returns `Break` from the parse where `each` asks for
-/// it - as a `Break` on an item does (ADR 28).
-fn deliver_emits(emitted: &syn::Type) -> TokenStream {
+/// For `_each`: after a prefix or suffix step, the `Break` `each` returned
+/// on what the step emitted, which ends the parse there (ADR 28). Empty
+/// otherwise.
+fn chunk_stopped(each: bool) -> TokenStream {
+    if !each {
+        return TokenStream::new();
+    }
     let span = Span::mixed_site();
     quote_spanned! {span=>
-        for __e in __stream.context().emits.drain::<#emitted>() {
-            if let ::core::ops::ControlFlow::Break(__b) = ::winnow_grammar::rt::stream::see(__again, &mut each, &__e) {
-                return ::core::result::Result::Ok(::core::ops::ControlFlow::Break(__b));
-            }
+        if let ::core::option::Option::Some(__b) = __broken.take() {
+            return ::core::result::Result::Ok(::core::ops::ControlFlow::Break(__b));
         }
     }
 }
 
-/// The type an action emits for items of type `item`: the same with
-/// `'static` for every lifetime, named or elided, since an emitted value is
-/// held past the input it was parsed from and is told apart by its
-/// `TypeId`. `each` takes `&Item`, which such a value is where `Item` is
-/// covariant in its lifetimes, as a type built of references, owned data
-/// and other such types is.
-fn emitted_type(item: &syn::Type) -> syn::Type {
+/// The type of the items with every lifetime left to inference (`'_`): the
+/// sink of an action between steps, whose emits view nothing of a window
+/// and so may be held with any lifetime the items take (ADR 28).
+fn elided_type(item: &syn::Type) -> syn::Type {
     use syn::visit_mut::VisitMut;
-    struct Static;
-    impl VisitMut for Static {
+    struct Elide;
+    impl VisitMut for Elide {
         fn visit_lifetime_mut(&mut self, l: &mut syn::Lifetime) {
-            *l = syn::Lifetime::new("'static", l.span());
-        }
-        fn visit_type_reference_mut(&mut self, r: &mut syn::TypeReference) {
-            if r.lifetime.is_none() {
-                r.lifetime = Some(syn::Lifetime::new("'static", Span::call_site()));
-            }
-            syn::visit_mut::visit_type_reference_mut(self, r);
+            *l = syn::Lifetime::new("'_", l.span());
         }
     }
     let mut ty = item.clone();
-    Static.visit_type_mut(&mut ty);
+    Elide.visit_type_mut(&mut ty);
     ty
 }

@@ -1,6 +1,7 @@
 # ADR 28: `emit` - Values from Any Action to a Stream's `each`
 
-**Status:** Accepted, implemented. **Date:** 2026-11-18.
+**Status:** Accepted, implemented; §1, §2 and §3 revised 2026-11-30 (the
+typed sink, Nikaia #2852). **Date:** 2026-11-18.
 **Tests:** `tests/stream_emit_test.rs`; `tests/stream_each_test.rs` and the
 other stream tests of ADR 27 unchanged.
 **Raised by:** Nikaia issue #2155: a format whose interesting values lie below the fold's items - an
@@ -27,101 +28,109 @@ the parse emitted once, and only for what the parse took.
 
 ## Decision
 
-### 1. `ParseContext::emit`
+### 1. `_state.emit`, through `Act`
 
 ```rust
-impl<S> ParseContext<S> {
-    pub fn emit<T: Any + Send>(&mut self, value: T) -> bool;
+pub trait Emits<T> { fn emit(&mut self, value: T) -> bool; }
+pub struct Act<'x, C: ?Sized>(pub &'x mut C);   // Deref<Target = ParseContext<_>>
+impl<C: Ctx + ?Sized> Act<'_, C> {
+    pub fn emit<T>(&mut self, value: T) -> bool where C: Emits<T>;
 }
 ```
 
-An action calls `_state.emit(value)`. `T` is the fold's item type with
-`'static` for its lifetimes. `each` keeps its signature,
-`impl FnMut(&Item) -> ControlFlow<B>`; an emitted value is shown to it as
-`&Item`, beside the items. `emit` returns whether an `each` will see the
-value: `false` in every parse but a `parse_<rule>_reader_each`.
+An action calls `_state.emit(value)`. In a grammar with a `#[stream(each)]`
+rule `_state` is `&mut Act(&mut input.state)`: it reads and changes the
+context as `&mut ParseContext` did, through `Deref`, and its `emit` goes to
+the input's context `C`. Every rule's context parameter is bound by the
+items of the grammar's `each` rules, `__WgC: Emits<Item<'a>>`. `T` is the
+fold's item type **with its lifetimes**: an emitted item may view the input
+as an item does. `each` keeps its signature,
+`impl for<'a> FnMut(&Item<'a>) -> ControlFlow<B>`; an emitted value is shown
+to it beside the items. `emit` returns whether an `each` will see the value:
+`false` in every parse but an `_each` entry. A value of another type does
+not compile (`tests/ui/emit.rs`).
 
-### 2. The slot: a type-erased buffer, checked on `push`
+Any other grammar binds `_state` to the `&mut ParseContext` itself, whose
+`ParseContext::emit` drops the value and returns `false`; it panics while an
+`_each` parse runs (`ParseContext::emitting`), where an emit that reaches
+the context itself - `_state` bound by hand through `Ctx::cx_mut` - would be
+lost.
 
-`ParseContext` gains a hidden field `emits: EmitSink`:
+### 2. The sink: per attempt, typed, in the step's context
+
+`Emits<T>` is implemented for `ParseContext<S>` and `&mut C` for every `T`
+(the value is dropped), and for `Emitting<C, E>` for its `E` alone:
 
 ```rust
-pub struct EmitSink {
-    open: Option<Box<OpenSink>>,   // None while closed
-}
-struct OpenSink {
-    item: TypeId,                  // the item type
-    name: &'static str,            // and its name, for the panic
-    pending: Vec<Box<dyn Any + Send>>,
-}
+pub struct Emitting<C, E> { pub cx: C, pub sink: Sink<E> }   // Ctx, as `cx`
+pub struct Sink<E> { first: Option<E>, more: Vec<E> }
 ```
 
-Boxed so that the field is one pointer: the context is moved into and out
-of the stream's window on every step, and a closed sink - every parse but a
-`_reader_each` - costs one null check where the driver discards.
+A step of an `_each` entry - an item, a prefix, a suffix - parses through
+`rt::stream::emitting(input, |input| …)`: the input's position with its
+context wrapped in an `Emitting` whose sink is new and empty, for this
+attempt. `E` is the item type with the lifetime of the step's window, so an
+emitted item borrows the buffer, or the input in memory, for the turn: no
+count and no copy, Nikaia's ADR-stream-buffers-v1 D2 and D5, step 1. The
+first value is held in place, so a step that emits one allocates nothing.
+An action between two steps emits into a sink of its own, typed by the
+items with their lifetimes left to inference; what it can emit views no
+window.
 
-Closed by default and in every clone; `parse_<rule>_reader_each` opens it on
-the stream's copy of the context with the item type (lifetimes made
-`'static` by the generator), and `Drop for Stream` closes it before the copy
-goes back to the caller's context, so a context never carries an open sink
-past the parse. `push` on a closed sink drops the value; on an open one it
-checks the `TypeId` and panics with both type names on a mismatch, so the
-downcast in the generated code cannot fail.
+The first version (2026-11-18) erased the type: a `Box<dyn Any>` slot in
+`ParseContext`, checked by `TypeId` on `push`, so every emitted type was
+the item type with `'static` for its lifetimes (`emitted_type`). An item
+that viewed the input could not be emitted (Nikaia #2834). Typing the
+sink by the context the step already passes through every rule needs no
+new parameter on `ParseContext`, which the first version refused for
+every user of the context; the bound is on the generated rules, which are
+generic over their context `__WgC` in a grammar with a stream already.
+It also needs no `unsafe`, and no `Sync` argument.
 
-Why erased: a typed slot needs the item type in the context's type -
-`ParseContext<S, E>` - and every user of the context, every hand-written
-parser and every helper generic over `S`, would have to name it. The erased
-slot costs a box per emitted value and one `TypeId` compare, only where a
-grammar emits.
+### 3. Handed on where the attempt is taken, inside the step
 
-Why `'static`: a value is held past the window it was parsed from (until its
-attempt is taken) and is told apart by `TypeId`, which only `'static` types
-have. `&Item<'static>` coerces to the `&Item<'w>` that `each` takes as long
-as `Item` is covariant in its lifetimes, as a type built of references,
-owned data and such types is. An item that borrows the input
-(`(&'a str, i64)`) can be emitted only as one that borrows nothing.
+What a step emitted is handed to `each` inside the step, while the window
+it views is there, at exactly the points where the parse takes what it
+parsed:
 
-Why `Send`: `ParseContext<S>` is `Send` where `S` is; a `Box<dyn Any>` would
-take that away. `Sync` is kept by an `unsafe impl Sync for EmitSink`:
-every method that reaches a value takes `&mut self`, `Clone` builds an empty
-sink and `Debug` prints the count, so a `&EmitSink` reaches no value - the
-argument of `std::sync::Exclusive`.
-
-### 3. Held per attempt, handed on where the attempt is taken
-
-A value goes into `pending` and waits there. The generated
-`_reader_each` drains it into `each` at exactly the points where the parse
-takes what it parsed:
-
-* **an item**: inside the item step, in the `commit` branch, before the
-  item's own tap - so a value emitted inside an item comes before it;
+* **an item**: in the `commit` branch, before the item's own tap - so a
+  value emitted inside an item comes before it;
 * **a step before or after the fold** (the prefix and suffix chunks of
-  ADR 27 §3): after `__stream.chunk(…)?` returned;
+  ADR 27 §3): where it matched and `rt::stream::taken` holds - not a replay,
+  and the end of the window not touched unless it is the stream's. An
+  attempt of an `_each` parse that touched the end of a window short of the
+  last is parsed again once more input came or none comes, as the last
+  (`Stream::run`), so that it is taken where it knows it is;
 * **the rule's action at each level of the path**: after it returned.
 
-The driver drops `pending` wherever it throws an attempt away: before each
-attempt (`run`, `attempt`), when an item attempt ends the fold,
-before the fallback diagnosing attempt, and after the item loop. The
-diagnosing replays set the pending values aside and put them back
-(`EmitSink::set_aside`/`restore`), since they parse again what was already
-handed on. Not in the item loop of `scan_window`, the hot path of every
-stream: there nothing is held - a taken item handed its values over inside
-`f`, and an attempt that is not taken ends the loop, after which `items`
-discards (a `debug_assert` checks it). A discard per item cost every
-`#[stream]` reader, `each` or not, ~39 instructions per item. These points overlap - most are guarded twice - and the tests fail
-when they are removed together, and when the first-pass discard in `run` or
-the set-aside of the replays is removed alone.
+Everything else drops with the attempt's sink: an attempt parsed again with
+more input, the diagnosing pass's replays (`Pass::replay`), an item attempt
+that ends the fold. The driver holds nothing, so the discards, `set_aside`
+and `restore` of the first version are gone, from the item loop and around
+it.
 
 A `Break` from `each` on an emitted value ends the parse as a `Break` on an
-item does: inside the item step it is `Fail::Stop` with the value kept in
-`__broken`; between steps the generated code returns `Ok(Break(b))` at once.
-In both cases nothing after it is read or checked.
+item does: inside a step it is `Fail::Stop` with the value kept in
+`__broken`, which the generated code returns once the step came back;
+after an action it returns `Ok(Break(b))` at once. In both cases nothing
+after it is read or checked.
+
+**An item that leaves the thread.** `parse_<rule>_reader_each_held` hands
+`each` beside every item the counted buffer of its step
+(`ParseContext::turn`, `Option<&rt::BufView>`): `Some` where the stream's
+pool counts with `Counting::Shared`, one count per step for all its items
+(ADR-stream-buffers-v1 D5, step 4, fused). A caller that sends items to
+another thread clones it once per batch and sends each item's text as a
+range of it (`BufView::locate`, `BufView::slice`); the buffer is not read
+into again while a clone lives. An item type with views of its own cannot
+itself be made `'static` this way without a self-referential holder, which
+winnow-grammar does not write (no `unsafe`).
 
 ### 4. What stays as it was
 
-* Only `#[stream(each)]` rules generate the opening of the sink and the
-  drains. Every other grammar, and a `#[stream]` rule without `each`,
-  generates the code it did; its emits find a closed sink.
+* Only the `_each` entries of `#[stream(each)]` rules generate the sinks and
+  the drains. Every other grammar, and a `#[stream]` rule without `each`,
+  generates the code it did; its emits go nowhere.
 * What an action emits inside an item is what it writes to the state
   (ADR 20, SYNTAX.md *What backtracking does to it*): a branch that emits and
   then loses has still emitted, once its item is taken. Holding values per
@@ -132,7 +141,13 @@ In both cases nothing after it is read or checked.
 
 * **A typed parameter** (`ParseContext<S, E>`, or the sink in `S`): breaking
   for every user of the context, for a feature few grammars use; the state
-  route also makes the user write the drain.
+  route also makes the user write the drain. The typed sink of §2 is in the
+  step's context type instead, which the generated rules are already
+  generic over.
+* **A counted handle on every emitted item** (an `Arc` per buffer and a
+  `'static` item): a count for what is a borrow for the turn, which
+  ADR-stream-buffers-v1 D2 and D5 refuse; a handle is taken only where an
+  item leaves the thread (§3).
 * **Calling `each` from `emit` at once** (a `&mut dyn FnMut` in the
   context): unsound under the driver's retries - a value from an attempt
   that is parsed again, or diagnosed, would be seen twice - and the closure's
@@ -149,25 +164,30 @@ memory.
 
 ## Consequences
 
-* `ParseContext::emit` is new public API; `ParseContext` gains a hidden
-  field `emits` and the hidden type `EmitSink`. A struct literal of
-  `ParseContext` without `..Default::default()` stops compiling, as with the
-  hidden fields before it; nothing else changes for a caller.
-* Cost for those who do not emit (callgrind, `scripts/compare-perf.sh`;
-  rustc 1.98.0, LLVM 22.1.8, valgrind 3.26, codegen-units 16):
-  `cut_profile` `stream_none` / `stream_cut` -0.09 %, `stream_profile`
-  `stream` (a `#[stream]` reader without `each`) +0.39 %, one instruction
-  per row, the other cases unchanged. The first version discarded in the
-  item loop and cost +14.9 % there. The remaining instruction is no work of
-  the sink: with every discard of the driver removed the case counts
-  53.13 M instead of 52.73 M (base 52.53 M), and built with codegen-units 1
-  the difference is +0.0006 % (the first version: +6.0 %) - a code-layout
-  shift in the inlined item loop. Merged with `perf-accepted`; it led to
-  `compare-perf.sh` building twice and failing only on what is slower in
-  both builds (`docs/performance.md`, *Two builds*).
+* Public API: `Act`, `Emits` and `ParseContext::emit` (which drops); hidden:
+  `Emitting`, `Sink`, `rt::stream::emitting`, `rt::stream::taken` and the
+  fields `ParseContext::emitting` and `ParseContext::turn` (the first
+  version's `emits: EmitSink` is gone). A struct literal of `ParseContext`
+  without `..Default::default()` stops compiling, as with the hidden fields
+  before it. `parse_<rule>_reader_each_held` is new beside
+  `parse_<rule>_reader_each`, whose signature is unchanged, as are the
+  slice and `str` entries'. A caller that binds `_state` by hand in an
+  action of an `each` grammar (Nikaia's `emit_grammar.nika`, which rebinds
+  it through `Ctx::cx_mut` after its text bindings) binds it as `Act` to
+  keep its emits.
+* Cost (callgrind `--branch-sim=yes`, 200 000 rows of `station12;345\n`,
+  release, rustc 1.97.0, valgrind 3.22, 2026-11-30; Ir with the input's
+  building, 3.21 M, included): a `#[stream(each)]` reader whose items view
+  the input, 91.52 M at the first version (a310181) and 81.91 M now; one
+  that emits a value per item, 113.32 M and 85.71 M; the same grammar's
+  `parse_<rule>_str_each`, 69.42 M and 69.21 M; a `#[stream]` reader
+  without `each`, 66.92 M and 66.91 M. Mispredicts within 0.3 % of each
+  other throughout.
 * User documentation: SYNTAX.md, *Values from any action: `emit`*, after
   `#[stream(each)]`.
-* Where it lives: `src/winnow_grammar.rs` (`emit`, `EmitSink`),
-  `src/rt/stream.rs` (the discards, `Drop`),
-  `winnow-grammar-macros/src/codegen/stream.rs` (`emitted_type`,
-  `deliver_emits`, `each_tap`, `stream_each_fn`).
+* Where it lives: `src/winnow_grammar.rs` (`Emits`, `Emitting`, `Sink`,
+  `Act`, `ParseContext::emit`), `src/rt/stream.rs` (`emitting`, `taken`,
+  the turn, `Stream::run`'s last attempt, `Drop`),
+  `winnow-grammar-macros/src/codegen/stream.rs` (`step_call`, `item_parse`,
+  `each_tap`, `chunk_stopped`, `elided_type`, `stream_each_fn`) and
+  `codegen/mod.rs` (`emit_items`, `emits_bound`, `state_binding`).

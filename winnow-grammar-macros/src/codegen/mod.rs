@@ -98,6 +98,10 @@ pub struct Codegen<'a> {
     /// get a second caller, and the fold in memory would no longer take it
     /// in. A prefix or suffix calls its plain copy in the reader as well.
     pub plain_items: std::cell::Cell<bool>,
+    /// Set while the body of a `parse_<rule>_*_each` is generated: its
+    /// prefix and suffix steps parse with a sink for what their actions
+    /// emit and hand it to `each` (ADR 28).
+    pub each_body: std::cell::Cell<bool>,
     /// Whether every rule's parser is generated twice (ADR 27 §3, *Per-mode
     /// copies*): untracked for the plain entry points, and tracked under
     /// `__edge_…` names for the stream readers and everything they reach.
@@ -237,9 +241,51 @@ impl Codegen<'_> {
     /// (the grammar's [`Self::state_bound`], or nothing) on the user state.
     pub fn ctx_param(&self, bound: &TokenStream) -> TokenStream {
         if self.dual {
-            quote! { __WgC: ::winnow_grammar::Ctx<State: ::std::fmt::Debug + Clone #bound> }
+            let emits = self.emits_bound();
+            quote! { __WgC: ::winnow_grammar::Ctx<State: ::std::fmt::Debug + Clone #bound> #emits }
         } else {
             quote! { __WgS: ::std::fmt::Debug + Clone #bound }
+        }
+    }
+
+    /// The item types of the grammar's `#[stream(each)]` rules, each once,
+    /// in a fixed order: what an action of a rule may emit (ADR 28).
+    pub fn emit_items(&self) -> Vec<syn::Type> {
+        if !self.dual {
+            return Vec::new();
+        }
+        let mut items: Vec<(String, syn::Type)> = self
+            .streams
+            .paths
+            .values()
+            .filter(|p| p.each)
+            .map(|p| {
+                let ty = self.stream_item_type(p);
+                (quote!(#ty).to_string(), ty)
+            })
+            .collect();
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        items.dedup_by(|a, b| a.0 == b.0);
+        items.into_iter().map(|(_, ty)| ty).collect()
+    }
+
+    /// The bound a rule's context parameter `__WgC` gets in a grammar with a
+    /// `#[stream(each)]` rule: it takes the items of `each` from an action's
+    /// `_state.emit(…)` (`Emits`, ADR 28). Empty in any other grammar.
+    pub fn emits_bound(&self) -> TokenStream {
+        let items = self.emit_items();
+        quote! { #(+ ::winnow_grammar::Emits<#items>)* }
+    }
+
+    /// The statement that binds an action's `_state`: in a grammar with a
+    /// `#[stream(each)]` rule an `Act` over the input's context, whose
+    /// `emit` reaches the step's typed sink (ADR 28); otherwise the
+    /// `&mut ParseContext` itself.
+    pub fn state_binding(&self, input: &TokenStream) -> TokenStream {
+        if self.emit_items().is_empty() {
+            quote! { let _state = ::winnow_grammar::Ctx::cx_mut(&mut #input.state); }
+        } else {
+            quote! { let _state = &mut ::winnow_grammar::Act(&mut #input.state); }
         }
     }
 
@@ -288,6 +334,7 @@ impl<'a> Codegen<'a> {
             plain_steps: std::cell::Cell::new(false),
             plain_calls: std::cell::Cell::new(false),
             plain_items: std::cell::Cell::new(false),
+            each_body: std::cell::Cell::new(false),
             dual,
             tracked_rules,
             edge_k: edge::lookahead(grammar),

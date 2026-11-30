@@ -389,6 +389,42 @@ pub fn commit<B: Slice, Cx: crate::Ctx>(input: &InputOf<B, Cx>, pass: &Pass) -> 
     !pass.replay && input.current_token_start() > 0 && (pass.last || !input.state.cx().touched)
 }
 
+/// Whether the attempt of a prefix, a suffix or the end just parsed is
+/// taken where it matched: the stream parses it again only where it
+/// depended on the end of a window short of the last, and a replay is never
+/// taken. A step of an `_each` parse hands what it emitted to `each` when
+/// this holds (ADR 28).
+#[inline]
+pub fn taken<B: Slice, Cx: crate::Ctx>(input: &InputOf<B, Cx>, pass: &Pass) -> bool {
+    !pass.replay && (pass.last || !input.state.cx().touched)
+}
+
+/// **One attempt of a step of an `_each` parse**: `f` parses on `input`
+/// with its context wrapped in an [`Emitting`](crate::Emitting), whose sink
+/// takes what the attempt's actions emit - items of `each`, with the
+/// lifetime of the window (ADR 28; Nikaia's ADR-stream-buffers-v1 D2: a
+/// borrow for the turn, no count). Where `f` got to is written back to
+/// `input`; what it returned comes back with what it emitted, for the
+/// caller to hand to `each` where the attempt is taken and drop where it is
+/// not.
+#[inline(always)]
+pub fn emitting<'s, V: Clone, C: crate::Ctx, E, R>(
+    input: &'s mut InputOf<V, C>,
+    f: impl FnOnce(&mut InputOf<V, crate::Emitting<&'s mut C, E>>) -> R,
+) -> (R, crate::Sink<E>) {
+    let winnow::stream::Stateful { input: at, state } = input;
+    let mut step = winnow::stream::Stateful {
+        input: at.clone(),
+        state: crate::Emitting {
+            cx: state,
+            sink: crate::Sink::new(),
+        },
+    };
+    let r = f(&mut step);
+    *at = step.input;
+    (r, step.state.sink)
+}
+
 /// The input of a step that the stream runs once - a prefix, a suffix, the
 /// end, a replay: the window, with the stream's context lent to it rather
 /// than moved in and back (two copies of it a step, most of what a short
@@ -641,19 +677,21 @@ pub fn slice_passes<S: Clone + std::fmt::Debug, T>(
     r
 }
 
-/// Shows `each` an item, unless `again`: the second pass of a
+/// Shows `each` an item, with the counted buffer of the step where there is
+/// one (`ParseContext::turn`), unless `again`: the second pass of a
 /// `parse_<rule>_slice_each` ([`slice_passes`]), whose items it has seen.
 #[doc(hidden)]
 #[inline(always)]
 pub fn see<T: ?Sized, B>(
     again: bool,
-    each: &mut impl FnMut(&T) -> std::ops::ControlFlow<B>,
+    each: &mut impl FnMut(&T, Option<&super::BufView>) -> std::ops::ControlFlow<B>,
     item: &T,
+    turn: Option<&super::BufView>,
 ) -> std::ops::ControlFlow<B> {
     if again {
         std::ops::ControlFlow::Continue(())
     } else {
-        each(item)
+        each(item, turn)
     }
 }
 
@@ -868,9 +906,6 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
         G: FnOnce() -> Replayer<'c, K, S>,
     {
         let r = self.items_once(rules, n, &mut f, keep);
-        // An item hands its emits to `each` when it is taken, inside `f`:
-        // what is left is an attempt's that was not (ADR 28).
-        self.context().emits.discard();
         self.finished(r)
     }
 
@@ -917,11 +952,15 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
         if pass.diagnose {
             ctx.rules.extend_from_slice(rules);
         }
+        if !WHOLE {
+            ctx.turn = self.buf.view(0..self.buf.len());
+        }
         let (stop, at, mut ctx, prev, reaching, reach) = if pass.last {
             self.scan_window::<true, F>(ctx, f, n, &pass, mode, lazy)
         } else {
             self.scan_window::<false, F>(ctx, f, n, &pass, mode, lazy)
         };
+        ctx.turn = None;
         ctx.rules.clear();
         ctx.origin = 0;
         // Checked here: the flush is cold, and nearly every step has nothing
@@ -998,11 +1037,6 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
                 input.state.reach = usize::MAX;
             }
             let cp = input.checkpoint();
-            // Nothing is held here (ADR 28): an item that was taken handed
-            // its emits to `each` inside `f`, and an attempt that was not
-            // ends the loop, after which `items` discards what it emitted.
-            // Not discarded here: this is the hot loop of every stream.
-            debug_assert!(input.state.emits.is_empty());
             let r = f(input, pass, *n + 1);
             if input.state.touched && !last {
                 input.reset(&cp);
@@ -1301,13 +1335,16 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
                 replay: false,
             };
             let depth = self.cut_depth();
-            // A step's emits are handed to `each` after `chunk` returns: what
-            // is held then is the taken attempt's, and only that (ADR 28).
-            self.context().emits.discard();
             if TRACK {
                 self.context().reach = usize::MAX;
             }
             let (r, touched) = self.attempt(self.pos, rules, f, first, None);
+            // `each` asked to stop at what the step emitted: taken, nothing
+            // after it is parsed (ADR 28). The generated code returns the
+            // `Break` it kept before it looks at this error.
+            if let Err(Fail::Stop) = r {
+                return Err(ParseError::undiagnosed());
+            }
             if touched && !last {
                 if full {
                     return Err(self.too_far());
@@ -1321,7 +1358,12 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
                 while self.base + self.visible == before && !self.eof {
                     self.read_once(more)?;
                 }
-                if self.base + self.visible != before || self.visible != filled!(self) {
+                // In an `_each` parse a step hands what it emitted to `each`
+                // only where it knows it is taken, which an attempt that
+                // touched the end of a window short of the last does not:
+                // parsed again as the last, it does (ADR 28).
+                let again = self.context().emitting && r.is_ok();
+                if again || self.base + self.visible != before || self.visible != filled!(self) {
                     // What the attempt's cut set aside comes back: it is
                     // parsed again, and sets it aside again if it still cuts.
                     self.cut_end(depth);
@@ -1360,7 +1402,6 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
                         self.context().user_state = s;
                     }
                     self.flush();
-                    self.context().emits.discard();
                     match self.attempt(self.pos, rules, f, diagnose, None).0 {
                         Ok((v, consumed)) => {
                             self.pos += consumed;
@@ -1400,7 +1441,6 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
             let c = self.context();
             (c.recoveries, c.recovered.len())
         };
-        let emitted = self.context().emits.set_aside();
         let keep = self.context().user_state.clone();
         if let Some(s) = snapshot {
             self.context().user_state = s;
@@ -1418,7 +1458,6 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
         }
         self.context().user_state = keep;
         self.roll_back(None, saved);
-        self.context().emits.restore(emitted);
     }
 
     /// A prefix or suffix the fast pass matched, kept to be parsed again
@@ -1519,7 +1558,6 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
             let c = self.context();
             (c.recoveries, c.recovered.len())
         };
-        let emitted = self.context().emits.set_aside();
         let keep = self.context().user_state.clone();
         let last = self.eof && self.visible == filled!(self);
         let pass = Pass {
@@ -1555,10 +1593,8 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
                 }
             }
             self.roll_back(None, saved);
-            self.context().emits.discard();
         }
         self.context().user_state = keep;
-        self.context().emits.restore(emitted);
     }
 
     /// Before a step that leaves a cut open sets aside what was recorded
@@ -1606,7 +1642,6 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
             let c = self.context();
             (c.recoveries, c.recovered.len())
         };
-        let emitted = self.context().emits.set_aside();
         let pass = Pass {
             diagnose: true,
             last,
@@ -1624,7 +1659,6 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
         }
         let _ = self.attempt_held(prev, rules, f, pass, Some(n.saturating_sub(1)));
         self.roll_back(None, saved);
-        self.context().emits.restore(emitted);
     }
 
     /// Runs `f` once over the window: the context goes in with its positions
@@ -1652,7 +1686,10 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
             .ctx
             .as_deref_mut()
             .expect("the context is back between steps");
-        let recovered = begin_attempt(ctx, origin, rules, &pass, item);
+        let recovered = begin_attempt(ctx, origin, rules, &pass);
+        if !WHOLE {
+            ctx.turn = self.buf.view(0..self.buf.len());
+        }
         // The view ends here, before the stream takes the context back.
         let (r, touched) = {
             let mut input = InputOf {
@@ -1660,6 +1697,7 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
                 state: ctx,
             };
             let r = f(&mut input, &pass, item.unwrap_or(0));
+            input.state.turn = None;
             let consumed = input.current_token_start();
             let r = attempt_result(r, consumed, item, rules, input.state);
             (r, input.state.touched)
@@ -1684,12 +1722,16 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
     {
         let origin = self.base + start;
         let ctx = self.ctx.take().expect("the context is back between steps");
-        let recovered = begin_attempt(ctx, origin, rules, &pass, item);
+        let recovered = begin_attempt(ctx, origin, rules, &pass);
+        if !WHOLE {
+            ctx.turn = self.buf.view(0..self.buf.len());
+        }
         // The view ends here, before the context goes back to the stream.
         let (r, touched, ctx) = {
             let mut hold = Hold::new(ctx, K::view(&bytes!(self)[start..self.visible]));
             let input: &mut Held<'_, K, S> = &mut hold.input;
             let r = f(input, &pass, item.unwrap_or(0));
+            input.state.turn = None;
             let consumed = input.current_token_start();
             let r = attempt_result(r, consumed, item, rules, &mut input.state);
             let touched = input.state.touched;
@@ -1903,8 +1945,8 @@ impl<K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const WHOL
 {
     fn drop(&mut self) {
         if let Some(ctx) = self.ctx.take() {
-            // The caller's context takes no emits after the parse.
-            ctx.emits.close();
+            // The caller's context is no `_each` parse's after it.
+            ctx.emitting = false;
         }
     }
 }
@@ -1926,7 +1968,6 @@ fn begin_attempt<S>(
     origin: usize,
     rules: &[&'static str],
     pass: &Pass,
-    item: Option<usize>,
 ) -> usize {
     let recovered = ctx.recovered.len();
     ctx.touched = false;
@@ -1942,10 +1983,6 @@ fn begin_attempt<S>(
     ctx.rules.clear();
     if pass.diagnose {
         ctx.rules.extend_from_slice(rules);
-    }
-    if item.is_some() {
-        // An item hands its emits over inside `f`, when it is taken.
-        ctx.emits.discard();
     }
     recovered
 }

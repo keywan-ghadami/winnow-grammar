@@ -17,4 +17,5 @@ fn ui() {
     t.compile_fail("tests/ui/peek_binding.rs");
     t.compile_fail("tests/ui/visibility.rs");
     t.compile_fail("tests/ui/fold_args.rs");
+    t.compile_fail("tests/ui/emit.rs");
 }

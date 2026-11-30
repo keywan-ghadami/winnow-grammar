@@ -280,7 +280,6 @@ impl Buf {
 
     /// Under [`Counting::Shared`], a view of `bytes()[range]` that keeps this
     /// buffer as it is; `None` under any other step.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn view(&self, range: std::ops::Range<usize>) -> Option<BufView> {
         assert!(range.start <= range.end && range.end <= self.filled);
         match &self.data.cell {

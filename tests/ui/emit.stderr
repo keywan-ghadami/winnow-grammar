@@ -1,0 +1,17 @@
+error[E0308]: mismatched types
+  --> tests/ui/emit.rs:10:54
+   |
+10 |         entry -> String = v:i64 ";" -> { _state.emit(v); v.to_string() }
+   |                                                 ---- ^ expected `String`, found `i64`
+   |                                                 |
+   |                                                 arguments to this method are incorrect
+   |
+note: method defined here
+  --> src/winnow_grammar.rs
+   |
+   |     pub fn emit<T>(&mut self, value: T) -> bool
+   |            ^^^^
+help: try using a conversion method
+   |
+10 |         entry -> String = v:i64 ";" -> { _state.emit(v.to_string()); v.to_string() }
+   |                                                       ++++++++++++
