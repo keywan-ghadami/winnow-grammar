@@ -30,6 +30,7 @@ fn reading() -> Reading {
     Reading {
         block: 4,
         max_frame: 64,
+        buffers: 4,
     }
 }
 

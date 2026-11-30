@@ -53,7 +53,11 @@ impl Read for Trickle<'_> {
 }
 
 fn reading(block: usize, max_frame: usize) -> Reading {
-    Reading { block, max_frame }
+    Reading {
+        block,
+        max_frame,
+        buffers: 4,
+    }
 }
 
 const BIG: usize = 1 << 20;

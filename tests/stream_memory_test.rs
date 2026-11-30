@@ -91,6 +91,7 @@ grammar! {
 const READING: Reading = Reading {
     block: 64 << 10,
     max_frame: 64 << 10,
+    buffers: 4,
 };
 
 fn peak_of(f: impl FnOnce() -> u64) -> (u64, usize) {

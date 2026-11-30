@@ -5,6 +5,20 @@
 
 ### Added
 
+- **A `#[stream]` reader reads into counted buffers from a pool
+  (`Reading::buffers`).** The read buffer is behind an `Arc`; a `BufView`
+  (`rt::BufView`) of it keeps it where it is after the stream moves on. While
+  no view holds it, it is moved within and read into as before. Where one
+  does, what the stream still needs of it - the unfinished token, and what a
+  diagnosis may parse again - moves to the start of a free buffer of the
+  pool (Nikaia's ADR-stream-buffers-v1 D8), and the held one is read into
+  again only once its last view is gone. The pool holds at most
+  `Reading::buffers` buffers (default 4, at least 2), each allocated when it
+  is first needed; a pool all held is an error at the offset reached, not a
+  pool that grows. `Reading` gains the field: a struct literal of it needs
+  `buffers` or `..Reading::default()`. Nothing hands out a `BufView` yet:
+  the emit sink that holds them is Nikaia's #2852, item 2.
+
 - **`parse_<rule>_str` and `parse_<rule>_str_each`: the slice entries over a
   `&str`.** In a text grammar the input of a `&str` is known to be UTF-8, so
   the stream does not check it again (`Stream::whole(.., checked, ..)`); both

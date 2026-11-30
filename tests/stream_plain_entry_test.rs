@@ -119,6 +119,7 @@ fn the_reader_still_runs_the_tracked_copy() {
             Reading {
                 block: 16,
                 max_frame: 256,
+                buffers: 4,
             },
         );
         same(&want, &got, &format!("reader {input:?}"));

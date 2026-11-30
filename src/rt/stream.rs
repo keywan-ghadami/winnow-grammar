@@ -762,7 +762,7 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
             block: reading.block.max(1),
             lookahead: reading.max_frame.saturating_add(k),
             max_frame: reading.max_frame,
-            buf: reader::Buf::default(),
+            buf: reader::Buf::with_pool(reading.buffers),
             pos: 0,
             prev_item: None,
             reaching: Vec::new(),
@@ -1761,6 +1761,11 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
 
     /// One read, of at least `want` bytes asked (at least a block), after
     /// dropping what lies before the next step when that is a block or more.
+    ///
+    /// Where a view holds the buffer (Nikaia's ADR-stream-buffers-v1 D8), what
+    /// the stream still needs of it - the unfinished step, and what a
+    /// diagnosis may parse again - moves to the start of a free buffer of the
+    /// pool first, however little lies before it.
     fn read_once(&mut self, want: usize) -> Result<(), ParseError> {
         if WHOLE {
             // All in memory: the one read is to the end, and drops nothing.
@@ -1782,8 +1787,16 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
             .min(oldest)
             .min(pending);
         let keep = self.buf.droppable(keep, self.max_frame);
-        if keep >= self.block {
-            self.buf.drop_front(keep);
+        if keep >= self.block || self.buf.held() {
+            if let Err(reader::PoolFull(n)) = self.buf.drop_front(keep) {
+                return Err(reader::at(
+                    self.base + keep,
+                    format_args!(
+                        "all {n} buffers of the pool are held by views; there is none to read \
+                         into (raise `Reading::buffers`)"
+                    ),
+                ));
+            }
             self.base += keep;
             self.visible -= keep;
             self.pos -= keep;
@@ -1871,6 +1884,7 @@ impl<'c, K: Kind, S: Clone + std::fmt::Debug, const TRACK: bool>
             super::Reading {
                 block: 1 << 16,
                 max_frame: usize::MAX / 4,
+                buffers: 4,
             },
             k,
         );

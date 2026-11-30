@@ -9,18 +9,34 @@
 
 use crate::error::{Diagnostics, ParseError};
 use std::io::Read;
+use std::sync::Arc;
 use winnow::stream::{LocatingSlice, Stream};
 
 /// A read buffer: `data[..filled]` is what has been read. The rest of
 /// `data` is zeroed once, when it grows, so that a read of a few bytes does
 /// not clear a block's worth first.
 ///
+/// **The buffer is counted, and one of a pool** (Nikaia's
+/// ADR-stream-buffers-v1 D1, D8): `data` is behind an [`Arc`], so that a
+/// [`BufView`] of it keeps it where it is after the stream has moved on.
+/// While nothing but the stream counts it, it is read into and moved within
+/// as before. Where a view holds it, nothing in it may change: what the
+/// stream still needs of it moves to the start of a free buffer of the pool,
+/// and the held one goes back to the pool, to be read into again once its
+/// last view is gone. The pool holds at most `pool` buffers, the current one
+/// among them; they are allocated as they are first needed, and each grows
+/// only as far as the stream's bound on memory lets it (`Reading`).
+///
 /// It also keeps count of the lines it has dropped, so that an error can say
 /// where it is when its input is gone ([`Buf::excerpt`]).
-#[derive(Default)]
 pub(crate) struct Buf {
-    data: Vec<u8>,
+    data: Arc<Vec<u8>>,
     filled: usize,
+    /// The pool's other buffers: each free where nothing but this list
+    /// counts it.
+    spare: Vec<Arc<Vec<u8>>>,
+    /// How many buffers the pool may hold, `data` with them.
+    pool: usize,
     /// Bytes dropped so far: the stream's offset of `data[0]`.
     pub(crate) dropped: usize,
     /// `\n` among them.
@@ -31,7 +47,62 @@ pub(crate) struct Buf {
     short: bool,
 }
 
+impl Default for Buf {
+    fn default() -> Self {
+        Buf::with_pool(Reading::default().buffers)
+    }
+}
+
+/// Every buffer of the pool is held by a view: the stream has nowhere to move
+/// what it still needs ([`Buf::drop_front`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PoolFull(pub(crate) usize);
+
+/// **A view of a stream's buffer that keeps it**: a count on the buffer and
+/// where in it the bytes lie. The buffer is not read into again, nor handed
+/// out by the pool, while a view of it is alive (Nikaia's
+/// ADR-stream-buffers-v1 D5, reuse).
+#[derive(Clone)]
+pub struct BufView {
+    buf: Arc<Vec<u8>>,
+    start: usize,
+    end: usize,
+}
+
+impl BufView {
+    /// The bytes it views.
+    pub fn bytes(&self) -> &[u8] {
+        &self.buf[self.start..self.end]
+    }
+
+    /// Whether `self` and `other` view the same buffer.
+    pub fn same_buffer(&self, other: &BufView) -> bool {
+        Arc::ptr_eq(&self.buf, &other.buf)
+    }
+}
+
+impl std::fmt::Debug for BufView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "BufView({:?})", String::from_utf8_lossy(self.bytes()))
+    }
+}
+
 impl Buf {
+    /// An empty buffer of a pool of `pool` buffers (at least two: the one
+    /// read into, and the one what is left of it moves to).
+    pub(crate) fn with_pool(pool: usize) -> Self {
+        Buf {
+            data: Arc::new(Vec::new()),
+            filled: 0,
+            spare: Vec::new(),
+            pool: pool.max(2),
+            dropped: 0,
+            lines: 0,
+            line_start: 0,
+            short: false,
+        }
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.filled
     }
@@ -40,22 +111,45 @@ impl Buf {
         &self.data[..self.filled]
     }
 
+    /// A view of `bytes()[range]` that keeps this buffer as it is.
+    // Handed out by the emit sink (Nikaia #2852, item 2); tested here.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn view(&self, range: std::ops::Range<usize>) -> BufView {
+        assert!(range.start <= range.end && range.end <= self.filled);
+        BufView {
+            buf: Arc::clone(&self.data),
+            start: range.start,
+            end: range.end,
+        }
+    }
+
+    /// Whether a view holds the buffer: then nothing in it may change.
+    pub(crate) fn held(&self) -> bool {
+        Arc::strong_count(&self.data) > 1
+    }
+
     /// One read of up to `n` bytes, appended; `Ok(0)` is the end.
     ///
     /// After a read that returned less than it was asked, the next one does
     /// not grow the buffer while it has room: it is most likely the one that
     /// finds the end, and growing for it cost a short input a `realloc`
     /// (`stream_profile list`). Otherwise a read gets room for all of `n`.
+    ///
+    /// The buffer is not held: [`Buf::drop_front`] moved what was in a held
+    /// one to a free one.
     pub(crate) fn read_from(&mut self, reader: &mut impl Read, n: usize) -> std::io::Result<usize> {
         let n = n.max(1);
-        let free = self.data.len() - self.filled;
-        if free < n && !(self.short && free > 0) {
-            let need = self.filled + n;
-            self.data.resize(need.max(self.data.len() * 2), 0);
+        let filled = self.filled;
+        let short = self.short;
+        let data = Arc::get_mut(&mut self.data).expect("a held buffer is moved from before a read");
+        let free = data.len() - filled;
+        if free < n && !(short && free > 0) {
+            let need = filled + n;
+            data.resize(need.max(data.len() * 2), 0);
         }
-        let end = (self.filled + n).min(self.data.len());
-        let got = reader.read(&mut self.data[self.filled..end])?;
-        self.short = got < end - self.filled;
+        let end = (filled + n).min(data.len());
+        let got = reader.read(&mut data[filled..end])?;
+        self.short = got < end - filled;
         self.filled += got;
         Ok(got)
     }
@@ -73,16 +167,56 @@ impl Buf {
         }
     }
 
-    /// Drops the first `k` bytes.
-    pub(crate) fn drop_front(&mut self, k: usize) {
+    /// Drops the first `k` bytes. Where a view holds the buffer, the rest
+    /// moves to the start of a free buffer of the pool instead (Nikaia's
+    /// ADR-stream-buffers-v1 D8) - `k` may then be 0 - and the held one waits
+    /// in the pool for its last view to go.
+    pub(crate) fn drop_front(&mut self, k: usize) -> Result<(), PoolFull> {
+        let next = if self.held() {
+            Some(self.free_buffer()?)
+        } else {
+            None
+        };
         let gone = &self.data[..k];
         self.lines += count_lines(gone);
         if let Some(i) = memchr::memrchr(b'\n', gone) {
             self.line_start = self.dropped + i + 1;
         }
         self.dropped += k;
-        self.data.copy_within(k..self.filled, 0);
+        match next {
+            Some(mut next) => {
+                let rest = &self.data[k..self.filled];
+                let into = Arc::get_mut(&mut next).expect("a free buffer is held by nothing");
+                if into.len() < rest.len() {
+                    into.resize(rest.len(), 0);
+                }
+                into[..rest.len()].copy_from_slice(rest);
+                let held = std::mem::replace(&mut self.data, next);
+                self.spare.push(held);
+            }
+            None => {
+                let filled = self.filled;
+                Arc::get_mut(&mut self.data)
+                    .expect("a buffer no view holds")
+                    .copy_within(k..filled, 0);
+            }
+        }
         self.filled -= k;
+        Ok(())
+    }
+
+    /// A buffer of the pool no view holds, taken out of the pool's list: one
+    /// read before where there is one - the last given back first, so that
+    /// a loop that holds one buffer at a time keeps reusing it - a new one
+    /// where the pool has room. Every one held: [`PoolFull`].
+    fn free_buffer(&mut self) -> Result<Arc<Vec<u8>>, PoolFull> {
+        if let Some(i) = self.spare.iter().rposition(|b| Arc::strong_count(b) == 1) {
+            return Ok(self.spare.swap_remove(i));
+        }
+        if self.spare.len() + 1 < self.pool {
+            return Ok(Arc::new(Vec::new()));
+        }
+        Err(PoolFull(self.pool))
     }
 
     /// The line the stream position `offset` is on, if the buffer still
@@ -169,14 +303,22 @@ pub struct Reading {
     pub block: usize,
     /// The longest stretch without a boundary that is waited out.
     pub max_frame: usize,
+    /// How many buffers a `#[stream]` reader's pool holds (Nikaia's
+    /// ADR-stream-buffers-v1 D3): the one read into, the one what is left of
+    /// it moves to when a view holds it (D8), and one for each further
+    /// buffer the caller holds views of at once. At least 2. A buffer is
+    /// allocated when it is first needed, so a pool larger than is used
+    /// costs nothing.
+    pub buffers: usize,
 }
 
 impl Default for Reading {
-    /// Blocks of 1 MiB, frames of up to 16 MiB.
+    /// Blocks of 1 MiB, frames of up to 16 MiB, a pool of four buffers.
     fn default() -> Self {
         Reading {
             block: 1 << 20,
             max_frame: 1 << 24,
+            buffers: 4,
         }
     }
 }
@@ -266,7 +408,9 @@ where
         start += cut;
         searched = 0;
         let gone = buf.droppable(start, reading.max_frame);
-        buf.drop_front(gone);
+        // Nothing views this buffer: it is moved within.
+        buf.drop_front(gone)
+            .expect("no view holds a frame reader's buffer");
         start -= gone;
     }
 }
@@ -294,4 +438,108 @@ fn no_boundary(offset: usize, max_frame: usize) -> ParseError {
         offset,
         format_args!("more than {max_frame} bytes without a frame boundary"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fills `buf` with `text`, a byte per read, as a pipe may hand it.
+    fn fill(buf: &mut Buf, text: &[u8]) {
+        let mut r = text;
+        while !r.is_empty() {
+            buf.read_from(&mut r, 1).unwrap();
+        }
+    }
+
+    /// A buffer no view holds is moved within and read into again: no
+    /// buffer of the pool besides it is ever made.
+    #[test]
+    fn a_buffer_no_view_holds_is_reused_in_place() {
+        let mut buf = Buf::with_pool(2);
+        fill(&mut buf, b"key: va");
+        let at = buf.bytes().as_ptr();
+        buf.drop_front(5).unwrap();
+        fill(&mut buf, b"lue");
+        assert_eq!(buf.bytes(), b"value");
+        assert_eq!(buf.bytes().as_ptr(), at);
+        assert!(buf.spare.is_empty());
+    }
+
+    /// A token cut by the end of a held buffer moves to the start of the
+    /// next one (ADR-stream-buffers-v1 D8): the view still reads what it
+    /// viewed, the token goes on where the next read appends.
+    #[test]
+    fn a_token_cut_at_a_held_buffers_end_moves_to_the_next_buffers_start() {
+        let mut buf = Buf::with_pool(2);
+        fill(&mut buf, b"a: 1\nkey: va");
+        let held = buf.view(0..4);
+        buf.drop_front(5).unwrap();
+        assert_eq!(buf.bytes(), b"key: va");
+        assert!(!buf.held());
+        fill(&mut buf, b"lue\n");
+        assert_eq!(buf.bytes(), b"key: value\n");
+        assert_eq!(held.bytes(), b"a: 1");
+        assert!(!held.same_buffer(&buf.view(0..0)));
+        // Lines dropped are counted, as when the buffer moves within.
+        assert_eq!(buf.dropped, 5);
+        assert_eq!(buf.excerpt(7).unwrap().line, 2);
+    }
+
+    /// Nothing before the next step need go for the move: a held buffer
+    /// moves whole, so that the next read appends to a buffer no view holds.
+    #[test]
+    fn a_held_buffer_moves_whole_where_nothing_may_go() {
+        let mut buf = Buf::with_pool(2);
+        fill(&mut buf, b"abc");
+        let held = buf.view(1..2);
+        buf.drop_front(0).unwrap();
+        fill(&mut buf, b"d");
+        assert_eq!(buf.bytes(), b"abcd");
+        assert_eq!(held.bytes(), b"b");
+    }
+
+    /// A buffer is handed out again only once no view of it is left; while
+    /// every buffer of the pool is held there is none, and the pool says so
+    /// rather than growing.
+    #[test]
+    fn a_buffer_is_reused_only_when_no_view_of_it_is_left() {
+        let mut buf = Buf::with_pool(3);
+        fill(&mut buf, b"one ");
+        let first = buf.view(0..3);
+        let first_at = first.bytes().as_ptr();
+        buf.drop_front(4).unwrap();
+        fill(&mut buf, b"two ");
+        let second = buf.view(0..3);
+        buf.drop_front(4).unwrap();
+        fill(&mut buf, b"six ");
+        let third = buf.view(0..3);
+        // Three buffers, each held: nowhere to move.
+        assert_eq!(buf.drop_front(4), Err(PoolFull(3)));
+        assert_eq!(buf.bytes(), b"six ");
+        // The first one's view goes: that buffer is the next.
+        drop(first);
+        buf.drop_front(4).unwrap();
+        fill(&mut buf, b"ten");
+        assert_eq!(buf.bytes(), b"ten");
+        assert_eq!(buf.bytes().as_ptr(), first_at);
+        assert_eq!((second.bytes(), third.bytes()), (&b"two"[..], &b"six"[..]));
+    }
+
+    /// The last buffer given back is the next one taken, so a loop that
+    /// holds one item at a time reads into two buffers by turns.
+    #[test]
+    fn a_loop_that_holds_one_view_at_a_time_uses_two_buffers() {
+        let mut buf = Buf::with_pool(4);
+        let mut held = None;
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..100u8 {
+            fill(&mut buf, &[b'a' + i % 26, b' ']);
+            seen.insert(buf.bytes().as_ptr() as usize);
+            held = Some(buf.view(0..1));
+            buf.drop_front(2).unwrap();
+        }
+        assert_eq!(held.unwrap().bytes(), &[b'a' + 99 % 26]);
+        assert_eq!(seen.len(), 2);
+    }
 }

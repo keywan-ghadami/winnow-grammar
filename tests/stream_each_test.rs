@@ -74,6 +74,7 @@ const STEPS: [usize; 3] = [1, 5, 1 << 20];
 const SMALL: Reading = Reading {
     block: 16,
     max_frame: 256,
+    buffers: 4,
 };
 
 fn ctx(diagnose: Diagnose) -> ParseContext<()> {
@@ -337,6 +338,7 @@ fn a_recovery_that_skips_further_than_max_frame_says_so() {
         Reading {
             block: 64,
             max_frame: 4096,
+            buffers: 4,
         },
     );
     assert_eq!(mem.unwrap(), got.unwrap());

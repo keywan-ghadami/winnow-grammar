@@ -77,6 +77,7 @@ const STEPS: [usize; 3] = [1, 3, 1 << 20];
 const SMALL: Reading = Reading {
     block: 4,
     max_frame: 1 << 16,
+    buffers: 4,
 };
 
 fn ctx(diagnose: Diagnose) -> ParseContext<()> {

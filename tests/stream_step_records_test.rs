@@ -44,6 +44,7 @@ impl Read for Trickle<'_> {
 const SMALL: Reading = Reading {
     block: 16,
     max_frame: 256,
+    buffers: 4,
 };
 
 const MODES: [Diagnose; 3] = [Diagnose::Replay, Diagnose::ReplayInPlace, Diagnose::Eager];

@@ -98,6 +98,7 @@ fn agree(what: &str, mem: &Result<usize, ParseError>, got: &Result<usize, ParseE
 const SMALL: Reading = Reading {
     block: 16,
     max_frame: 256,
+    buffers: 4,
 };
 
 const MODES: [Diagnose; 3] = [Diagnose::Replay, Diagnose::ReplayInPlace, Diagnose::Eager];
@@ -225,6 +226,7 @@ fn items_kept_for_the_diagnosis_are_dropped_once_passed() {
         Reading {
             block: 4096,
             max_frame: 4096,
+            buffers: 4,
         },
     );
     agree("long", &mem, &got);

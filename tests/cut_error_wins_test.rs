@@ -74,6 +74,7 @@ impl Read for Trickle<'_> {
 const SMALL: Reading = Reading {
     block: 16,
     max_frame: 256,
+    buffers: 4,
 };
 
 #[test]
@@ -327,6 +328,7 @@ fn a_failure_under_an_open_cut_scope_is_a_cut_failure_in_a_stream() {
 const TINY: Reading = Reading {
     block: 1,
     max_frame: 256,
+    buffers: 4,
 };
 
 #[test]
