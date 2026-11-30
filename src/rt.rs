@@ -27,7 +27,7 @@ mod reader;
 pub mod stream;
 
 pub use find::{FindBytes, FindBytes2, FindBytes3};
-pub use reader::{fold_reader, text_block, BufView, Reading};
+pub use reader::{fold_reader, text_block, BufView, Counting, CursorView, PlainView, Reading};
 pub use stream::{edge, edge_quoted, edge_reach, span_at, touch};
 
 /// What a grammar reads: `&'a str` ([`ParseInput`](crate::ParseInput)) or, with `input bytes;`,

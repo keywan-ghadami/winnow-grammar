@@ -1187,12 +1187,17 @@ record is `docs/adr/adr27-streaming-input.md`.
 | cost | about 15-25 % over `_pieces` in memory | about 15 % on every parse of the grammar, a third more when read |
 | context | cloned (or built) per piece | one, yours, `&mut` |
 
-Both are sized by `rt::Reading { block, max_frame, buffers }`: `block` is the size of
+Both are sized by `rt::Reading { block, max_frame, buffers, counting }`: `block` is the size of
 a read (1 MiB by default), `max_frame` the bound on memory (16 MiB by
-default) - the buffer holds at most about `max_frame` plus one block - and
+default) - the buffer holds at most about `max_frame` plus one block -,
 `buffers` how many such buffers a `#[stream]` reader's pool may hold (4 by
-default): a buffer a view still holds is not read into again, and what the
-stream needs of it moves to the start of a free one. What the
+default), and `counting` how they are counted (`rt::Counting`, Nikaia's
+ADR-stream-buffers-v1 D5): `None` (the default: one buffer, reused in place,
+every view a borrow for the turn), `Cursor` (one holder, done in read order),
+`Plain` (an `Rc` per buffer) or `Shared` (an `Arc` per buffer, for views
+that cross a thread). Under a count a buffer a view still holds is not read
+into again, and what the stream needs of it moves to the start of a free
+one; a pool all held is an error, not growth. What the
 parse returns outlives the block it was read from, so the result type must not
 borrow the input (`'a`): copy what you keep, or `intern(…)` it.
 

@@ -75,6 +75,7 @@ const SMALL: Reading = Reading {
     block: 16,
     max_frame: 256,
     buffers: 4,
+    counting: winnow_grammar::rt::Counting::None,
 };
 
 fn ctx(diagnose: Diagnose) -> ParseContext<()> {
@@ -339,6 +340,7 @@ fn a_recovery_that_skips_further_than_max_frame_says_so() {
             block: 64,
             max_frame: 4096,
             buffers: 4,
+            counting: winnow_grammar::rt::Counting::None,
         },
     );
     assert_eq!(mem.unwrap(), got.unwrap());
@@ -406,5 +408,42 @@ fn the_slice_sees_every_item_and_stops_at_break() {
             }
         });
         assert_eq!(r.unwrap(), ControlFlow::Break(3), "{mode:?}");
+    }
+}
+
+/// Every counting step of the pool (Nikaia's ADR-stream-buffers-v1 D5)
+/// reads the same items: with nothing held past a turn, the step changes
+/// how a buffer is kept, not what is parsed.
+#[test]
+fn every_counting_step_sees_the_same_items() {
+    use winnow_grammar::rt::Counting;
+    let input = entries(40);
+    let want = items_in_memory(&input);
+    for counting in [
+        Counting::None,
+        Counting::Cursor,
+        Counting::Plain,
+        Counting::Shared,
+    ] {
+        for mode in MODES {
+            for step in STEPS {
+                let mut seen = Vec::new();
+                let r = Docs::parse_doc_reader_each(
+                    Trickle {
+                        data: input.as_bytes(),
+                        step,
+                        read: &Cell::new(0),
+                    },
+                    &mut ctx(mode),
+                    Reading { counting, ..SMALL },
+                    |&(k, v): &(&str, i64)| {
+                        seen.push((k.to_string(), v));
+                        ControlFlow::<usize>::Continue(())
+                    },
+                );
+                assert_eq!(seen, want, "{counting:?} {mode:?} step {step}");
+                assert!(r.is_ok(), "{counting:?} {mode:?} step {step}");
+            }
+        }
     }
 }

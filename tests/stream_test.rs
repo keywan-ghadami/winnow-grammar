@@ -57,6 +57,7 @@ fn reading(block: usize, max_frame: usize) -> Reading {
         block,
         max_frame,
         buffers: 4,
+        counting: winnow_grammar::rt::Counting::None,
     }
 }
 

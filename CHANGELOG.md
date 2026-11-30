@@ -5,19 +5,22 @@
 
 ### Added
 
-- **A `#[stream]` reader reads into counted buffers from a pool
-  (`Reading::buffers`).** The read buffer is behind an `Arc`; a `BufView`
-  (`rt::BufView`) of it keeps it where it is after the stream moves on. While
-  no view holds it, it is moved within and read into as before. Where one
-  does, what the stream still needs of it - the unfinished token, and what a
-  diagnosis may parse again - moves to the start of a free buffer of the
-  pool (Nikaia's ADR-stream-buffers-v1 D8), and the held one is read into
-  again only once its last view is gone. The pool holds at most
-  `Reading::buffers` buffers (default 4, at least 2), each allocated when it
-  is first needed; a pool all held is an error at the offset reached, not a
-  pool that grows. `Reading` gains the field: a struct literal of it needs
-  `buffers` or `..Reading::default()`. Nothing hands out a `BufView` yet:
-  the emit sink that holds them is Nikaia's #2852, item 2.
+- **A `#[stream]` reader's pool takes the counting step it is given
+  (`Reading::counting`, `rt::Counting`).** Nikaia's ADR-stream-buffers-v1 D5
+  names four: `None` (the default) reads into one buffer and reuses it in
+  place, with no count, as before; `Cursor` hands out views with no count
+  (`CursorView`) and frees buffers in read order as the one holder says how
+  far it is done; `Plain` counts each buffer with an `Rc` (`PlainView`);
+  `Shared` with an `Arc` (`BufView`, `Send`), whose parts handed over
+  together share one count (`BufView::slice`, `BufView::locate`). Under a
+  count, a buffer a view holds is not read into again: what the stream still
+  needs of it - the unfinished token, and what a diagnosis may parse again -
+  moves to the start of a free buffer of the pool (D8), and a pool all held
+  is an error at the offset reached, not a pool that grows. The pool holds
+  at most `Reading::buffers` (default 4, at least 2; one under `None`), each
+  allocated when first needed. `Reading` gains the fields `buffers` and
+  `counting`: a struct literal of it names them or ends in
+  `..Reading::default()`.
 
 - **`parse_<rule>_str` and `parse_<rule>_str_each`: the slice entries over a
   `&str`.** In a text grammar the input of a `&str` is known to be UTF-8, so

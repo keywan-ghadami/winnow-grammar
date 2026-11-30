@@ -194,6 +194,7 @@ fn more_than_max_frame_without_a_boundary_is_an_error_not_a_bigger_buffer() {
             block: 4,
             max_frame: 16,
             buffers: 4,
+            counting: winnow_grammar::rt::Counting::None,
         },
     )
     .unwrap_err();
@@ -214,6 +215,7 @@ fn more_than_max_frame_without_a_boundary_is_an_error_not_a_bigger_buffer() {
             block: 1,
             max_frame: 16,
             buffers: 4,
+            counting: winnow_grammar::rt::Counting::None,
         },
     );
     assert_eq!(got, totals_whole(&input));
@@ -278,6 +280,7 @@ fn a_boundary_split_by_a_read_is_found() {
             block: 1,
             max_frame: 11,
             buffers: 4,
+            counting: winnow_grammar::rt::Counting::None,
         },
     );
     assert_eq!(got.unwrap(), 1234567895);

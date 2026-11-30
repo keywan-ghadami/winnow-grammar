@@ -99,6 +99,7 @@ const SMALL: Reading = Reading {
     block: 16,
     max_frame: 256,
     buffers: 4,
+    counting: winnow_grammar::rt::Counting::None,
 };
 
 const MODES: [Diagnose; 3] = [Diagnose::Replay, Diagnose::ReplayInPlace, Diagnose::Eager];
@@ -227,6 +228,7 @@ fn items_kept_for_the_diagnosis_are_dropped_once_passed() {
             block: 4096,
             max_frame: 4096,
             buffers: 4,
+            counting: winnow_grammar::rt::Counting::None,
         },
     );
     agree("long", &mem, &got);

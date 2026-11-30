@@ -762,7 +762,7 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
             block: reading.block.max(1),
             lookahead: reading.max_frame.saturating_add(k),
             max_frame: reading.max_frame,
-            buf: reader::Buf::with_pool(reading.buffers),
+            buf: reader::Buf::with_pool(reading.buffers, reading.counting),
             pos: 0,
             prev_item: None,
             reaching: Vec::new(),
@@ -1885,6 +1885,7 @@ impl<'c, K: Kind, S: Clone + std::fmt::Debug, const TRACK: bool>
                 block: 1 << 16,
                 max_frame: usize::MAX / 4,
                 buffers: 4,
+                counting: super::Counting::None,
             },
             k,
         );

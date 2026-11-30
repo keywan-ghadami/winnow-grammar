@@ -120,6 +120,7 @@ fn the_reader_still_runs_the_tracked_copy() {
                 block: 16,
                 max_frame: 256,
                 buffers: 4,
+                counting: winnow_grammar::rt::Counting::None,
             },
         );
         same(&want, &got, &format!("reader {input:?}"));
