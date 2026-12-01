@@ -450,14 +450,16 @@ impl Probe<'_> {
 /// **One attempt of a step of an `_each` parse**: `f` parses on `input`
 /// with its context wrapped in an [`Emitting`](crate::Emitting), whose sink
 /// takes what the attempt's actions emit - items of `each`, with the
-/// lifetime of the window (ADR 28; Nikaia's ADR-stream-buffers-v1 D2: a
-/// borrow for the turn, no count). Where `f` got to is written back to
-/// `input`; what it returned comes back with what it emitted, for the
-/// caller to hand to `each` where the attempt is taken and drop where it is
-/// not.
+/// lifetime of the window: borrowed for the turn, with no count and no copy
+/// (ADR 28). The sink's room for more than one value comes from `spare`.
+/// Where `f` got to is written back to `input`; what it returned comes back
+/// with what it emitted, for the caller to hand to `each` where the attempt
+/// is taken and drop where it is not, and to give the room back
+/// ([`Sink::recycle`](crate::Sink::recycle)).
 #[inline(always)]
 pub fn emitting<'s, V: Clone, C: crate::Ctx, E, R>(
     input: &'s mut InputOf<V, C>,
+    spare: &mut crate::Spare,
     f: impl FnOnce(&mut InputOf<V, crate::Emitting<&'s mut C, E>>) -> R,
 ) -> (R, crate::Sink<E>) {
     let winnow::stream::Stateful { input: at, state } = input;
@@ -465,7 +467,7 @@ pub fn emitting<'s, V: Clone, C: crate::Ctx, E, R>(
         input: at.clone(),
         state: crate::Emitting {
             cx: state,
-            sink: crate::Sink::new(),
+            sink: crate::Sink::from_spare(spare),
         },
     };
     let r = f(&mut step);

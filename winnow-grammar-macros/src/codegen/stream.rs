@@ -304,6 +304,8 @@ impl Codegen<'_> {
             ) -> ::core::result::Result<::core::ops::ControlFlow<__WgB, #ret>, ::winnow_grammar::ParseError> {
                 let mut __broken: ::core::option::Option<__WgB> = ::core::option::Option::None;
                 let __again = false;
+                // The room of the steps' sinks, from one attempt to the next.
+                let mut __wg_spare = ::winnow_grammar::Spare::new();
                 let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, _, __WgS, #reach>::new(
                     reader, context, reading, #k,
                 );
@@ -328,6 +330,7 @@ impl Codegen<'_> {
                     -> ::core::result::Result<::core::ops::ControlFlow<__WgB, #ret>, ::winnow_grammar::ParseError>
                 {
                     let mut __broken: ::core::option::Option<__WgB> = ::core::option::Option::None;
+                    let mut __wg_spare = ::winnow_grammar::Spare::new();
                     let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, _, __WgS, #reach, true>::whole(
                         input, checked, context, #k,
                     );
@@ -429,16 +432,18 @@ impl Codegen<'_> {
                 quote_spanned! {span=>
                     let mut __wg_emitting: ::winnow_grammar::Emitting<_, #elided> = ::winnow_grammar::Emitting {
                         cx: __stream.context(),
-                        sink: ::winnow_grammar::Sink::new(),
+                        sink: ::winnow_grammar::Sink::from_spare(&mut __wg_spare),
                     };
                     let #state = &mut ::winnow_grammar::Act(&mut __wg_emitting);
                 },
                 quote_spanned! {span=>
-                    for __e in __wg_emitting.sink {
+                    let mut __wg_sink = __wg_emitting.sink;
+                    for __e in __wg_sink.drain() {
                         if let ::core::ops::ControlFlow::Break(__b) = ::winnow_grammar::rt::stream::see(__again, &mut each, &__e) {
                             return ::core::result::Result::Ok(::core::ops::ControlFlow::Break(__b));
                         }
                     }
+                    __wg_sink.recycle(&mut __wg_spare);
                 },
             )
         } else {
@@ -809,7 +814,7 @@ impl Codegen<'_> {
                 __acc = ::core::option::Option::Some(__step(__a, __v));
             }
         };
-        let (tap, stopped) = each_tap(each);
+        let (tap, untap, stopped) = each_tap(each);
         let (bounds, at_max, short) = fold_bounds(computed.as_deref(), *min, *max);
         let item_keep = item_keep(
             &self.stream_kind(),
@@ -838,6 +843,7 @@ impl Codegen<'_> {
                     #apply
                     ::core::result::Result::Ok(true)
                 } else {
+                    #untap
                     ::core::result::Result::Ok(false)
                 }
             }, #item_keep)? {}
@@ -872,10 +878,18 @@ impl Codegen<'_> {
         };
         if each {
             quote_spanned! {span=>
-                let (__r, __wg_sink) = ::winnow_grammar::rt::stream::emitting(input, #[inline(always)] |input| {
+                let (__r, mut __wg_sink) = ::winnow_grammar::rt::stream::emitting(input, &mut __wg_spare, #[inline(always)] |input| {
                     ::core::result::Result::<_, ::winnow_grammar::rt::stream::Fail>::Ok(#parse)
                 });
-                let __v = __r?;
+                // An item that fails gives the room back too: at the end of
+                // every window one does.
+                let __v = match __r {
+                    ::core::result::Result::Ok(__v) => __v,
+                    ::core::result::Result::Err(__e) => {
+                        __wg_sink.recycle(&mut __wg_spare);
+                        return ::core::result::Result::Err(__e);
+                    }
+                };
             }
         } else {
             quote_spanned! {span=> let __v = #parse; }
@@ -1065,15 +1079,16 @@ fn step_call(
     // `chunk_each` came back.
     quote_spanned! {span=>
         |input: &mut #view, pass: &::winnow_grammar::rt::stream::Pass, _: usize, __wg_probe: ::core::option::Option<&mut ::winnow_grammar::rt::stream::Probe<'_>>| {
-            let (__r, __wg_sink) = ::winnow_grammar::rt::stream::emitting(input, |input| { #call });
+            let (__r, mut __wg_sink) = ::winnow_grammar::rt::stream::emitting(input, &mut __wg_spare, |input| { #call });
             if __r.is_ok() && !__wg_sink.is_empty() && ::winnow_grammar::rt::stream::taken(input, pass, __wg_probe) {
-                for __e in __wg_sink {
+                for __e in __wg_sink.drain() {
                     if let ::core::ops::ControlFlow::Break(__b) = ::winnow_grammar::rt::stream::see(__again, &mut each, &__e) {
                         __broken = ::core::option::Option::Some(__b);
                         return ::core::result::Result::Err(::winnow_grammar::rt::stream::Fail::Stop);
                     }
                 }
             }
+            __wg_sink.recycle(&mut __wg_spare);
             __r
         }
     }
@@ -1219,10 +1234,11 @@ fn at_max_check(
     }
 }
 
-/// For `_reader_each`: the check that hands each item to the caller before
-/// the step takes it (and stops the parse on `Break`), and the check after
-/// the loop that returns that `Break`. Empty otherwise.
-fn each_tap(each: bool) -> (TokenStream, TokenStream) {
+/// For `_each`: the check that hands each item to the caller before the
+/// step takes it (and stops the parse on `Break`), what gives the sink's
+/// room back where the item is not taken, and the check after the loop that
+/// returns that `Break`. Empty otherwise.
+fn each_tap(each: bool) -> (TokenStream, TokenStream, TokenStream) {
     let span = Span::mixed_site();
     // `_reader_each`: the caller sees the item before the step takes it,
     // and may stop the parse there - and before the item, what its parse
@@ -1230,17 +1246,19 @@ fn each_tap(each: bool) -> (TokenStream, TokenStream) {
     if each {
         (
             quote_spanned! {span=>
-                for __e in __wg_sink {
+                for __e in __wg_sink.drain() {
                     if let ::core::ops::ControlFlow::Break(__b) = ::winnow_grammar::rt::stream::see(__again, &mut each, &__e) {
                         __broken = ::core::option::Option::Some(__b);
                         return ::core::result::Result::Err(::winnow_grammar::rt::stream::Fail::Stop);
                     }
                 }
+                __wg_sink.recycle(&mut __wg_spare);
                 if let ::core::ops::ControlFlow::Break(__b) = ::winnow_grammar::rt::stream::see(__again, &mut each, &__v) {
                     __broken = ::core::option::Option::Some(__b);
                     return ::core::result::Result::Err(::winnow_grammar::rt::stream::Fail::Stop);
                 }
             },
+            quote_spanned! {span=> __wg_sink.recycle(&mut __wg_spare); },
             quote_spanned! {span=>
                 if let ::core::option::Option::Some(__b) = __broken.take() {
                     return ::core::result::Result::Ok(::core::ops::ControlFlow::Break(__b));
@@ -1248,7 +1266,7 @@ fn each_tap(each: bool) -> (TokenStream, TokenStream) {
             },
         )
     } else {
-        (quote! {}, quote! {})
+        (quote! {}, quote! {}, quote! {})
     }
 }
 

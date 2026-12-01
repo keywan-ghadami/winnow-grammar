@@ -566,8 +566,10 @@ impl<C: Emits<T> + ?Sized, T> Emits<T> for &mut C {
 /// **What one attempt of a step emitted**, oldest first: handed to `each`
 /// where the attempt is taken, dropped with it where it is not (ADR 28).
 /// The first value is held in place, so a step that emits one allocates
-/// nothing. An implementation detail, public because the generated code
-/// reaches it.
+/// nothing; the room for more comes from a [`Spare`] and goes back to it
+/// ([`Sink::recycle`]), so a step that emits two or more allocates once per
+/// parse, not once per attempt. An implementation detail, public because
+/// the generated code reaches it.
 #[doc(hidden)]
 pub struct Sink<E> {
     first: Option<E>,
@@ -575,12 +577,21 @@ pub struct Sink<E> {
 }
 
 impl<E> Sink<E> {
-    /// Nothing held.
+    /// Nothing held, and no room for more.
     #[inline(always)]
     pub const fn new() -> Self {
         Sink {
             first: None,
             more: Vec::new(),
+        }
+    }
+
+    /// Nothing held, with the room `spare` kept for more.
+    #[inline(always)]
+    pub fn from_spare(spare: &mut Spare) -> Self {
+        Sink {
+            first: None,
+            more: spare.take(),
         }
     }
 
@@ -603,6 +614,19 @@ impl<E> Sink<E> {
     pub fn is_empty(&self) -> bool {
         self.first.is_none()
     }
+
+    /// Hands out what is held, oldest first, keeping the room.
+    #[inline]
+    pub fn drain(&mut self) -> impl Iterator<Item = E> + '_ {
+        self.first.take().into_iter().chain(self.more.drain(..))
+    }
+
+    /// Gives the room for more back to `spare`, for the next attempt; what
+    /// is still held is dropped.
+    #[inline]
+    pub fn recycle(self, spare: &mut Spare) {
+        spare.put(self.more);
+    }
 }
 
 impl<E> Default for Sink<E> {
@@ -617,6 +641,105 @@ impl<E> IntoIterator for Sink<E> {
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
         self.first.into_iter().chain(self.more)
+    }
+}
+
+/// **The room of an emptied `Vec`, kept for the next one**, whatever its
+/// element type: what lets a [`Sink`] of items that view one window reuse
+/// the allocation of a sink of the same items over an earlier window - the
+/// same type but for a lifetime, which a `Vec` of its own cannot hold
+/// across. Handed out again only for a type of the same size and alignment,
+/// as `Vec::from_raw_parts` requires; for any other it hands out a new
+/// `Vec` and keeps what it has. An implementation detail, public because
+/// the generated code reaches it.
+#[doc(hidden)]
+pub struct Spare {
+    ptr: std::ptr::NonNull<u8>,
+    /// Elements of the room; 0 while there is none.
+    cap: usize,
+    size: usize,
+    align: usize,
+}
+
+// SAFETY: a `Spare` holds an allocation and no value in it; the allocation
+// is reached only through `&mut self`.
+unsafe impl Send for Spare {}
+// SAFETY: as for `Send`: nothing is reached through `&Spare`.
+unsafe impl Sync for Spare {}
+
+impl Spare {
+    /// No room.
+    pub const fn new() -> Self {
+        Spare {
+            ptr: std::ptr::NonNull::dangling(),
+            cap: 0,
+            size: 0,
+            align: 1,
+        }
+    }
+
+    /// An empty `Vec`, with the room kept where it fits `T`.
+    #[inline]
+    pub fn take<T>(&mut self) -> Vec<T> {
+        if self.cap == 0
+            || self.size != std::mem::size_of::<T>()
+            || self.align != std::mem::align_of::<T>()
+        {
+            return Vec::new();
+        }
+        let cap = std::mem::replace(&mut self.cap, 0);
+        // SAFETY: `ptr` was allocated by a `Vec` (`put`) of `cap` elements
+        // of this size and alignment, which is what `from_raw_parts` needs
+        // of `T`; the length is 0, so no element is read.
+        unsafe { Vec::from_raw_parts(self.ptr.as_ptr().cast::<T>(), 0, cap) }
+    }
+
+    /// Keeps the room of `v`, emptied; a room kept before is freed.
+    #[inline]
+    pub fn put<T>(&mut self, mut v: Vec<T>) {
+        if v.capacity() == 0 || std::mem::size_of::<T>() == 0 {
+            return;
+        }
+        v.clear();
+        self.free();
+        let mut v = std::mem::ManuallyDrop::new(v);
+        self.ptr = std::ptr::NonNull::new(v.as_mut_ptr().cast::<u8>())
+            .expect("a Vec with room of a sized type has allocated");
+        self.cap = v.capacity();
+        self.size = std::mem::size_of::<T>();
+        self.align = std::mem::align_of::<T>();
+    }
+
+    fn free(&mut self) {
+        if self.cap == 0 {
+            return;
+        }
+        let cap = std::mem::replace(&mut self.cap, 0);
+        // SAFETY: the layout a `Vec` of `cap` elements of this size and
+        // alignment allocated with (`Layout::array`), from the global
+        // allocator `Vec` uses.
+        unsafe {
+            let layout = std::alloc::Layout::from_size_align_unchecked(self.size * cap, self.align);
+            std::alloc::dealloc(self.ptr.as_ptr(), layout);
+        }
+    }
+}
+
+impl Default for Spare {
+    fn default() -> Self {
+        Spare::new()
+    }
+}
+
+impl Drop for Spare {
+    fn drop(&mut self) {
+        self.free();
+    }
+}
+
+impl std::fmt::Debug for Spare {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Spare").field("cap", &self.cap).finish()
     }
 }
 
