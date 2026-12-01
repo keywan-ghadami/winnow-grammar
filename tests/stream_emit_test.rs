@@ -408,3 +408,83 @@ fn two_each_rules_of_different_item_types_share_their_rules() {
     assert_eq!(r.unwrap(), ControlFlow::Continue(2));
     assert_eq!(nums, [1, 2]);
 }
+
+// --- A step at the end of the stream is parsed once, emits and all --------
+
+/// Counts the runs of the actions of `head` and `tail` across the copies the
+/// stream takes of the state (a copy shares the counts), and keeps what they
+/// did to the state itself (a copy rolled back loses it).
+#[derive(Debug, Clone, Default)]
+pub struct Runs {
+    pub heads: std::rc::Rc<Cell<usize>>,
+    pub tails: std::rc::Rc<Cell<usize>>,
+    pub done: usize,
+}
+
+grammar! {
+    grammar Ends {
+        use super::Runs;
+        state Runs;
+
+        #[stream(each)]
+        pub doc -> usize =
+            _h:head n:fold(word, || 0usize, |n: usize, _w: String| n + 1) _t:tail -> { n }
+        head -> () = "%" raw_ident -> {
+            let c = _state.user().heads.clone();
+            c.set(c.get() + 1);
+            _state.user().done += 1;
+            _state.emit("head".to_string());
+        }
+        word -> String = "#" w:raw_ident -> { w.to_string() }
+        tail -> () = d:"."? -> {
+            if d.is_some() {
+                let c = _state.user().tails.clone();
+                c.set(c.get() + 1);
+                _state.user().done += 1;
+                _state.emit("tail".to_string());
+            }
+        }
+    }
+}
+
+/// A prefix that is the whole input, and a suffix that ends it, each touch
+/// the end of what was read and emit. Whether more comes is found out by a
+/// read from inside the step, so the attempt is taken as it is: its actions
+/// run once and what it emitted reaches `each` once - never parsed again over
+/// the same bytes - in every mode. Read a byte at a time a step is parsed
+/// again where more input did come, and the state is that of one run.
+#[test]
+fn a_step_that_ends_an_each_stream_is_parsed_once() {
+    for (input, want, done) in [
+        ("%title", &["head"][..], 1),
+        ("%t #a #b .", &["head", "a", "b", "tail"][..], 2),
+    ] {
+        for mode in MODES {
+            for step in STEPS {
+                let mut ctx = ParseContext::with_state(Runs::default());
+                ctx.diagnose = mode;
+                let mut seen = Vec::new();
+                let r = Ends::parse_doc_reader_each(
+                    Trickle {
+                        data: input.as_bytes(),
+                        step,
+                        read: &Cell::new(0),
+                    },
+                    &mut ctx,
+                    SMALL,
+                    |v: &String| {
+                        seen.push(v.clone());
+                        ControlFlow::<usize>::Continue(())
+                    },
+                );
+                assert!(r.is_ok(), "{input:?} {mode:?} step {step}: {r:?}");
+                assert_eq!(seen, want, "{input:?} {mode:?} step {step}");
+                assert_eq!(ctx.user_state.done, done, "{input:?} {mode:?} step {step}");
+                if step == 1 << 20 {
+                    let runs = ctx.user_state.heads.get() + ctx.user_state.tails.get();
+                    assert_eq!(runs, done, "{input:?} {mode:?}: actions run");
+                }
+            }
+        }
+    }
+}

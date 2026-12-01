@@ -551,8 +551,9 @@ impl Codegen<'_> {
         );
         let prefix_keep = step_keep(&self.stream_kind(), view, &prefix_fn, &clones(&params));
         let stopped = chunk_stopped(self.each_body.get());
+        let chunk = chunk_fn(self.each_body.get());
         let prefix = quote_spanned! {span=>
-            let __wg_chunk = __stream.chunk(&[#(#rules),*], #prefix_call, #prefix_keep);
+            let __wg_chunk = __stream.#chunk(&[#(#rules),*], #prefix_call, #prefix_keep);
             #stopped
             let ((#(#c_names,)*), (#(#a_names,)*)) = __wg_chunk?;
         };
@@ -624,8 +625,9 @@ impl Codegen<'_> {
         );
         let suffix_keep = step_keep(&self.stream_kind(), view, &suffix_fn, &clones(&s_in));
         let stopped = chunk_stopped(self.each_body.get());
+        let chunk = chunk_fn(self.each_body.get());
         quote_spanned! {span=>
-            let __wg_chunk = __stream.chunk(&[#(#rules),*], #suffix_call, #suffix_keep);
+            let __wg_chunk = __stream.#chunk(&[#(#rules),*], #suffix_call, #suffix_keep);
             #stopped
             let (#(#r_names,)*) = __wg_chunk?;
         }
@@ -1057,12 +1059,14 @@ fn step_call(
     // `_each`: the step parses with a sink for what its actions emit, typed
     // by the items with the window's lifetime, and hands it to `each` where
     // the stream takes the attempt - inside the step, while the window it
-    // views is there (ADR 28). A `Break` there ends the parse: kept in
-    // `__broken`, returned once `chunk` came back.
+    // views is there (ADR 28); the probe finds out whether a window the
+    // attempt touched the end of is the last (`Stream::chunk_each`). A
+    // `Break` there ends the parse: kept in `__broken`, returned once
+    // `chunk_each` came back.
     quote_spanned! {span=>
-        |input: &mut #view, pass: &::winnow_grammar::rt::stream::Pass, _: usize| {
+        |input: &mut #view, pass: &::winnow_grammar::rt::stream::Pass, _: usize, __wg_probe: ::core::option::Option<&mut ::winnow_grammar::rt::stream::Probe<'_>>| {
             let (__r, __wg_sink) = ::winnow_grammar::rt::stream::emitting(input, |input| { #call });
-            if __r.is_ok() && !__wg_sink.is_empty() && ::winnow_grammar::rt::stream::taken(input, pass) {
+            if __r.is_ok() && !__wg_sink.is_empty() && ::winnow_grammar::rt::stream::taken(input, pass, __wg_probe) {
                 for __e in __wg_sink {
                     if let ::core::ops::ControlFlow::Break(__b) = ::winnow_grammar::rt::stream::see(__again, &mut each, &__e) {
                         __broken = ::core::option::Option::Some(__b);
@@ -1245,6 +1249,17 @@ fn each_tap(each: bool) -> (TokenStream, TokenStream) {
         )
     } else {
         (quote! {}, quote! {})
+    }
+}
+
+/// The `Stream` method that runs a prefix or suffix step: under `_each`
+/// the one whose steps get a probe (`Stream::chunk_each`).
+fn chunk_fn(each: bool) -> syn::Ident {
+    let span = Span::mixed_site();
+    if each {
+        format_ident!("chunk_each", span = span)
+    } else {
+        format_ident!("chunk", span = span)
     }
 }
 

@@ -60,6 +60,29 @@ impl Buf {
         Ok(got)
     }
 
+    /// Room for a read past what has been read, made as [`Buf::read_from`]
+    /// makes it for `n` bytes, where there is none.
+    pub(crate) fn reserve(&mut self, n: usize) {
+        if self.data.len() == self.filled {
+            let need = self.filled + n.max(1);
+            self.data.resize(need.max(self.data.len() * 2), 0);
+        }
+    }
+
+    /// What has been read, and the room past it to read into while that is
+    /// viewed ([`Buf::extend_read`] counts what went there).
+    pub(crate) fn split_tail(&mut self) -> (&[u8], &mut [u8]) {
+        let (read, tail) = self.data.split_at_mut(self.filled);
+        (read, tail)
+    }
+
+    /// `got` bytes were read into the room [`Buf::split_tail`] gave, which
+    /// was `asked` long.
+    pub(crate) fn extend_read(&mut self, got: usize, asked: usize) {
+        self.short = got < asked;
+        self.filled += got;
+    }
+
     /// How much of the first `k` bytes may go while the line the `k`-th is
     /// on stays, for an error's excerpt: all of them, unless that line began
     /// within `limit` bytes before - a line longer than that is cut, so the

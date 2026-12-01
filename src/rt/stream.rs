@@ -389,14 +389,62 @@ pub fn commit<B: Slice, Cx: crate::Ctx>(input: &InputOf<B, Cx>, pass: &Pass) -> 
     !pass.replay && input.current_token_start() > 0 && (pass.last || !input.state.cx().touched)
 }
 
-/// Whether the attempt of a prefix, a suffix or the end just parsed is
-/// taken where it matched: the stream parses it again only where it
-/// depended on the end of a window short of the last, and a replay is never
-/// taken. A step of an `_each` parse hands what it emitted to `each` when
-/// this holds (ADR 28).
+/// Whether the attempt of a prefix or a suffix just parsed is taken where
+/// it matched: a replay never is, and an attempt that depended on the end of
+/// its window is only where that end is the stream's. A step of an `_each`
+/// parse hands what it emitted to `each` when this holds (ADR 28).
+///
+/// Where the attempt touched the end of a window that may not be the last,
+/// `probe` reads on to find out ([`Probe::at_end`]): nothing more is the end
+/// of the stream, and the attempt is taken as it is - never parsed again
+/// over the same bytes, so its actions run once.
 #[inline]
-pub fn taken<B: Slice, Cx: crate::Ctx>(input: &InputOf<B, Cx>, pass: &Pass) -> bool {
-    !pass.replay && (pass.last || !input.state.cx().touched)
+pub fn taken<B: Slice, Cx: crate::Ctx>(
+    input: &InputOf<B, Cx>,
+    pass: &Pass,
+    probe: Option<&mut Probe<'_>>,
+) -> bool {
+    !pass.replay && (pass.last || !input.state.cx().touched || probe.is_some_and(|p| p.at_end()))
+}
+
+/// **Whether the window of an `_each` step's attempt is the rest of the
+/// stream**, asked from inside the step while what it emitted views the
+/// window ([`taken`]). The stream does not know until a read returns
+/// nothing; the probe makes that read into the free end of the buffer, past
+/// what the window views, so nothing the attempt holds moves. What it reads
+/// stays there for the next attempt: no copy.
+#[doc(hidden)]
+pub struct Probe<'p> {
+    reader: &'p mut dyn Read,
+    /// The buffer past what has been read.
+    tail: &'p mut [u8],
+    got: usize,
+    eof: &'p mut bool,
+    /// The window ends where what has been read ends: at the end of the
+    /// stream it is all of it (text may end in a character cut short).
+    whole: bool,
+    asked: bool,
+}
+
+impl Probe<'_> {
+    /// Whether nothing comes after the window: one read, the first time it
+    /// is asked, when the end is not known yet. A read that fails answers
+    /// `false`; the stream's next read meets the error.
+    pub fn at_end(&mut self) -> bool {
+        if !self.asked && !*self.eof {
+            self.asked = true;
+            loop {
+                match self.reader.read(self.tail) {
+                    Ok(0) => *self.eof = true,
+                    Ok(n) => self.got = n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {}
+                }
+                break;
+            }
+        }
+        *self.eof && self.got == 0 && self.whole
+    }
 }
 
 /// **One attempt of a step of an `_each` parse**: `f` parses on `input`
@@ -867,7 +915,35 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
         F: for<'w, 'x> FnMut(&mut Step<'w, 'x, K, S>, &Pass, usize) -> Result<T, Fail>,
         G: FnOnce() -> Replayer<'c, K, S>,
     {
-        let r = self.run(rules, &mut f, keep);
+        let mut f = |input: &mut Step<'_, '_, K, S>,
+                     pass: &Pass,
+                     n: usize,
+                     _: Option<&mut Probe<'_>>| { f(input, pass, n) };
+        let r = self.run::<T, _, G, false>(rules, &mut f, keep);
+        self.finished(r)
+    }
+
+    /// [`Stream::chunk`] for a step of an `_each` parse: `f` gets a
+    /// [`Probe`] beside, for [`taken`] - where the attempt touched the end
+    /// of the window, whether more input comes decides whether it is taken
+    /// and what it emitted handed on, and the probe finds out without
+    /// parsing the step again (ADR 28).
+    pub fn chunk_each<T, F, G>(
+        &mut self,
+        rules: &'static [&'static str],
+        mut f: F,
+        keep: G,
+    ) -> Result<T, ParseError>
+    where
+        F: for<'w, 'x> FnMut(
+            &mut Step<'w, 'x, K, S>,
+            &Pass,
+            usize,
+            Option<&mut Probe<'_>>,
+        ) -> Result<T, Fail>,
+        G: FnOnce() -> Replayer<'c, K, S>,
+    {
+        let r = self.run::<T, F, G, true>(rules, &mut f, keep);
         self.finished(r)
     }
 
@@ -1286,15 +1362,21 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
         Err(e)
     }
 
-    /// The step of [`Stream::chunk`].
-    fn run<T, F, G>(
+    /// The step of [`Stream::chunk`], and under `EACH` of
+    /// [`Stream::chunk_each`]: its attempts get a [`Probe`].
+    fn run<T, F, G, const EACH: bool>(
         &mut self,
         rules: &'static [&'static str],
         f: &mut F,
         keep: G,
     ) -> Result<T, ParseError>
     where
-        F: for<'w, 'x> FnMut(&mut Step<'w, 'x, K, S>, &Pass, usize) -> Result<T, Fail>,
+        F: for<'w, 'x> FnMut(
+            &mut Step<'w, 'x, K, S>,
+            &Pass,
+            usize,
+            Option<&mut Probe<'_>>,
+        ) -> Result<T, Fail>,
         G: FnOnce() -> Replayer<'c, K, S>,
     {
         let mut keep = Some(keep);
@@ -1332,7 +1414,11 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
             if TRACK {
                 self.context().reach = usize::MAX;
             }
-            let (r, touched) = self.attempt(self.pos, rules, f, first, None);
+            if EACH && !WHOLE && !last {
+                // Room past what was read, for the probe to read into.
+                self.buf.reserve(self.block);
+            }
+            let (r, touched) = self.attempt::<T, F, EACH>(self.pos, rules, f, first, None);
             // `each` asked to stop at what the step emitted: taken, nothing
             // after it is parsed (ADR 28). The generated code returns the
             // `Break` it kept before it looks at this error.
@@ -1349,15 +1435,14 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
                 let more = window.max(self.block);
                 // In stream positions: a read may drop what lies before.
                 let before = self.base + self.visible;
+                if EACH {
+                    // What the attempt's probe read, or the end it found.
+                    self.validate()?;
+                }
                 while self.base + self.visible == before && !self.eof {
                     self.read_once(more)?;
                 }
-                // In an `_each` parse a step hands what it emitted to `each`
-                // only where it knows it is taken, which an attempt that
-                // touched the end of a window short of the last does not:
-                // parsed again as the last, it does (ADR 28).
-                let again = self.context().emitting && r.is_ok();
-                if again || self.base + self.visible != before || self.visible != filled!(self) {
+                if self.base + self.visible != before || self.visible != filled!(self) {
                     // What the attempt's cut set aside comes back: it is
                     // parsed again, and sets it aside again if it still cuts.
                     self.cut_end(depth);
@@ -1396,7 +1481,10 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
                         self.context().user_state = s;
                     }
                     self.flush();
-                    match self.attempt(self.pos, rules, f, diagnose, None).0 {
+                    match self
+                        .attempt::<T, F, EACH>(self.pos, rules, f, diagnose, None)
+                        .0
+                    {
                         Ok((v, consumed)) => {
                             self.pos += consumed;
                             Ok(v)
@@ -1427,7 +1515,12 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
         snapshot: Option<S>,
         last: bool,
     ) where
-        F: for<'w, 'x> FnMut(&mut Step<'w, 'x, K, S>, &Pass, usize) -> Result<T, Fail>,
+        F: for<'w, 'x> FnMut(
+            &mut Step<'w, 'x, K, S>,
+            &Pass,
+            usize,
+            Option<&mut Probe<'_>>,
+        ) -> Result<T, Fail>,
     {
         // What the fast pass recovered stays; the replay's goes - and so
         // does what it emitted.
@@ -1445,7 +1538,7 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
             last,
             replay: true,
         };
-        let (_, touched) = self.attempt(self.pos, rules, f, pass, None);
+        let (_, touched) = self.attempt::<T, F, false>(self.pos, rules, f, pass, None);
         if touched && !last {
             self.furthest = before.0;
             self.cut_stash.truncate(before.1);
@@ -1568,12 +1661,16 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
                 ..
             } = p;
             let mut run =
-                |input: &mut Step<'_, '_, K, S>, pass: &Pass, n: usize| run.rerun(input, pass, n);
+                |input: &mut Step<'_, '_, K, S>,
+                 pass: &Pass,
+                 n: usize,
+                 _: Option<&mut Probe<'_>>| run.rerun(input, pass, n);
             self.context().user_state = state;
             match what {
                 Replay::Chunk(start) => {
                     let before = (self.furthest.clone(), self.cut_stash.len());
-                    let (_, touched) = self.attempt(start, rules, &mut run, pass, None);
+                    let (_, touched) =
+                        self.attempt::<(), _, false>(start, rules, &mut run, pass, None);
                     // Over input that is not all there it records nothing.
                     if touched && !last {
                         self.furthest = before.0;
@@ -1582,7 +1679,7 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
                 }
                 Replay::Ended(items) => {
                     for (start, n) in items.iter() {
-                        let _ = self.attempt(start, rules, &mut run, pass, Some(n));
+                        let _ = self.attempt::<(), _, false>(start, rules, &mut run, pass, Some(n));
                     }
                 }
             }
@@ -1662,8 +1759,10 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
     /// end of a fold is recorded rather than returned.
     ///
     /// The context is lent to the step ([`Step`]), not moved in and back.
+    /// Under `EACH` the step gets a [`Probe`] into the free end of the
+    /// buffer; what it read there counts as read once the step returned.
     #[allow(clippy::type_complexity)]
-    fn attempt<T, F>(
+    fn attempt<T, F, const EACH: bool>(
         &mut self,
         start: usize,
         rules: &[&'static str],
@@ -1672,7 +1771,12 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
         item: Option<usize>,
     ) -> (Result<(T, usize), Fail>, bool)
     where
-        F: for<'w, 'x> FnMut(&mut Step<'w, 'x, K, S>, &Pass, usize) -> Result<T, Fail>,
+        F: for<'w, 'x> FnMut(
+            &mut Step<'w, 'x, K, S>,
+            &Pass,
+            usize,
+            Option<&mut Probe<'_>>,
+        ) -> Result<T, Fail>,
     {
         let origin = self.base + start;
         let visible = self.visible;
@@ -1681,13 +1785,42 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
             .as_deref_mut()
             .expect("the context is back between steps");
         let recovered = begin_attempt(ctx, origin, rules, &pass);
+        if EACH && !WHOLE {
+            let whole = visible == self.buf.len();
+            let (read, tail) = self.buf.split_tail();
+            let asked = tail.len();
+            let mut probe = Probe {
+                reader: &mut self.reader,
+                tail,
+                got: 0,
+                eof: &mut self.eof,
+                whole,
+                asked: false,
+            };
+            // The view ends here, before the stream takes the context back.
+            let (r, touched) = {
+                let mut input = InputOf {
+                    input: winnow::stream::LocatingSlice::new(K::view(&read[start..visible])),
+                    state: ctx,
+                };
+                let r = f(&mut input, &pass, item.unwrap_or(0), Some(&mut probe));
+                let consumed = input.current_token_start();
+                let r = attempt_result(r, consumed, item, rules, input.state);
+                (r, input.state.touched)
+            };
+            let got = probe.got;
+            if got > 0 {
+                self.buf.extend_read(got, asked);
+            }
+            return (self.end_attempt(r, origin, recovered), touched);
+        }
         // The view ends here, before the stream takes the context back.
         let (r, touched) = {
             let mut input = InputOf {
                 input: winnow::stream::LocatingSlice::new(K::view(&bytes!(self)[start..visible])),
                 state: ctx,
             };
-            let r = f(&mut input, &pass, item.unwrap_or(0));
+            let r = f(&mut input, &pass, item.unwrap_or(0), None);
             let consumed = input.current_token_start();
             let r = attempt_result(r, consumed, item, rules, input.state);
             (r, input.state.touched)
