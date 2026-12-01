@@ -30,6 +30,11 @@ pub struct Buf {
     line_start: usize,
     /// The last read returned less than it was asked: the end may be next.
     short: bool,
+    /// How far [`Buf::droppable`] has looked for a `\n`, and the last one
+    /// it found before that: what it looked at it does not look at again,
+    /// so that a long line costs one pass, not one per read.
+    scanned: usize,
+    newline: Option<usize>,
 }
 
 impl Buf {
@@ -52,6 +57,9 @@ impl Buf {
         let free = self.data.len() - self.filled;
         if free < n && !(self.short && free > 0) {
             let need = self.filled + n;
+            // A move, at most, of what has been read.
+            #[cfg(test)]
+            copied::add(self.filled);
             self.data.resize(need.max(self.data.len() * 2), 0);
         }
         let end = (self.filled + n).min(self.data.len());
@@ -66,6 +74,8 @@ impl Buf {
     pub(crate) fn reserve(&mut self, n: usize) {
         if self.data.len() == self.filled {
             let need = self.filled + n.max(1);
+            #[cfg(test)]
+            copied::add(self.filled);
             self.data.resize(need.max(self.data.len() * 2), 0);
         }
     }
@@ -88,8 +98,20 @@ impl Buf {
     /// on stays, for an error's excerpt: all of them, unless that line began
     /// within `limit` bytes before - a line longer than that is cut, so the
     /// bound on memory holds for one long line too.
-    pub(crate) fn droppable(&self, k: usize, limit: usize) -> usize {
-        match memchr::memrchr(b'\n', &self.data[..k]) {
+    pub(crate) fn droppable(&mut self, k: usize, limit: usize) -> usize {
+        let newline = if k >= self.scanned {
+            if let Some(i) = memchr::memrchr(b'\n', &self.data[self.scanned..k]) {
+                self.newline = Some(self.scanned + i);
+            }
+            self.scanned = k;
+            self.newline
+        } else {
+            match self.newline {
+                Some(i) if i < k => Some(i),
+                _ => memchr::memrchr(b'\n', &self.data[..k]),
+            }
+        };
+        match newline {
             Some(i) if k - (i + 1) <= limit => i + 1,
             Some(_) => k,
             None if self.line_start == self.dropped && k <= limit => 0,
@@ -105,6 +127,8 @@ impl Buf {
             self.line_start = self.dropped + i + 1;
         }
         self.dropped += k;
+        self.scanned = self.scanned.saturating_sub(k);
+        self.newline = self.newline.and_then(|i| i.checked_sub(k));
         #[cfg(test)]
         copied::add(self.filled - k);
         self.data.copy_within(k..self.filled, 0);
@@ -152,7 +176,7 @@ pub trait Buffer {
     fn shelf(&self, start: usize) -> Self::Shelf<'_>;
     /// How much of the first `k` bytes may go while the line the `k`-th is
     /// on stays, for an error's excerpt; see [`Buf::droppable`].
-    fn droppable(&self, k: usize, limit: usize) -> usize;
+    fn droppable(&mut self, k: usize, limit: usize) -> usize;
     /// Drops what lies before `keep` where that costs no more than it
     /// saves - a move within the buffer only of a block or more - and says
     /// how much went.
@@ -203,7 +227,7 @@ impl Buffer for Buf {
     fn shelf(&self, _: usize) {}
 
     #[inline(always)]
-    fn droppable(&self, k: usize, limit: usize) -> usize {
+    fn droppable(&mut self, k: usize, limit: usize) -> usize {
         Buf::droppable(self, k, limit)
     }
 

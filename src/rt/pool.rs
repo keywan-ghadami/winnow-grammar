@@ -322,6 +322,10 @@ pub struct Pool {
     line_start: usize,
     /// The last read returned less than it was asked.
     short: bool,
+    /// How far [`Pool::droppable`] has looked for a `\n`, and the last one
+    /// it found before that, as in `Buf`: a long line costs one pass.
+    scanned: usize,
+    newline: Option<usize>,
 }
 
 impl Pool {
@@ -512,6 +516,8 @@ impl Buffer for Pool {
             lines: 0,
             line_start: 0,
             short: false,
+            scanned: 0,
+            newline: None,
         }
     }
 
@@ -537,14 +543,45 @@ impl Buffer for Pool {
         Shelf::of(&self.seg_of(start).buf)
     }
 
-    fn droppable(&self, k: usize, limit: usize) -> usize {
-        let newline = self.parts().rev().find_map(|(seg, end)| {
-            let hi = end.min(k);
-            (hi > seg.start)
-                .then(|| memchr::memrchr(b'\n', &seg.bytes()[..hi - seg.start]))
-                .flatten()
-                .map(|i| seg.start + i)
-        });
+    fn droppable(&mut self, k: usize, limit: usize) -> usize {
+        // Only bytes still kept count: a `\n` found in what went since is
+        // no longer there to begin the line.
+        let first = self.behind.first().map_or(self.cur.start, |s| s.start);
+        let found = if k >= self.scanned {
+            let from = self.scanned.max(first);
+            let at = self.behind.partition_point(|s| s.start <= from);
+            let n = self.behind.len();
+            for i in at.saturating_sub(1)..=n {
+                let (seg, end) = if i < n {
+                    let end = self.behind.get(i + 1).map_or(self.cur.start, |s| s.start);
+                    (&self.behind[i], end)
+                } else {
+                    (&self.cur, self.cur.end())
+                };
+                let (lo, hi) = (from.max(seg.start), end.min(k));
+                if lo < hi {
+                    if let Some(i) =
+                        memchr::memrchr(b'\n', &seg.bytes()[lo - seg.start..hi - seg.start])
+                    {
+                        self.newline = Some(lo + i);
+                    }
+                }
+            }
+            self.scanned = k;
+            self.newline
+        } else {
+            match self.newline {
+                Some(i) if i < k => Some(i),
+                _ => self.parts().rev().find_map(|(seg, end)| {
+                    let hi = end.min(k);
+                    (hi > seg.start)
+                        .then(|| memchr::memrchr(b'\n', &seg.bytes()[..hi - seg.start]))
+                        .flatten()
+                        .map(|i| seg.start + i)
+                }),
+            }
+        };
+        let newline = found.filter(|&i| i >= first);
         match newline {
             Some(i) if k - (i + 1) <= limit => i + 1,
             Some(_) => k,
@@ -561,6 +598,8 @@ impl Buffer for Pool {
         let shift = self.behind.first().map_or(self.cur.start, |s| s.start);
         if shift > 0 {
             self.dropped += shift;
+            self.scanned = self.scanned.saturating_sub(shift);
+            self.newline = self.newline.and_then(|i| i.checked_sub(shift));
             for seg in &mut self.behind {
                 seg.start -= shift;
                 seg.visible -= shift;
