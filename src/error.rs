@@ -146,14 +146,18 @@ pub struct Excerpt {
     /// 1-based, counted in `\n`.
     pub line: usize,
     /// 1-based, in characters - or in bytes where the line began in input
-    /// the stream had already dropped, which a line longer than the buffer
-    /// can.
+    /// the stream had already dropped ([`truncated`](Excerpt::truncated)).
     pub column: usize,
     /// The line, without its ending, from its start or from the oldest byte
     /// the stream still had; shown lossily where it is not UTF-8.
     pub text: String,
     /// Where the error is in `text`, on a character boundary.
     pub at: usize,
+    /// The line began before `text`, in input the stream had dropped: a
+    /// stream keeps at most 256 bytes of a line before what it still needs
+    /// (`rt::reader::LINE_KEPT`), so a longer line costs no move and no
+    /// memory for its excerpt. Rendered with a leading `…`.
+    pub truncated: bool,
 }
 
 impl ParseError {
@@ -515,7 +519,13 @@ impl ParseError {
                 _ => 1,
             };
             s.push('\n');
-            s.push_str(&crate::span::caret_line(&x.text, x.line, x.at, width));
+            if x.truncated {
+                let text = format!("…{}", x.text);
+                let at = x.at + '…'.len_utf8();
+                s.push_str(&crate::span::caret_line(&text, x.line, at, width));
+            } else {
+                s.push_str(&crate::span::caret_line(&x.text, x.line, x.at, width));
+            }
         }
         if !self.undiagnosed {
             self.push_notes(&mut s);

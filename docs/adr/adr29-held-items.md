@@ -132,11 +132,26 @@ change: each change copies the cut step once, together fewer than twice its
 bytes. Positions stay relative to the oldest byte the stream keeps; a
 buffer behind goes when nothing the stream needs lies in it.
 
-The start of a line, which the excerpt keeps, is searched for once per byte:
-both buffer types remember how far they have searched and the last `\n`
-found. Before, every read searched all that was kept back to its start
-again, and input without a newline - which keeps everything up to
-`max_frame` - cost a search quadratic in its length (in `Buf` as well).
+**The line an error's excerpt shows keeps at most 256 bytes**
+(`rt::reader::LINE_KEPT`), in both buffer types. What the stream still
+needs is rounded back to the start of its line only where that line began
+at most that far before; a line that began further back is dropped up to
+what is needed like any other byte, and its excerpt is built from the line
+number, the column counted in bytes from the line's start (both counted as
+bytes go) and the bytes still kept, marked `Excerpt::truncated` and
+rendered with a leading `…`. Before, the whole line was kept, up to
+`max_frame` (16 MiB): on input without a newline the one buffer of
+`_reader_each` held everything read and moved it at every growth (1.5
+bytes moved per input byte), and the pool held every buffer behind, only
+for the 48 characters before the caret a rendered excerpt shows (256 bytes
+hold them in any UTF-8). The other way - copying a bounded tail of the line
+into a side buffer whenever its start is dropped - would copy on every drop
+for an error that mostly never comes; this one copies nothing.
+
+The start of a line is searched for once per byte: both buffer types
+remember how far they have searched and the last `\n` found. Before,
+every read searched all that was kept back to its start again: on input
+without a newline a search quadratic in its length (in `Buf` as well).
 
 ### 4. A pool that is all held waits
 
@@ -152,8 +167,16 @@ duration differs. An error when the pool is full makes the answer depend on
 when the consumer drops what it holds; a pool that grows instead makes the
 memory depend on it, without a bound. The price is that a caller that keeps
 more than `buffers` buffers' worth of items on the parse's own thread waits
-for good: the documentation of the entry and of `Reading::buffers` says so.
-A caller that keeps everything sets `buffers` as high as it needs.
+for good: the documentation of the entry, of `Hold` and of
+`Reading::buffers` says so, with the bound as a number. Exactly, the parse
+waits only while the kept items view more than `buffers` buffers besides
+the one being read into. A buffer changes only when less than half a read
+is left in it, so each takes in at least half a block of input that no
+other buffer holds, and items that began within
+`(buffers - 1) * block / 2` bytes before the item just shown view at most
+`buffers` of them: a caller that keeps only those on the parsing thread
+never waits (`rt::pool` test `items_kept_within_the_bound_never_wait`). A
+caller that keeps everything sets `buffers` as high as it needs.
 
 ## Considered and not done
 
@@ -201,16 +224,17 @@ which a `realloc` may spare.
 | `held` | 114.76 M | 558 | 0.0020 |
 | `held_keep` | 116.76 M | 568 | 0.0020 |
 | `held_view` | 115.97 M | 564 | 0.0020 |
-| `each_flat` | 112.85 M | 548 | 1.50 |
-| `held_flat` | 117.01 M | 569 | 0.0020 |
-| `held_view_flat` | 118.21 M | 575 | 0.0020 |
+| `each_flat` | 110.74 M | 538 | 0.0060 |
+| `held_flat` | 115.85 M | 563 | 0.0020 |
+| `held_view_flat` | 117.06 M | 569 | 0.0020 |
 
 The held parse costs 26 instructions a row over `_reader_each`: the
 window and shelf of the buffer a step starts in, looked up among the
 buffers the stream keeps. Keeping an item costs 10 more, its count taken
 and dropped. Its copies are 343 changes of about 16 bytes - the cut row
 and the space before it - with or without newlines, with or without a
-view held for good. `_reader_each` on rows without a newline keeps all
-it read (to `max_frame`) and grows its one buffer to hold it, moving it
-at each doubling. Both searched what they kept for a newline at every
-read before §3 (1126 instructions a row for `each_flat`).
+view held for good. `_reader_each` moves the cut step and, on rows with
+newlines, the line before it, at most 256 bytes. Before the line kept was
+bounded (§3), `each_flat` kept all it read and grew its one buffer to hold
+it: 112.85 M, 1.50 bytes moved per input byte; before the line was
+searched once, 1126 instructions a row.

@@ -1977,7 +1977,8 @@ impl<
     /// Where what the stream still needs begins: the next step, the last
     /// item taken, the items whose failures may reach on and the steps
     /// pending a diagnosis - from the start of the line it is on, for an
-    /// error's excerpt, within `max_frame`.
+    /// error's excerpt, where that began at most [`reader::LINE_KEPT`]
+    /// bytes before.
     fn needed(&mut self) -> usize {
         self.prune();
         let oldest = self.reaching.first().map_or(self.pos, |r| r.start);
@@ -1993,7 +1994,8 @@ impl<
             .min(self.pos)
             .min(oldest)
             .min(pending);
-        self.buf.droppable(keep, self.max_frame)
+        self.buf
+            .droppable(keep, self.max_frame.min(reader::LINE_KEPT))
     }
 
     /// One read, of at least `want` bytes asked (at least a block), after

@@ -316,9 +316,20 @@ impl Lines<'_> {
             column,
             text,
             at: pos,
+            truncated: !whole,
         })
     }
 }
+
+/// **The most of a line a stream keeps for an error's excerpt** before the
+/// first byte it still needs. A line that began further back is dropped up
+/// to there like any other byte, and its excerpt starts where the bytes
+/// still kept do ([`Excerpt::truncated`](crate::error::Excerpt::truncated)):
+/// keeping the whole line - up to `max_frame` on input without a newline -
+/// moved and held all of it at every read for the few bytes before the
+/// error an excerpt shows (`span::caret_line` shows 48 characters before
+/// the caret; 256 bytes hold them in any UTF-8).
+pub(crate) const LINE_KEPT: usize = 256;
 
 /// The bytes a reader's buffers moved or copied on this thread, and how
 /// many times, for the tests that count them.
@@ -376,6 +387,13 @@ pub struct Reading {
     /// needs another buffer, the parse waits until a [`Kept`](crate::rt::Kept)
     /// is dropped - on another thread, or it waits for good. At least 1.
     /// Every other entry reads into one buffer and ignores it.
+    ///
+    /// Exactly: it waits only while the kept items view more than `buffers`
+    /// buffers besides the one being read into. Each buffer takes in at
+    /// least half a block of input no other buffer holds, so a caller that
+    /// keeps on the parsing thread only items that began within
+    /// `(buffers - 1) * block / 2` bytes before the item just shown never
+    /// waits.
     pub buffers: usize,
 }
 

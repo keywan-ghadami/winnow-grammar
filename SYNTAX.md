@@ -1450,7 +1450,11 @@ default, `Reading::with_buffers`). While they hold that many and the
 stream needs another, the parse **waits** until a `Kept` is dropped: on
 another thread that is backpressure, and the answer of the parse does not
 depend on how fast that thread is. Kept on the parse's own thread beyond
-that, it waits for good - raise `buffers` to what you keep.
+that, it waits for good - raise `buffers` to what you keep. Exactly: the
+kept items may view at most `buffers` buffers besides the one being read
+into, and each buffer takes in at least half a block of input of its own,
+so keeping on the parse's thread only items that began within
+`(buffers - 1) * block / 2` bytes before the item just shown never waits.
 `docs/adr/adr29-held-items.md` is the record.
 
 ### A broken record: `recover` in the item
@@ -1492,9 +1496,12 @@ match Records::parse_doc_reader(file, &mut context, Reading::default()) {
 ```
 
 `e.offset` and `e.headline()` are there as always; the excerpt itself is
-`e.excerpt` (`line`, `column`, `text`). A line longer than `max_frame` begins
-where the oldest byte still held does, and its column is then counted in
-bytes from the line's real start.
+`e.excerpt` (`line`, `column`, `text`, `truncated`). A `#[stream]` reader
+keeps at most 256 bytes of a line before what it still needs, for the
+excerpt: an error on a line that began further back shows the line from
+the oldest byte still held, with `truncated` set (rendered with a leading
+`…`), and its column counted in bytes from the line's real start. A long
+line costs no memory and no move for its excerpt.
 
 ### Hand-written parsers in a stream grammar
 

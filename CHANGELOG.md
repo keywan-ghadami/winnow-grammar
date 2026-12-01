@@ -169,6 +169,16 @@
 
 ### Breaking Changes
 
+- **A stream keeps at most 256 bytes of a line for an error's excerpt**,
+  not the whole line up to `max_frame`. A line that began further back is
+  dropped like any other byte: on input without a newline `_reader_each`
+  no longer holds everything it read and moves it at every growth (1.50 ->
+  0.006 bytes moved per input byte, `held_profile each_flat` 548 -> 538
+  instructions a row). The excerpt of an error on such a line starts at
+  the oldest byte still kept, counts its column in bytes, and says so in
+  the new field `Excerpt::truncated`; `render_excerpt` shows it with a
+  leading `…`. A struct literal of `Excerpt` names the new field.
+
 - **`Reading` is `#[non_exhaustive]`**: a struct literal of it no longer
   compiles. It is made with `Reading::new(block, max_frame)` or
   `Reading::default()`, and `with_buffers`, or its fields are set on one;

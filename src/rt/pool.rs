@@ -45,6 +45,13 @@ pub trait HeldItem: 'static {
 /// its type that views the same input, into a [`Kept`] that outlives the
 /// turn and may cross threads. The hold itself is a borrow for the turn and
 /// takes no count; only `keep` does.
+///
+/// Items kept on the parsing thread hold buffers the stream cannot get
+/// back: past [`Reading::buffers`](super::Reading::buffers) of them the
+/// parse waits for good. The bound, exactly: the kept items may view at
+/// most `buffers` buffers besides the one being read into, which a caller
+/// stays under by keeping only items that began within
+/// `(buffers - 1) * block / 2` bytes before the item just shown.
 pub struct Hold<'w, F: ?Sized> {
     /// `None` for values that view no buffer (`'w` is `'static` then).
     buf: Option<&'w Arc<Shared>>,
@@ -816,6 +823,122 @@ mod tests {
             drop(tx);
             assert_eq!(r.unwrap(), ControlFlow::Continue(60));
             assert_eq!(other.join().unwrap(), want);
+        }
+    }
+
+    /// `_reader_each`'s one buffer keeps no more of a line than
+    /// [`LINE_KEPT`](super::super::reader::LINE_KEPT) for an excerpt: on
+    /// input without a newline it moves only the step a block cut, as on
+    /// input with lines, and holds no more than a few blocks.
+    #[test]
+    fn the_one_buffer_moves_the_cut_step_only_without_newlines_too() {
+        for lines in [true, false] {
+            let input = entries(20_000, lines);
+            for mode in MODES {
+                copied::take();
+                let r = Held::parse_doc_reader_each(
+                    Cursor::new(input.as_bytes()),
+                    &mut ParseContext::<()> {
+                        diagnose: mode,
+                        ..Default::default()
+                    },
+                    Reading::new(256, 1 << 24),
+                    |_: &&str| ControlFlow::<()>::Continue(()),
+                );
+                let (bytes, _) = copied::take();
+                assert!(matches!(r, Ok(ControlFlow::Continue(20_000))), "{r:?}");
+                // A step cut per block of 256, a line of up to 70 bytes kept
+                // with it, and the buffer's growth to two blocks or so.
+                let limit = input.len() / 256 * (STEP + 70) + 4096;
+                assert!(
+                    bytes <= limit,
+                    "lines {lines} {mode:?}: {bytes} bytes moved for {}",
+                    input.len()
+                );
+            }
+        }
+    }
+
+    /// An error on a line longer than what a stream keeps of it: the
+    /// excerpt starts at the oldest byte still kept, says so, and counts
+    /// its column in bytes from the line's start.
+    #[test]
+    fn an_excerpt_of_a_long_line_is_truncated_and_says_so() {
+        let mut input = entries(20_000, false);
+        input.push('!');
+        for reading in [Reading::new(256, 1 << 24), Reading::new(1 << 20, 1 << 24)] {
+            let e = Held::parse_doc_reader(
+                Cursor::new(input.as_bytes()),
+                &mut ParseContext::<()>::default(),
+                reading,
+            )
+            .unwrap_err();
+            let x = e.excerpt.clone().expect("an excerpt");
+            assert_eq!(e.offset, input.len() - 1);
+            assert_eq!((x.line, x.column), (1, input.len()));
+            assert!(input.ends_with(&x.text), "{:?}", x.text);
+            assert_eq!(x.truncated, x.text.len() < input.len(), "{reading:?}");
+            // Read in small blocks, the line's start is long gone.
+            assert_eq!(x.truncated, reading.block == 256, "{reading:?}");
+            if x.truncated {
+                assert!(e.render_excerpt().contains("| …"), "{}", e.render_excerpt());
+            }
+        }
+    }
+
+    /// A held parse of `input` (entries of 8 bytes) that keeps the item
+    /// just shown and those that began at most `(buffers - 1) * block / 2`
+    /// bytes before it.
+    fn keep_within(
+        input: &str,
+        block: usize,
+        buffers: usize,
+        mode: Diagnose,
+    ) -> Result<ControlFlow<(), usize>, String> {
+        let most = (buffers - 1) * block / 2 / 8 + 1;
+        let mut kept = std::collections::VecDeque::new();
+        Held::parse_doc_reader_each_held(
+            Cursor::new(input.as_bytes()),
+            &mut ParseContext::<()> {
+                diagnose: mode,
+                ..Default::default()
+            },
+            Reading::new(block, 1 << 20).with_buffers(buffers),
+            |w: &&str, hold| {
+                kept.push_back(hold.keep(*w));
+                if kept.len() > most {
+                    kept.pop_front();
+                }
+                ControlFlow::<()>::Continue(())
+            },
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    /// On the parsing thread itself, items kept that began within
+    /// `(buffers - 1) * block / 2` bytes before the item just shown never
+    /// make the parse wait (the bound `Hold` documents). A watchdog turns a
+    /// wait into a failure.
+    #[test]
+    fn items_kept_within_the_bound_never_wait() {
+        // Entries of 8 bytes each: `w123 ; `.
+        let input: String = (0..5000).map(|i| format!("w{:03} ; ", i % 1000)).collect();
+        for (block, buffers) in [(64, 1), (64, 2), (64, 3), (256, 2), (37, 4)] {
+            for mode in MODES {
+                let input = input.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(keep_within(&input, block, buffers, mode));
+                });
+                let r = rx
+                    .recv_timeout(std::time::Duration::from_secs(20))
+                    .unwrap_or_else(|_| panic!("block {block} buffers {buffers} {mode:?}: waits"));
+                assert_eq!(
+                    r,
+                    Ok(ControlFlow::Continue(5000)),
+                    "{block} {buffers} {mode:?}"
+                );
+            }
         }
     }
 
