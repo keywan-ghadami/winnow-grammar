@@ -1,14 +1,17 @@
 # ADR 28: `emit` - Values from Any Action to a Stream's `each`
 
 **Status:** Accepted, implemented; §1, §2 and §3 revised 2026-11-30 (the
-typed sink, Nikaia #2852). **Date:** 2026-11-18.
-**Tests:** `tests/stream_emit_test.rs`; `tests/stream_each_test.rs` and the
+typed sink), §2 and §3 again 2026-12-01 (the sink's room reused, the step
+at the end of the stream parsed once; items kept past their turn are
+ADR 29's). **Date:** 2026-11-18.
+**Tests:** `tests/stream_emit_test.rs`, `tests/stream_sink_alloc_test.rs`,
+`tests/stream_step_records_test.rs`; `tests/stream_each_test.rs` and the
 other stream tests of ADR 27 unchanged.
-**Raised by:** Nikaia issue #2155: a format whose interesting values lie below the fold's items - an
-event inside a document, a warning about one field - should not have to
-build them into the item and take them apart again in `each`.
+**Raised by:** a format whose interesting values lie below the fold's
+items - an event inside a document, a warning about one field - should not
+have to build them into the item and take them apart again in `each`.
 **Related:** ADR 20 (the state is not rolled back), ADR 27 §3 (the stream
-driver, `#[stream(each)]`).
+driver, `#[stream(each)]`), ADR 29 (items kept past their turn).
 
 ## Context
 
@@ -75,8 +78,17 @@ A step of an `_each` entry - an item, a prefix, a suffix - parses through
 context wrapped in an `Emitting` whose sink is new and empty, for this
 attempt. `E` is the item type with the lifetime of the step's window, so an
 emitted item borrows the buffer, or the input in memory, for the turn: no
-count and no copy, Nikaia's ADR-stream-buffers-v1 D2 and D5, step 1. The
+count and no copy. Most items are never kept past their turn, so a count
+on the buffer is taken only where `each` keeps one (ADR 29). The
 first value is held in place, so a step that emits one allocates nothing.
+The room for a second value and more is not dropped with the attempt: the
+sink gives its emptied `Vec` back (`Sink::recycle`) to a `Spare` the
+entry keeps, and the next attempt's sink starts from it
+(`Sink::from_spare`). A `Vec` of the items of one window cannot be kept
+for the next, whose lifetime differs, so `Spare` keeps the allocation
+alone and hands it out for any element type of the same size and
+alignment. A step that emits two values or more allocates once per parse,
+not once per attempt (`tests/stream_sink_alloc_test.rs`).
 An action between two steps emits into a sink of its own, typed by the
 items with their lifetimes left to inference; what it can emit views no
 window.
@@ -84,7 +96,7 @@ window.
 The first version (2026-11-18) erased the type: a `Box<dyn Any>` slot in
 `ParseContext`, checked by `TypeId` on `push`, so every emitted type was
 the item type with `'static` for its lifetimes (`emitted_type`). An item
-that viewed the input could not be emitted (Nikaia #2834). Typing the
+that viewed the input could not be emitted. Typing the
 sink by the context the step already passes through every rule needs no
 new parameter on `ParseContext`, which the first version refused for
 every user of the context; the bound is on the generated rules, which are
@@ -101,10 +113,18 @@ parsed:
   value emitted inside an item comes before it;
 * **a step before or after the fold** (the prefix and suffix chunks of
   ADR 27 §3): where it matched and `rt::stream::taken` holds - not a replay,
-  and the end of the window not touched unless it is the stream's. An
-  attempt of an `_each` parse that touched the end of a window short of the
-  last is parsed again once more input came or none comes, as the last
-  (`Stream::run`), so that it is taken where it knows it is;
+  and the end of the window not touched unless it is the stream's. Whether
+  it is the stream's the stream does not know until a read returns
+  nothing, and parsing the step again after that read would run its
+  actions twice, which only a snapshot of the state undoes (ADR 20: not
+  taken in every mode). So `taken` asks the step's `Probe`: one read, the
+  first time it is asked, into the free end of the buffer, past what the
+  window and what was emitted view. Nothing comes: the attempt is the last
+  and is taken as it is. Something comes: the attempt touched a window
+  short of the stream's end and is parsed again, as any attempt that
+  touched it is, and what the probe read is there for it, not copied.
+  `tests/stream_emit_test.rs` (`a_step_that_ends_an_each_stream_is_parsed_once`)
+  counts the actions of such a step under every mode;
 * **the rule's action at each level of the path**: after it returned.
 
 Everything else drops with the attempt's sink: an attempt parsed again with
@@ -119,16 +139,9 @@ item does: inside a step it is `Fail::Stop` with the value kept in
 after an action it returns `Ok(Break(b))` at once. In both cases nothing
 after it is read or checked.
 
-**An item that leaves the thread.** `parse_<rule>_reader_each_held` hands
-`each` beside every item the counted buffer of its step
-(`ParseContext::turn`, `Option<&rt::BufView>`): `Some` where the stream's
-pool counts with `Counting::Shared`, one count per step for all its items
-(ADR-stream-buffers-v1 D5, step 4, fused). A caller that sends items to
-another thread clones it once per batch and sends each item's text as a
-range of it (`BufView::locate`, `BufView::slice`); the buffer is not read
-into again while a clone lives. An item type with views of its own cannot
-itself be made `'static` this way without a self-referential holder, which
-winnow-grammar does not write (no `unsafe`).
+**An item that outlives its turn** is ADR 29's: `parse_<rule>_reader_each_held`
+hands `each` a `Hold` beside every item, and keeping an item takes the one
+count on its buffer.
 
 ### 4. What stays as it was
 
@@ -149,9 +162,9 @@ winnow-grammar does not write (no `unsafe`).
   step's context type instead, which the generated rules are already
   generic over.
 * **A counted handle on every emitted item** (an `Arc` per buffer and a
-  `'static` item): a count for what is a borrow for the turn, which
-  ADR-stream-buffers-v1 D2 and D5 refuse; a handle is taken only where an
-  item leaves the thread (§3).
+  `'static` item): an atomic count for what is a borrow for the turn, paid
+  by every item although most are never kept; the count is taken only where
+  `each` keeps an item (ADR 29).
 * **Calling `each` from `emit` at once** (a `&mut dyn FnMut` in the
   context): unsound under the driver's retries - a value from an attempt
   that is parsed again, or diagnosed, would be seen twice - and the closure's
@@ -169,15 +182,13 @@ memory.
 ## Consequences
 
 * Public API: `Act`, `Emits` and `ParseContext::emit` (which drops); hidden:
-  `Emitting`, `Sink`, `rt::stream::emitting`, `rt::stream::taken` and the
-  fields `ParseContext::emitting` and `ParseContext::turn` (the first
+  `Emitting`, `Sink`, `Spare`, `rt::stream::emitting`, `rt::stream::taken`,
+  `rt::stream::Probe` and the field `ParseContext::emitting` (the first
   version's `emits: EmitSink` is gone). A struct literal of `ParseContext`
   without `..Default::default()` stops compiling, as with the hidden fields
-  before it. `parse_<rule>_reader_each_held` is new beside
-  `parse_<rule>_reader_each`, whose signature is unchanged, as are the
+  before it. `parse_<rule>_reader_each` keeps its signature, as do the
   slice and `str` entries'. A caller that binds `_state` by hand in an
-  action of an `each` grammar (Nikaia's `emit_grammar.nika`, which rebinds
-  it through `Ctx::cx_mut` after its text bindings) binds it as `Act` to
+  action of an `each` grammar, through `Ctx::cx_mut`, binds it as `Act` to
   keep its emits.
 * Cost (callgrind `--branch-sim=yes`, 200 000 rows of `station12;345\n`,
   release, rustc 1.97.0, valgrind 3.22, 2026-11-30; Ir with the input's
@@ -190,8 +201,8 @@ memory.
 * User documentation: SYNTAX.md, *Values from any action: `emit`*, after
   `#[stream(each)]`.
 * Where it lives: `src/winnow_grammar.rs` (`Emits`, `Emitting`, `Sink`,
-  `Act`, `ParseContext::emit`), `src/rt/stream.rs` (`emitting`, `taken`,
-  the turn, `Stream::run`'s last attempt, `Drop`),
+  `Spare`, `Act`, `ParseContext::emit`), `src/rt/stream.rs` (`emitting`,
+  `taken`, `Probe`, `Stream::chunk_each`, `Drop`),
   `winnow-grammar-macros/src/codegen/stream.rs` (`step_call`, `item_parse`,
   `each_tap`, `chunk_stopped`, `elided_type`, `stream_each_fn`) and
   `codegen/mod.rs` (`emit_items`, `emits_bound`, `state_binding`).

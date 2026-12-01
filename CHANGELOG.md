@@ -9,38 +9,39 @@
   typed by the items of `each` with their lifetimes: an action's
   `_state.emit(item)` may hand over an item that borrows the input
   (`&'a str`) - from a reader's buffer for the turn, or from the input in
-  memory - with no copy and no count (Nikaia #2834; ADR-stream-buffers-v1
-  D2). In a grammar with a `#[stream(each)]` rule `_state` is a
-  `winnow_grammar::Act` (a `Deref` to the `ParseContext`) and every rule is
-  bound `__WgC: Emits<Item<'a>>`; each step of an `_each` entry parses with
-  a sink of its own (`Emitting`) and hands it to `each` where the step is
-  taken. An emit of another type no longer panics: it does not compile. The
+  memory - with no copy and no count. In a grammar with a `#[stream(each)]`
+  rule `_state` is a `winnow_grammar::Act` (a `Deref` to the
+  `ParseContext`) and every rule an emit lies below is bound
+  `__WgC: Emits<Item<'a>>`; each step of an `_each` entry parses with a sink
+  of its own (`Emitting`) and hands it to `each` where the step is taken.
+  An emit of another type no longer panics: it does not compile. The
   `TypeId`-checked `EmitSink` and the rewrite of the item type to `'static`
   are gone, and with them the driver's discards. An emit through the
-  context itself during an `_each` parse panics (it would be lost).
-  `parse_<rule>_reader_each_held` hands `each` beside every item the counted
-  buffer of its step (`Option<&rt::BufView>`, under `Counting::Shared`), so
-  that items may leave the thread on one count per buffer. Callgrind, 200 000
+  context itself during an `_each` parse panics (it would be lost). The
+  sinks' room for a second value and more is reused from one attempt to the
+  next (`Spare`): a step that emits two values allocates once per parse.
+  A prefix or suffix step that ends the stream is parsed once: it asks the
+  stream whether anything follows (`rt::stream::Probe`, one read into the
+  free end of the buffer) instead of being parsed again after the read, so
+  its actions do not run twice in any `Diagnose` mode. Callgrind, 200 000
   rows: a `_reader_each` 91.5 M -> 81.9 M Ir, one emitting per item 113.3 M
   -> 85.7 M, `_str_each` 69.4 M -> 69.2 M, a reader without `each`
-  unchanged.
+  unchanged (2026-11-30, before the probe and the reused room).
 
-- **A `#[stream]` reader's pool takes the counting step it is given
-  (`Reading::counting`, `rt::Counting`).** Nikaia's ADR-stream-buffers-v1 D5
-  names four: `None` (the default) reads into one buffer and reuses it in
-  place, with no count, as before; `Cursor` hands out views with no count
-  (`CursorView`) and frees buffers in read order as the one holder says how
-  far it is done; `Plain` counts each buffer with an `Rc` (`PlainView`);
-  `Shared` with an `Arc` (`BufView`, `Send`), whose parts handed over
-  together share one count (`BufView::slice`, `BufView::locate`). Under a
-  count, a buffer a view holds is not read into again: what the stream still
-  needs of it - the unfinished token, and what a diagnosis may parse again -
-  moves to the start of a free buffer of the pool (D8), and a pool all held
-  is an error at the offset reached, not a pool that grows. The pool holds
-  at most `Reading::buffers` (default 4, at least 2; one under `None`), each
-  allocated when first needed. `Reading` gains the fields `buffers` and
-  `counting`: a struct literal of it names them or ends in
-  `..Reading::default()`.
+- **`parse_<rule>_reader_each_held`: items kept past their turn (ADR 29).**
+  `each` gets every item with a `rt::Hold` on the buffer it views;
+  `hold.keep(item)` is a `rt::Kept<<rule>_item>` - the item and one count
+  on that buffer, `Send` where the item is, nothing copied - and
+  `Kept::get` reads it for as long as it lives, on any thread. The count is
+  taken only for an item kept. The entry reads into a pool of buffers: the
+  stream reads on into the free end of a held buffer, and when that is full
+  goes on in another, copying only the step it had not finished; what it
+  still needs of the earlier buffer it reads there. The items may hold
+  `Reading::buffers` buffers the stream is done with (default 4); while
+  they do, the parse waits for a `Kept` to be dropped. Every other entry
+  reads into one buffer reused in place, as before. `<rule>_item` is the
+  rule's item type as a family over its lifetime (`rt::HeldItem`); the
+  item type must be covariant in it.
 
 - **`parse_<rule>_str` and `parse_<rule>_str_each`: the slice entries over a
   `&str`.** In a text grammar the input of a `&str` is known to be UTF-8, so
@@ -167,6 +168,12 @@
   `docs/performance.md`, *Two builds*.
 
 ### Breaking Changes
+
+- **`Reading` is `#[non_exhaustive]`**: a struct literal of it no longer
+  compiles. It is made with `Reading::new(block, max_frame)` or
+  `Reading::default()`, and `with_buffers`, or its fields are set on one;
+  a field added later breaks no caller. It gains the field `buffers`, read
+  by `_reader_each_held` alone.
 
 - **A stream lends its context to a step; the rules of a grammar with a
   `#[stream]` rule are generic over the context type.** A reader or slice

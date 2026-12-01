@@ -1187,17 +1187,13 @@ record is `docs/adr/adr27-streaming-input.md`.
 | cost | about 15-25 % over `_pieces` in memory | about 15 % on every parse of the grammar, a third more when read |
 | context | cloned (or built) per piece | one, yours, `&mut` |
 
-Both are sized by `rt::Reading { block, max_frame, buffers, counting }`: `block` is the size of
-a read (1 MiB by default), `max_frame` the bound on memory (16 MiB by
-default) - the buffer holds at most about `max_frame` plus one block -,
-`buffers` how many such buffers a `#[stream]` reader's pool may hold (4 by
-default), and `counting` how they are counted (`rt::Counting`, Nikaia's
-ADR-stream-buffers-v1 D5): `None` (the default: one buffer, reused in place,
-every view a borrow for the turn), `Cursor` (one holder, done in read order),
-`Plain` (an `Rc` per buffer) or `Shared` (an `Arc` per buffer, for views
-that cross a thread). Under a count a buffer a view still holds is not read
-into again, and what the stream needs of it moves to the start of a free
-one; a pool all held is an error, not growth. What the
+Both are sized by `rt::Reading::new(block, max_frame)` (or
+`Reading::default()`): `block` is the size of a read (1 MiB by default),
+`max_frame` the bound on memory (16 MiB by default) - the buffer holds at
+most about `max_frame` plus one block. `Reading` is not exhaustive: make it
+with `new` or `default` and set what differs. Its third field, `buffers`,
+is read by `parse_<rule>_reader_each_held` alone (*Keeping items past
+their turn*, below). What the
 parse returns outlives the block it was read from, so the result type must not
 borrow the input (`'a`): copy what you keep, or `intern(…)` it.
 
@@ -1393,8 +1389,8 @@ there, as `Break` on an item does.
 
 * What is emitted is the item type with its lifetimes: an emitted item may
   view the input as an item does (`&'a str`), for as long - one turn of a
-  reader, the whole parse of an input in memory - with no copy and no count
-  (Nikaia's ADR-stream-buffers-v1 D2). A value of another type does not
+  reader, the whole parse of an input in memory - with no copy and no count.
+  A value of another type does not
   compile. A grammar whose `#[stream(each)]` rules have different item types
   cannot emit from a rule both reach.
 * In a grammar with a `#[stream(each)]` rule, `_state` is a
@@ -1410,15 +1406,52 @@ there, as `Break` on an item does.
   emitted, once its item is taken. Where a lost branch must not count,
   return the value and emit it from the action of the rule that chose.
 
-An item that is to leave the parse's thread takes a handle on its buffer:
-`parse_<rule>_reader_each_held` hands `each` beside every item the counted
-buffer of its step (`Option<&rt::BufView>`, `Some` where `reading.counting`
-is `Counting::Shared`), `'static` and `Send`; the items of one buffer may go
-over together on one clone of it, each as a range (`BufView::locate`,
-`BufView::slice`). The buffer is not read into again while a clone lives.
-
 `tests/stream_emit_test.rs` and `tests/stream_each_test.rs` check this;
 `docs/adr/adr28-emit-sink.md` is the record.
+
+### Keeping items past their turn: `_reader_each_held`
+
+An item `each` sees views the reader's buffer for that call only. To keep
+one longer - to send it to another thread, or to hold it until later -
+without copying it, use `parse_<rule>_reader_each_held`. Its `each` gets a
+`rt::Hold` beside every item, and `hold.keep(item)` is a
+`rt::Kept<<rule>_item>`: the item with a count on the buffer it views,
+`Send` where the item is. `kept.get()` reads the item for as long as the
+`Kept` lives. With items that view the input, `Doc<'a>` here:
+
+```rust,ignore
+use std::ops::ControlFlow;
+use winnow_grammar::rt::{Kept, Reading};
+
+let (tx, rx) = std::sync::mpsc::channel::<Kept<Manifests::stream_item>>();
+let worker = std::thread::spawn(move || {
+    for doc in rx {
+        index(doc.get());      // views the input, nothing was copied
+    }
+});
+Manifests::parse_stream_reader_each_held(file, &mut context, Reading::default(), |d: &Doc<'_>, hold| {
+    tx.send(hold.keep(d.clone())).unwrap();
+    ControlFlow::<()>::Continue(())
+})?;
+drop(tx);
+worker.join().unwrap();
+```
+
+`<rule>_item` is the rule's item type over the lifetime of the input it
+views; the item type must be covariant in that lifetime (any type built of
+references, slices, `Vec`s and enums of them is). Only a kept item costs
+anything - one atomic count; an item not kept costs what it does in
+`_reader_each`. The stream does not write into what a kept item views: it
+reads on past it, and when its buffer is full goes on in another, copying
+only the step it had not finished.
+
+The items may hold `reading.buffers` buffers the stream is done with (4 by
+default, `Reading::with_buffers`). While they hold that many and the
+stream needs another, the parse **waits** until a `Kept` is dropped: on
+another thread that is backpressure, and the answer of the parse does not
+depend on how fast that thread is. Kept on the parse's own thread beyond
+that, it waits for good - raise `buffers` to what you keep.
+`docs/adr/adr29-held-items.md` is the record.
 
 ### A broken record: `recover` in the item
 
