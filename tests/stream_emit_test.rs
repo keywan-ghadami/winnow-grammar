@@ -484,6 +484,29 @@ fn a_step_that_ends_an_each_stream_is_parsed_once() {
                     let runs = ctx.user_state.heads.get() + ctx.user_state.tails.get();
                     assert_eq!(runs, done, "{input:?} {mode:?}: actions run");
                 }
+                // The held parse takes its steps the same way.
+                let mut ctx = ParseContext::with_state(Runs::default());
+                ctx.diagnose = mode;
+                let mut held = Vec::new();
+                let r = Ends::parse_doc_reader_each_held(
+                    Trickle {
+                        data: input.as_bytes(),
+                        step,
+                        read: &Cell::new(0),
+                    },
+                    &mut ctx,
+                    SMALL,
+                    |v: &String, _| {
+                        held.push(v.clone());
+                        ControlFlow::<usize>::Continue(())
+                    },
+                );
+                assert!(r.is_ok(), "held {input:?} {mode:?} step {step}: {r:?}");
+                assert_eq!(held, want, "held {input:?} {mode:?} step {step}");
+                if step == 1 << 20 {
+                    let runs = ctx.user_state.heads.get() + ctx.user_state.tails.get();
+                    assert_eq!(runs, done, "held {input:?} {mode:?}: actions run");
+                }
             }
         }
     }

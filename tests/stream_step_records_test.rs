@@ -179,7 +179,12 @@ grammar! {
 #[test]
 fn a_step_that_ends_the_stream_is_parsed_once() {
     let input = "%title";
-    for mode in [Diagnose::Replay, Diagnose::ReplayInPlace, Diagnose::Off] {
+    for mode in [
+        Diagnose::Off,
+        Diagnose::Replay,
+        Diagnose::ReplayInPlace,
+        Diagnose::Eager,
+    ] {
         let mut ctx = ParseContext::with_state(Parses::default());
         ctx.diagnose = mode;
         let n =
