@@ -505,7 +505,7 @@ where
         }
         start += cut;
         searched = 0;
-        let gone = buf.droppable(start, reading.max_frame);
+        let gone = buf.droppable(start, reading.max_frame.min(LINE_KEPT));
         buf.drop_front(gone);
         start -= gone;
     }
