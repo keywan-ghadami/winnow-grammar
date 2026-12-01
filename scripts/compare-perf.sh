@@ -35,6 +35,7 @@ profiles=(
     "str_profile none slice list"
     "param_profile none yaml"
     "span_profile none plain dual"
+    "held_profile none each held held_keep held_view each_flat held_flat held_view_flat"
 )
 
 base_sha=$(git rev-parse --verify "$base_rev^{commit}")
