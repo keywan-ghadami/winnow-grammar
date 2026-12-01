@@ -4,6 +4,10 @@
 
 // src/lib.rs
 
+// The crate's own unit tests use `grammar!`, whose code names the crate.
+#[cfg(test)]
+extern crate self as winnow_grammar;
+
 // Re-export the macro
 pub use winnow_grammar_macros::grammar;
 
@@ -537,8 +541,7 @@ impl<C: Ctx + ?Sized> Ctx for &mut C {
 /// type and drops it (`false`), but [`Emitting`], the context of a step of
 /// an `_each` parse, which takes the items of `each` - with the lifetime of
 /// the input they view, so an emitted item borrows its buffer for the turn
-/// as an item does, with no count and no copy (Nikaia's ADR-stream-buffers-v1
-/// D2, D5).
+/// as an item does, with no count and no copy.
 ///
 /// The generated rules of a grammar with a `#[stream(each)]` rule are bound
 /// by it, `__WgC: Emits<Item<'a>>`; an action emits through `_state`, an

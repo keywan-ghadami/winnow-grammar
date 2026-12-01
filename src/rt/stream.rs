@@ -447,6 +447,9 @@ impl Probe<'_> {
     }
 }
 
+#[doc(hidden)]
+pub use super::pool::Shelf;
+
 /// **One attempt of a step of an `_each` parse**: `f` parses on `input`
 /// with its context wrapped in an [`Emitting`](crate::Emitting), whose sink
 /// takes what the attempt's actions emit - items of `each`, with the
@@ -743,26 +746,28 @@ pub fn see<T: ?Sized, B>(
     }
 }
 
-/// What the steps read: the input all in memory under `WHOLE`, the read
-/// buffer otherwise - decided when the stream is compiled, so the reader
-/// pays no test for it. A macro, so that it borrows those two fields only.
-macro_rules! bytes {
-    ($s:expr) => {
+/// What the steps read from `start` to `end`: the input all in memory
+/// under `WHOLE`, the read buffer otherwise - decided when the stream is
+/// compiled, so the reader pays no test for it - and whether it is in the
+/// buffer read into now ([`reader::Buffer::window`]). A macro, so that it
+/// borrows those two fields only.
+macro_rules! window {
+    ($s:expr, $start:expr, $end:expr) => {
         if WHOLE {
-            $s.src
+            (&$s.src[$start..$end], true)
         } else {
-            $s.buf.bytes()
+            $s.buf.window($start, $end)
         }
     };
 }
 
-/// The length of [`bytes!`].
+/// The end of what has been read.
 macro_rules! filled {
     ($s:expr) => {
         if WHOLE {
             $s.src.len()
         } else {
-            $s.buf.len()
+            $s.buf.end()
         }
     };
 }
@@ -776,6 +781,7 @@ pub struct Stream<
     S: Clone + std::fmt::Debug,
     const TRACK: bool = false,
     const WHOLE: bool = false,
+    B: reader::Buffer = reader::Buf,
 > {
     reader: R,
     block: usize,
@@ -783,7 +789,7 @@ pub struct Stream<
     /// an error: `max_frame` plus the grammar's own lookahead.
     lookahead: usize,
     max_frame: usize,
-    buf: reader::Buf,
+    buf: B,
     /// The start of the next step, in `buf`.
     pos: usize,
     /// The start of the last item taken, in `buf`: kept, so that a failure
@@ -828,8 +834,15 @@ pub struct Stream<
     _kind: PhantomData<K>,
 }
 
-impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const WHOLE: bool>
-    Stream<'c, K, R, S, TRACK, WHOLE>
+impl<
+        'c,
+        K: Kind,
+        R: Read,
+        S: Clone + std::fmt::Debug,
+        const TRACK: bool,
+        const WHOLE: bool,
+        B: reader::Buffer,
+    > Stream<'c, K, R, S, TRACK, WHOLE, B>
 {
     /// A stream over `reader`, parsing on `context`: user state, recoveries
     /// and all are there as the parse leaves them - no copy is made. `k` is
@@ -848,7 +861,7 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
             block: reading.block.max(1),
             lookahead: reading.max_frame.saturating_add(k),
             max_frame: reading.max_frame,
-            buf: reader::Buf::default(),
+            buf: B::with(&reading),
             pos: 0,
             prev_item: None,
             reaching: Vec::new(),
@@ -920,6 +933,7 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
         let mut f = |input: &mut Step<'_, '_, K, S>,
                      pass: &Pass,
                      n: usize,
+                     _: B::Shelf<'_>,
                      _: Option<&mut Probe<'_>>| { f(input, pass, n) };
         let r = self.run::<T, _, G, false>(rules, &mut f, keep);
         self.finished(r)
@@ -941,6 +955,7 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
             &mut Step<'w, 'x, K, S>,
             &Pass,
             usize,
+            B::Shelf<'w>,
             Option<&mut Probe<'_>>,
         ) -> Result<T, Fail>,
         G: FnOnce() -> Replayer<'c, K, S>,
@@ -970,6 +985,11 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
     ///
     /// `keep` makes the item's [`Replayer`], as for [`Stream::chunk`]: asked
     /// for when the fold ends.
+    ///
+    /// `f` also gets the buffer's [`Buffer::Shelf`](reader::Buffer::Shelf)
+    /// of its window: nothing for one buffer reused in place (`()`, which
+    /// costs no argument), the [`Shelf`] a held parse's step makes the
+    /// [`Hold`](super::Hold) of its items from.
     pub fn items<F, G>(
         &mut self,
         rules: &'static [&'static str],
@@ -978,7 +998,7 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
         keep: G,
     ) -> Result<bool, ParseError>
     where
-        F: for<'w> FnMut(&mut Held<'w, K, S>, &Pass, usize) -> Result<bool, Fail>,
+        F: for<'w> FnMut(&mut Held<'w, K, S>, &Pass, usize, B::Shelf<'w>) -> Result<bool, Fail>,
         G: FnOnce() -> Replayer<'c, K, S>,
     {
         let r = self.items_once(rules, n, &mut f, keep);
@@ -993,7 +1013,7 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
         keep: G,
     ) -> Result<bool, ParseError>
     where
-        F: for<'w> FnMut(&mut Held<'w, K, S>, &Pass, usize) -> Result<bool, Fail>,
+        F: for<'w> FnMut(&mut Held<'w, K, S>, &Pass, usize, B::Shelf<'w>) -> Result<bool, Fail>,
         G: FnOnce() -> Replayer<'c, K, S>,
     {
         let mode = self.context().diagnose;
@@ -1075,7 +1095,7 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
         lazy: bool,
     ) -> Scanned<'h, S>
     where
-        F: for<'w> FnMut(&mut Held<'w, K, S>, &Pass, usize) -> Result<bool, Fail>,
+        F: for<'w> FnMut(&mut Held<'w, K, S>, &Pass, usize, B::Shelf<'w>) -> Result<bool, Fail>,
     {
         let zst = std::mem::size_of::<S>() == 0;
         debug_assert_eq!(LAST, pass.last);
@@ -1085,7 +1105,8 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
         let mut prev = None;
         let (k, track) = (self.k, TRACK);
         let mut reaching = Vec::new();
-        let mut hold = Hold::new(home, K::view(&bytes!(self)[self.pos..self.visible]));
+        let shelf = self.buf.shelf(self.pos);
+        let mut hold = Hold::new(home, K::view(window!(self, self.pos, self.visible).0));
         let input: &mut Held<'_, K, S> = &mut hold.input;
         // What an eager pass recorded before the item being parsed.
         let mut recorded = None;
@@ -1109,7 +1130,7 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
                 input.state.reach = usize::MAX;
             }
             let cp = input.checkpoint();
-            let r = f(input, pass, *n + 1);
+            let r = f(input, pass, *n + 1, shelf);
             if input.state.touched && !last {
                 input.reset(&cp);
                 if let Some(s) = snapshot {
@@ -1190,7 +1211,7 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
         reach: Option<usize>,
     ) -> Result<bool, ParseError>
     where
-        F: for<'w> FnMut(&mut Held<'w, K, S>, &Pass, usize) -> Result<bool, Fail>,
+        F: for<'w> FnMut(&mut Held<'w, K, S>, &Pass, usize, B::Shelf<'w>) -> Result<bool, Fail>,
         G: FnOnce() -> Replayer<'c, K, S>,
     {
         let last = pass.last;
@@ -1268,7 +1289,7 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
                 let (e, ctx) = {
                     let input = InputOf {
                         input: winnow::stream::LocatingSlice::new(K::view(
-                            &bytes!(self)[self.pos..self.visible],
+                            window!(self, self.pos, self.visible).0,
                         )),
                         state: ctx,
                     };
@@ -1314,7 +1335,7 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
         let (e, ctx) = {
             let input = InputOf {
                 input: winnow::stream::LocatingSlice::new(K::view(
-                    &bytes!(self)[self.pos..self.visible],
+                    window!(self, self.pos, self.visible).0,
                 )),
                 state: ctx,
             };
@@ -1348,7 +1369,13 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
         }
         let at = e.offset - self.base;
         if at <= self.visible {
-            e.found = crate::error::next_word(&bytes!(self)[at..self.visible]);
+            let (bytes, current) = window!(self, at, self.visible);
+            let end = if current {
+                bytes.len()
+            } else {
+                bytes.len().min(self.visible - at)
+            };
+            e.found = crate::error::next_word(&bytes[..end]);
         }
         e.excerpt = if WHOLE {
             reader::Lines {
@@ -1377,6 +1404,7 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
             &mut Step<'w, 'x, K, S>,
             &Pass,
             usize,
+            B::Shelf<'w>,
             Option<&mut Probe<'_>>,
         ) -> Result<T, Fail>,
         G: FnOnce() -> Replayer<'c, K, S>,
@@ -1418,7 +1446,8 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
             }
             if EACH && !WHOLE && !last {
                 // Room past what was read, for the probe to read into.
-                self.buf.reserve(self.block);
+                let keep = self.needed();
+                self.buf.reserve(self.block, keep, self.pos, self.visible);
             }
             let (r, touched) = self.attempt::<T, F, EACH>(self.pos, rules, f, first, None);
             // `each` asked to stop at what the step emitted: taken, nothing
@@ -1521,6 +1550,7 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
             &mut Step<'w, 'x, K, S>,
             &Pass,
             usize,
+            B::Shelf<'w>,
             Option<&mut Probe<'_>>,
         ) -> Result<T, Fail>,
     {
@@ -1666,6 +1696,7 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
                 |input: &mut Step<'_, '_, K, S>,
                  pass: &Pass,
                  n: usize,
+                 _: B::Shelf<'_>,
                  _: Option<&mut Probe<'_>>| run.rerun(input, pass, n);
             self.context().user_state = state;
             match what {
@@ -1726,7 +1757,7 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
         item: Option<usize>,
         last: bool,
     ) where
-        F: for<'w> FnMut(&mut Held<'w, K, S>, &Pass, usize) -> Result<T, Fail>,
+        F: for<'w> FnMut(&mut Held<'w, K, S>, &Pass, usize, B::Shelf<'w>) -> Result<T, Fail>,
     {
         let (Some(prev), Some(n)) = (self.prev_item, item) else {
             return;
@@ -1777,6 +1808,7 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
             &mut Step<'w, 'x, K, S>,
             &Pass,
             usize,
+            B::Shelf<'w>,
             Option<&mut Probe<'_>>,
         ) -> Result<T, Fail>,
     {
@@ -1788,8 +1820,8 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
             .expect("the context is back between steps");
         let recovered = begin_attempt(ctx, origin, rules, &pass);
         if EACH && !WHOLE {
-            let whole = visible == self.buf.len();
-            let (read, tail) = self.buf.split_tail();
+            let whole = visible == self.buf.end();
+            let (read, tail, shelf) = self.buf.split_window(start, visible);
             let asked = tail.len();
             let mut probe = Probe {
                 reader: &mut self.reader,
@@ -1802,10 +1834,16 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
             // The view ends here, before the stream takes the context back.
             let (r, touched) = {
                 let mut input = InputOf {
-                    input: winnow::stream::LocatingSlice::new(K::view(&read[start..visible])),
+                    input: winnow::stream::LocatingSlice::new(K::view(read)),
                     state: ctx,
                 };
-                let r = f(&mut input, &pass, item.unwrap_or(0), Some(&mut probe));
+                let r = f(
+                    &mut input,
+                    &pass,
+                    item.unwrap_or(0),
+                    shelf,
+                    Some(&mut probe),
+                );
                 let consumed = input.current_token_start();
                 let r = attempt_result(r, consumed, item, rules, input.state);
                 (r, input.state.touched)
@@ -1816,13 +1854,20 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
             }
             return (self.end_attempt(r, origin, recovered), touched);
         }
+        let (read, current) = window!(self, start, visible);
+        let shelf = self.buf.shelf(start);
+        // A buffer read before is not the rest of the stream.
+        let pass = Pass {
+            last: pass.last && current,
+            ..pass
+        };
         // The view ends here, before the stream takes the context back.
         let (r, touched) = {
             let mut input = InputOf {
-                input: winnow::stream::LocatingSlice::new(K::view(&bytes!(self)[start..visible])),
+                input: winnow::stream::LocatingSlice::new(K::view(read)),
                 state: ctx,
             };
-            let r = f(&mut input, &pass, item.unwrap_or(0), None);
+            let r = f(&mut input, &pass, item.unwrap_or(0), shelf, None);
             let consumed = input.current_token_start();
             let r = attempt_result(r, consumed, item, rules, input.state);
             (r, input.state.touched)
@@ -1843,16 +1888,23 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
         item: Option<usize>,
     ) -> (Result<(T, usize), Fail>, bool)
     where
-        F: for<'w> FnMut(&mut Held<'w, K, S>, &Pass, usize) -> Result<T, Fail>,
+        F: for<'w> FnMut(&mut Held<'w, K, S>, &Pass, usize, B::Shelf<'w>) -> Result<T, Fail>,
     {
         let origin = self.base + start;
         let ctx = self.ctx.take().expect("the context is back between steps");
         let recovered = begin_attempt(ctx, origin, rules, &pass);
         // The view ends here, before the context goes back to the stream.
         let (r, touched, ctx) = {
-            let mut hold = Hold::new(ctx, K::view(&bytes!(self)[start..self.visible]));
+            let (read, current) = window!(self, start, self.visible);
+            let shelf = self.buf.shelf(start);
+            // A buffer read before is not the rest of the stream.
+            let pass = Pass {
+                last: pass.last && current,
+                ..pass
+            };
+            let mut hold = Hold::new(ctx, K::view(read));
             let input: &mut Held<'_, K, S> = &mut hold.input;
-            let r = f(input, &pass, item.unwrap_or(0));
+            let r = f(input, &pass, item.unwrap_or(0), shelf);
             let consumed = input.current_token_start();
             let r = attempt_result(r, consumed, item, rules, &mut input.state);
             let touched = input.state.touched;
@@ -1922,14 +1974,11 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
         )
     }
 
-    /// One read, of at least `want` bytes asked (at least a block), after
-    /// dropping what lies before the next step when that is a block or more.
-    fn read_once(&mut self, want: usize) -> Result<(), ParseError> {
-        if WHOLE {
-            // All in memory: the one read is to the end, and drops nothing.
-            self.eof = true;
-            return self.validate();
-        }
+    /// Where what the stream still needs begins: the next step, the last
+    /// item taken, the items whose failures may reach on and the steps
+    /// pending a diagnosis - from the start of the line it is on, for an
+    /// error's excerpt, within `max_frame`.
+    fn needed(&mut self) -> usize {
         self.prune();
         let oldest = self.reaching.first().map_or(self.pos, |r| r.start);
         let pending = self
@@ -1944,24 +1993,43 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
             .min(self.pos)
             .min(oldest)
             .min(pending);
-        let keep = self.buf.droppable(keep, self.max_frame);
-        if keep >= self.block {
-            self.buf.drop_front(keep);
-            self.base += keep;
-            self.visible -= keep;
-            self.pos -= keep;
-            self.prev_item = self.prev_item.map(|p| p - keep);
+        self.buf.droppable(keep, self.max_frame)
+    }
+
+    /// One read, of at least `want` bytes asked (at least a block), after
+    /// dropping what lies before what the stream still needs where that is
+    /// cheap ([`reader::Buffer::reclaim`]).
+    fn read_once(&mut self, want: usize) -> Result<(), ParseError> {
+        if WHOLE {
+            // All in memory: the one read is to the end, and drops nothing.
+            self.eof = true;
+            return self.validate();
+        }
+        let keep = self.needed();
+        let shift = self.buf.reclaim(keep, self.block);
+        if shift > 0 {
+            self.base += shift;
+            self.visible -= shift;
+            self.pos -= shift;
+            self.prev_item = self.prev_item.map(|p| p - shift);
             for r in &mut self.reaching {
-                r.start -= keep;
-                r.reach -= keep;
+                r.start -= shift;
+                r.reach -= shift;
             }
             for p in &mut self.pending {
-                p.shift_back(keep);
+                p.shift_back(shift);
             }
         }
+        let keep = keep - shift;
         let len = filled!(self);
         loop {
-            match self.buf.read_from(&mut self.reader, want.max(self.block)) {
+            match self.buf.read_from(
+                &mut self.reader,
+                want.max(self.block),
+                keep,
+                self.pos,
+                self.visible,
+            ) {
                 Ok(0) => {
                     self.eof = true;
                     break;
@@ -1986,13 +2054,13 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
             self.visible = filled!(self);
             return Ok(());
         }
-        match std::str::from_utf8(&bytes!(self)[self.visible..]) {
+        match std::str::from_utf8(window!(self, self.visible, filled!(self)).0) {
             Ok(_) => self.visible = filled!(self),
             Err(e) => {
                 self.visible += e.valid_up_to();
                 if e.error_len().is_some() || self.eof {
                     let mut err = reader::at(self.base + self.visible, "invalid UTF-8");
-                    err.invalid_utf8 = Some(bytes!(self)[self.visible]);
+                    err.invalid_utf8 = Some(window!(self, self.visible, filled!(self)).0[0]);
                     return Err(err);
                 }
             }
@@ -2043,8 +2111,14 @@ impl<'c, K: Kind, S: Clone + std::fmt::Debug, const TRACK: bool>
     }
 }
 
-impl<K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const WHOLE: bool> Drop
-    for Stream<'_, K, R, S, TRACK, WHOLE>
+impl<
+        K: Kind,
+        R: Read,
+        S: Clone + std::fmt::Debug,
+        const TRACK: bool,
+        const WHOLE: bool,
+        B: reader::Buffer,
+    > Drop for Stream<'_, K, R, S, TRACK, WHOLE, B>
 {
     fn drop(&mut self) {
         if let Some(ctx) = self.ctx.take() {

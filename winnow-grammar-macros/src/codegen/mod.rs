@@ -102,6 +102,10 @@ pub struct Codegen<'a> {
     /// prefix and suffix steps parse with a sink for what their actions
     /// emit and hand it to `each` (ADR 28).
     pub each_body: std::cell::Cell<bool>,
+    /// Set, with `each_body`, while the body of a
+    /// `parse_<rule>_reader_each_held` is generated: its steps hand `each` a
+    /// `Hold` beside every item (ADR 29).
+    pub held_body: std::cell::Cell<bool>,
     /// The rule whose code is being generated, for the items its context
     /// takes ([`Self::emits_bound`]): set by `generate_rule`, and to `WS`
     /// for the grammar's whitespace parser.
@@ -393,6 +397,7 @@ impl<'a> Codegen<'a> {
             plain_calls: std::cell::Cell::new(false),
             plain_items: std::cell::Cell::new(false),
             each_body: std::cell::Cell::new(false),
+            held_body: std::cell::Cell::new(false),
             current_rule: RefCell::new(String::new()),
             emit_bounds: std::cell::OnceCell::new(),
             dual,
