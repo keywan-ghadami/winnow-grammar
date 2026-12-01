@@ -582,6 +582,16 @@ impl<'a> Codegen<'a> {
     }
 }
 
+/// Whether an action's tokens name `emit`, at any depth: the rule may emit
+/// (ADR 28). A word in a string literal is a literal, not a name.
+fn names_emit(action: &TokenStream) -> bool {
+    action.clone().into_iter().any(|t| match t {
+        proc_macro2::TokenTree::Ident(i) => i == "emit",
+        proc_macro2::TokenTree::Group(g) => names_emit(&g.stream()),
+        _ => false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::Codegen;
@@ -641,14 +651,4 @@ mod tests {
     fn a_grammar_without_a_stream_rule_is_generated_once() {
         assert_eq!(tracked(quote! { pub n -> i64 = n:i64 -> { n } }), None);
     }
-}
-
-/// Whether an action's tokens name `emit`, at any depth: the rule may emit
-/// (ADR 28). A word in a string literal is a literal, not a name.
-fn names_emit(action: &TokenStream) -> bool {
-    action.clone().into_iter().any(|t| match t {
-        proc_macro2::TokenTree::Ident(i) => i == "emit",
-        proc_macro2::TokenTree::Group(g) => names_emit(&g.stream()),
-        _ => false,
-    })
 }

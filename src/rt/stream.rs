@@ -677,21 +677,19 @@ pub fn slice_passes<S: Clone + std::fmt::Debug, T>(
     r
 }
 
-/// Shows `each` an item, with the counted buffer of the step where there is
-/// one (`ParseContext::turn`), unless `again`: the second pass of a
+/// Shows `each` an item, unless `again`: the second pass of a
 /// `parse_<rule>_slice_each` ([`slice_passes`]), whose items it has seen.
 #[doc(hidden)]
 #[inline(always)]
 pub fn see<T: ?Sized, B>(
     again: bool,
-    each: &mut impl FnMut(&T, Option<&super::BufView>) -> std::ops::ControlFlow<B>,
+    each: &mut impl FnMut(&T) -> std::ops::ControlFlow<B>,
     item: &T,
-    turn: Option<&super::BufView>,
 ) -> std::ops::ControlFlow<B> {
     if again {
         std::ops::ControlFlow::Continue(())
     } else {
-        each(item, turn)
+        each(item)
     }
 }
 
@@ -800,7 +798,7 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
             block: reading.block.max(1),
             lookahead: reading.max_frame.saturating_add(k),
             max_frame: reading.max_frame,
-            buf: reader::Buf::with_pool(reading.buffers, reading.counting),
+            buf: reader::Buf::default(),
             pos: 0,
             prev_item: None,
             reaching: Vec::new(),
@@ -952,15 +950,11 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
         if pass.diagnose {
             ctx.rules.extend_from_slice(rules);
         }
-        if !WHOLE {
-            ctx.turn = self.buf.view(0..self.buf.len());
-        }
         let (stop, at, mut ctx, prev, reaching, reach) = if pass.last {
             self.scan_window::<true, F>(ctx, f, n, &pass, mode, lazy)
         } else {
             self.scan_window::<false, F>(ctx, f, n, &pass, mode, lazy)
         };
-        ctx.turn = None;
         ctx.rules.clear();
         ctx.origin = 0;
         // Checked here: the flush is cold, and nearly every step has nothing
@@ -1687,9 +1681,6 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
             .as_deref_mut()
             .expect("the context is back between steps");
         let recovered = begin_attempt(ctx, origin, rules, &pass);
-        if !WHOLE {
-            ctx.turn = self.buf.view(0..self.buf.len());
-        }
         // The view ends here, before the stream takes the context back.
         let (r, touched) = {
             let mut input = InputOf {
@@ -1697,7 +1688,6 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
                 state: ctx,
             };
             let r = f(&mut input, &pass, item.unwrap_or(0));
-            input.state.turn = None;
             let consumed = input.current_token_start();
             let r = attempt_result(r, consumed, item, rules, input.state);
             (r, input.state.touched)
@@ -1723,15 +1713,11 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
         let origin = self.base + start;
         let ctx = self.ctx.take().expect("the context is back between steps");
         let recovered = begin_attempt(ctx, origin, rules, &pass);
-        if !WHOLE {
-            ctx.turn = self.buf.view(0..self.buf.len());
-        }
         // The view ends here, before the context goes back to the stream.
         let (r, touched, ctx) = {
             let mut hold = Hold::new(ctx, K::view(&bytes!(self)[start..self.visible]));
             let input: &mut Held<'_, K, S> = &mut hold.input;
             let r = f(input, &pass, item.unwrap_or(0));
-            input.state.turn = None;
             let consumed = input.current_token_start();
             let r = attempt_result(r, consumed, item, rules, &mut input.state);
             let touched = input.state.touched;
@@ -1803,11 +1789,6 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
 
     /// One read, of at least `want` bytes asked (at least a block), after
     /// dropping what lies before the next step when that is a block or more.
-    ///
-    /// Where a view holds the buffer (Nikaia's ADR-stream-buffers-v1 D8), what
-    /// the stream still needs of it - the unfinished step, and what a
-    /// diagnosis may parse again - moves to the start of a free buffer of the
-    /// pool first, however little lies before it.
     fn read_once(&mut self, want: usize) -> Result<(), ParseError> {
         if WHOLE {
             // All in memory: the one read is to the end, and drops nothing.
@@ -1829,16 +1810,8 @@ impl<'c, K: Kind, R: Read, S: Clone + std::fmt::Debug, const TRACK: bool, const 
             .min(oldest)
             .min(pending);
         let keep = self.buf.droppable(keep, self.max_frame);
-        if keep >= self.block || self.buf.held() {
-            if let Err(reader::PoolFull(n)) = self.buf.drop_front(keep) {
-                return Err(reader::at(
-                    self.base + keep,
-                    format_args!(
-                        "all {n} buffers of the pool are held by views; there is none to read \
-                         into (raise `Reading::buffers`)"
-                    ),
-                ));
-            }
+        if keep >= self.block {
+            self.buf.drop_front(keep);
             self.base += keep;
             self.visible -= keep;
             self.pos -= keep;
@@ -1923,12 +1896,7 @@ impl<'c, K: Kind, S: Clone + std::fmt::Debug, const TRACK: bool>
         let mut stream = Stream::new(
             std::io::empty(),
             context,
-            super::Reading {
-                block: 1 << 16,
-                max_frame: usize::MAX / 4,
-                buffers: 4,
-                counting: super::Counting::None,
-            },
+            super::Reading::new(1 << 16, usize::MAX / 4),
             k,
         );
         stream.src = input;

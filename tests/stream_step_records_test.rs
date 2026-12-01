@@ -41,12 +41,7 @@ impl Read for Trickle<'_> {
     }
 }
 
-const SMALL: Reading = Reading {
-    block: 16,
-    max_frame: 256,
-    buffers: 4,
-    counting: winnow_grammar::rt::Counting::None,
-};
+const SMALL: Reading = Reading::new(16, 256);
 
 const MODES: [Diagnose; 3] = [Diagnose::Replay, Diagnose::ReplayInPlace, Diagnose::Eager];
 

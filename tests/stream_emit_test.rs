@@ -72,8 +72,8 @@ grammar! {
 
 grammar! {
     grammar Views {
-        // Nikaia #2834's probe: an emitted item that views the input, from
-        // the item's own action and from a rule inside it.
+        // An emitted item that views the input, from the item's own action
+        // and from a rule inside it.
         #[stream(each)]
         pub doc -> usize =
             n:fold(entry, || 0usize, |n: usize, _e: &str| n + 1) -> { n }
@@ -141,12 +141,7 @@ const MODES: [Diagnose; 4] = [
     Diagnose::Eager,
 ];
 const STEPS: [usize; 3] = [1, 5, 1 << 20];
-const SMALL: Reading = Reading {
-    block: 16,
-    max_frame: 256,
-    buffers: 4,
-    counting: winnow_grammar::rt::Counting::None,
-};
+const SMALL: Reading = Reading::new(16, 256);
 
 fn ctx(diagnose: Diagnose) -> ParseContext<()> {
     ParseContext {
@@ -341,39 +336,30 @@ fn a_grammar_without_each_is_unaffected_and_its_emits_go_nowhere() {
 }
 
 /// An emitted item views the input it was parsed from, for the turn, as an
-/// item does: from a reader (the buffer, with no count under
-/// `Counting::None`, and under every other step) and from a slice in memory
-/// (Nikaia #2834; ADR-stream-buffers-v1 D2).
+/// item does: from a reader (the buffer, borrowed for the turn, with no count
+/// and no copy) and from a slice in memory.
 #[test]
 fn an_emitted_item_views_its_input_on_the_each_path() {
-    use winnow_grammar::rt::Counting;
     let input = "a=x; b; c=y; d=z;";
     let want = ["x", "a", "b", "y", "c", "z", "d"];
-    for counting in [
-        Counting::None,
-        Counting::Cursor,
-        Counting::Plain,
-        Counting::Shared,
-    ] {
-        for mode in MODES {
-            for step in STEPS {
-                let mut seen = Vec::new();
-                let r = Views::parse_doc_reader_each(
-                    Trickle {
-                        data: input.as_bytes(),
-                        step,
-                        read: &Cell::new(0),
-                    },
-                    &mut ctx(mode),
-                    Reading { counting, ..SMALL },
-                    |s: &&str| {
-                        seen.push(s.to_string());
-                        ControlFlow::<usize>::Continue(())
-                    },
-                );
-                assert_eq!(seen, want, "{counting:?} {mode:?} step {step}");
-                assert_eq!(r.unwrap(), ControlFlow::Continue(4));
-            }
+    for mode in MODES {
+        for step in STEPS {
+            let mut seen = Vec::new();
+            let r = Views::parse_doc_reader_each(
+                Trickle {
+                    data: input.as_bytes(),
+                    step,
+                    read: &Cell::new(0),
+                },
+                &mut ctx(mode),
+                SMALL,
+                |s: &&str| {
+                    seen.push(s.to_string());
+                    ControlFlow::<usize>::Continue(())
+                },
+            );
+            assert_eq!(seen, want, "{mode:?} step {step}");
+            assert_eq!(r.unwrap(), ControlFlow::Continue(4));
         }
     }
     // In memory each emitted item is a view of the caller's input itself.

@@ -202,15 +202,6 @@ pub struct ParseContext<S = ()> {
     /// generated code and the stream driver only.
     #[doc(hidden)]
     pub emitting: bool,
-    /// The buffer the step that runs reads, counted, where the stream's pool
-    /// counts with [`rt::Counting::Shared`]: what a
-    /// `parse_<rule>_reader_each_held` hands to its `each` beside an item,
-    /// so that an item may leave the parse's thread with a handle on its
-    /// buffer (Nikaia's ADR-stream-buffers-v1 D7). One count for every item
-    /// of the step (D5, fused). `None` under any other step, and between
-    /// steps. Set and cleared by the stream driver only.
-    #[doc(hidden)]
-    pub turn: Option<rt::BufView>,
 }
 
 impl<S: Default> Default for ParseContext<S> {
@@ -235,7 +226,6 @@ impl<S: Default> Default for ParseContext<S> {
             origin: 0,
             reach: usize::MAX,
             emitting: false,
-            turn: None,
         }
     }
 }
@@ -268,7 +258,6 @@ impl<S> ParseContext<S> {
             origin: 0,
             reach: usize::MAX,
             emitting: false,
-            turn: None,
         }
     }
 

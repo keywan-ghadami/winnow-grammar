@@ -233,7 +233,7 @@ impl Codegen<'_> {
         let each_arg = if each.is_empty() {
             quote! {}
         } else {
-            quote! { move |__i, _| each(__i) }
+            quote! { each }
         };
         quote_spanned! {span=>
             #[doc = #doc]
@@ -267,11 +267,6 @@ impl Codegen<'_> {
         let k = self.edge_k;
         let reach = self.reach;
         let each_fn = format_ident!("parse_{}_reader_each", rule.name, span = span);
-        let held_fn = format_ident!("parse_{}_reader_each_held", rule.name, span = span);
-        let held_doc = format!(
-            " [`parse_{}_reader_each`], showing `each` beside every item the counted\n              buffer of its step, where `reading.counting` is `Counting::Shared`: an\n              `rt::BufView` that keeps the buffer as it is, `'static` and `Send`, so\n              that an item may leave this thread with a handle on its buffer and no\n              copy (Nikaia's ADR-stream-buffers-v1 D7). One count serves every item of\n              the step (`BufView::locate`, `BufView::slice`). `None` under any other\n              step, and for what an action between steps emitted.",
-            rule.name
-        );
         let slice_each_fn = format_ident!("parse_{}_slice_each", rule.name, span = span);
         let slice_doc = slice_doc(&format!("parse_{}_reader_each", rule.name));
         self.each_body.set(true);
@@ -307,18 +302,6 @@ impl Codegen<'_> {
                 #(#params,)*
                 mut each: impl for<'a> FnMut(&#item) -> ::core::ops::ControlFlow<__WgB>,
             ) -> ::core::result::Result<::core::ops::ControlFlow<__WgB, #ret>, ::winnow_grammar::ParseError> {
-                #held_fn(reader, context, reading, #(#names,)* move |__i, _| each(__i))
-            }
-
-            #[doc = #held_doc]
-            #[allow(dead_code, non_snake_case, unused_mut, unused_variables, clippy::let_unit_value)]
-            #vis fn #held_fn<__WgS: ::std::fmt::Debug + Clone #state_bound, __WgB>(
-                reader: impl ::std::io::Read,
-                context: &mut ::winnow_grammar::ParseContext<__WgS>,
-                reading: ::winnow_grammar::rt::Reading,
-                #(#params,)*
-                mut each: impl for<'a> FnMut(&#item, ::core::option::Option<&::winnow_grammar::rt::BufView>) -> ::core::ops::ControlFlow<__WgB>,
-            ) -> ::core::result::Result<::core::ops::ControlFlow<__WgB, #ret>, ::winnow_grammar::ParseError> {
                 let mut __broken: ::core::option::Option<__WgB> = ::core::option::Option::None;
                 let __again = false;
                 let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, _, __WgS, #reach>::new(
@@ -339,7 +322,7 @@ impl Codegen<'_> {
                 checked: bool,
                 context: &mut ::winnow_grammar::ParseContext<__WgS>,
                 #(#params,)*
-                mut each: impl for<'a> FnMut(&#item, ::core::option::Option<&::winnow_grammar::rt::BufView>) -> ::core::ops::ControlFlow<__WgB>,
+                mut each: impl for<'a> FnMut(&#item) -> ::core::ops::ControlFlow<__WgB>,
             ) -> ::core::result::Result<::core::ops::ControlFlow<__WgB, #ret>, ::winnow_grammar::ParseError> {
                 let mut __run = |context: &mut ::winnow_grammar::ParseContext<__WgS>, __again: bool, #(#params),*|
                     -> ::core::result::Result<::core::ops::ControlFlow<__WgB, #ret>, ::winnow_grammar::ParseError>
@@ -366,7 +349,7 @@ impl Codegen<'_> {
                 #(#params,)*
                 mut each: impl for<'a> FnMut(&#item) -> ::core::ops::ControlFlow<__WgB>,
             ) -> ::core::result::Result<::core::ops::ControlFlow<__WgB, #ret>, ::winnow_grammar::ParseError> {
-                #whole_each_fn(input, false, context, #(#names,)* move |__i, _| each(__i))
+                #whole_each_fn(input, false, context, #(#names,)* each)
             }
 
             #str_each
@@ -452,7 +435,7 @@ impl Codegen<'_> {
                 },
                 quote_spanned! {span=>
                     for __e in __wg_emitting.sink {
-                        if let ::core::ops::ControlFlow::Break(__b) = ::winnow_grammar::rt::stream::see(__again, &mut each, &__e, ::core::option::Option::None) {
+                        if let ::core::ops::ControlFlow::Break(__b) = ::winnow_grammar::rt::stream::see(__again, &mut each, &__e) {
                             return ::core::result::Result::Ok(::core::ops::ControlFlow::Break(__b));
                         }
                     }
@@ -1081,7 +1064,7 @@ fn step_call(
             let (__r, __wg_sink) = ::winnow_grammar::rt::stream::emitting(input, |input| { #call });
             if __r.is_ok() && !__wg_sink.is_empty() && ::winnow_grammar::rt::stream::taken(input, pass) {
                 for __e in __wg_sink {
-                    if let ::core::ops::ControlFlow::Break(__b) = ::winnow_grammar::rt::stream::see(__again, &mut each, &__e, ::winnow_grammar::Ctx::cx(&input.state).turn.as_ref()) {
+                    if let ::core::ops::ControlFlow::Break(__b) = ::winnow_grammar::rt::stream::see(__again, &mut each, &__e) {
                         __broken = ::core::option::Option::Some(__b);
                         return ::core::result::Result::Err(::winnow_grammar::rt::stream::Fail::Stop);
                     }
@@ -1244,12 +1227,12 @@ fn each_tap(each: bool) -> (TokenStream, TokenStream) {
         (
             quote_spanned! {span=>
                 for __e in __wg_sink {
-                    if let ::core::ops::ControlFlow::Break(__b) = ::winnow_grammar::rt::stream::see(__again, &mut each, &__e, ::winnow_grammar::Ctx::cx(&input.state).turn.as_ref()) {
+                    if let ::core::ops::ControlFlow::Break(__b) = ::winnow_grammar::rt::stream::see(__again, &mut each, &__e) {
                         __broken = ::core::option::Option::Some(__b);
                         return ::core::result::Result::Err(::winnow_grammar::rt::stream::Fail::Stop);
                     }
                 }
-                if let ::core::ops::ControlFlow::Break(__b) = ::winnow_grammar::rt::stream::see(__again, &mut each, &__v, ::winnow_grammar::Ctx::cx(&input.state).turn.as_ref()) {
+                if let ::core::ops::ControlFlow::Break(__b) = ::winnow_grammar::rt::stream::see(__again, &mut each, &__v) {
                     __broken = ::core::option::Option::Some(__b);
                     return ::core::result::Result::Err(::winnow_grammar::rt::stream::Fail::Stop);
                 }

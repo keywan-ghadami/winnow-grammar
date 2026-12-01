@@ -53,10 +53,7 @@ const HOWS: [Parallelism; 2] = [Parallelism::Off, Parallelism::Pieces(3)];
 const SIZES: [usize; 6] = [1, 2, 3, 5, 8, 1 << 16];
 
 fn reading(block: usize) -> Reading {
-    Reading {
-        block,
-        ..Reading::default()
-    }
+    Reading::new(block, Reading::default().max_frame)
 }
 
 // --- A text grammar ---------------------------------------------------------
@@ -190,12 +187,7 @@ fn more_than_max_frame_without_a_boundary_is_an_error_not_a_bigger_buffer() {
         Trickle::new(input.as_bytes(), 8),
         &ParseContext::<()>::default(),
         Parallelism::Off,
-        Reading {
-            block: 4,
-            max_frame: 16,
-            buffers: 4,
-            counting: winnow_grammar::rt::Counting::None,
-        },
+        Reading::new(4, 16),
     )
     .unwrap_err();
     assert_eq!(e.offset, 8, "{e:?}");
@@ -211,12 +203,7 @@ fn more_than_max_frame_without_a_boundary_is_an_error_not_a_bigger_buffer() {
         Trickle::new(input.as_bytes(), 1),
         &ParseContext::<()>::default(),
         Parallelism::Off,
-        Reading {
-            block: 1,
-            max_frame: 16,
-            buffers: 4,
-            counting: winnow_grammar::rt::Counting::None,
-        },
+        Reading::new(1, 16),
     );
     assert_eq!(got, totals_whole(&input));
 }
@@ -276,12 +263,7 @@ fn a_boundary_split_by_a_read_is_found() {
         Trickle::new(b"1234567890%%5%%", 1),
         &ParseContext::<()>::default(),
         Parallelism::Off,
-        Reading {
-            block: 1,
-            max_frame: 11,
-            buffers: 4,
-            counting: winnow_grammar::rt::Counting::None,
-        },
+        Reading::new(1, 11),
     );
     assert_eq!(got.unwrap(), 1234567895);
 }

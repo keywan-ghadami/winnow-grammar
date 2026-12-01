@@ -257,12 +257,7 @@ fn one_document_with_a_long_sequence_is_read_an_entry_at_a_time() {
         );
     }
     // An entry is at most a few dozen bytes, so a window of 64 is enough.
-    let small = Reading {
-        block: 16,
-        max_frame: 64,
-        buffers: 4,
-        counting: winnow_grammar::rt::Counting::None,
-    };
+    let small = Reading::new(16, 64);
     agree("max_frame 64", &mem, &seqdoc(&input, 5, small));
 }
 

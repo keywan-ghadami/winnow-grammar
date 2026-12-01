@@ -88,12 +88,7 @@ grammar! {
     }
 }
 
-const READING: Reading = Reading {
-    block: 64 << 10,
-    max_frame: 64 << 10,
-    buffers: 4,
-    counting: winnow_grammar::rt::Counting::None,
-};
+const READING: Reading = Reading::new(64 << 10, 64 << 10);
 
 fn peak_of(f: impl FnOnce() -> u64) -> (u64, usize) {
     let before = LIVE.load(Ordering::Relaxed);

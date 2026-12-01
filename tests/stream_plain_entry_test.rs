@@ -113,16 +113,8 @@ fn the_reader_still_runs_the_tracked_copy() {
     for input in INPUTS {
         let (want, _) = parse(&mut Plain::parse_LIST(), input);
         let mut ctx = ParseContext::<()>::default();
-        let got = Mixed::parse_DOC_reader(
-            Trickle(input.as_bytes()),
-            &mut ctx,
-            Reading {
-                block: 16,
-                max_frame: 256,
-                buffers: 4,
-                counting: winnow_grammar::rt::Counting::None,
-            },
-        );
+        let got =
+            Mixed::parse_DOC_reader(Trickle(input.as_bytes()), &mut ctx, Reading::new(16, 256));
         same(&want, &got, &format!("reader {input:?}"));
     }
 }

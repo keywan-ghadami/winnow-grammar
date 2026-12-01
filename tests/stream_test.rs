@@ -53,12 +53,7 @@ impl Read for Trickle<'_> {
 }
 
 fn reading(block: usize, max_frame: usize) -> Reading {
-    Reading {
-        block,
-        max_frame,
-        buffers: 4,
-        counting: winnow_grammar::rt::Counting::None,
-    }
+    Reading::new(block, max_frame)
 }
 
 const BIG: usize = 1 << 20;

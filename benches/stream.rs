@@ -190,11 +190,11 @@ fn reader(c: &mut Criterion) {
             |b, &block| {
                 b.iter(|| {
                     let mut ctx = ParseContext::<()>::default();
-                    Tracked::parse_list_reader(
-                        Cursor::new(black_box(list.as_bytes())),
-                        &mut ctx,
-                        Reading { block, ..reading },
-                    )
+                    Tracked::parse_list_reader(Cursor::new(black_box(list.as_bytes())), &mut ctx, {
+                        let mut reading = reading;
+                        reading.block = block;
+                        reading
+                    })
                     .unwrap()
                 })
             },
