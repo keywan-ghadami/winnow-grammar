@@ -95,10 +95,7 @@ fn agree(what: &str, mem: &Result<usize, ParseError>, got: &Result<usize, ParseE
 }
 
 /// Small blocks: every read is a refill, and a test of many inputs is quick.
-const SMALL: Reading = Reading {
-    block: 16,
-    max_frame: 256,
-};
+const SMALL: Reading = Reading::new(16, 256);
 
 const MODES: [Diagnose; 3] = [Diagnose::Replay, Diagnose::ReplayInPlace, Diagnose::Eager];
 
@@ -222,10 +219,7 @@ fn items_kept_for_the_diagnosis_are_dropped_once_passed() {
     let got = Far::parse_DOC_reader(
         Trickle(input.as_bytes(), 1000),
         &mut ctx,
-        Reading {
-            block: 4096,
-            max_frame: 4096,
-        },
+        Reading::new(4096, 4096),
     );
     agree("long", &mem, &got);
 }

@@ -1187,9 +1187,13 @@ record is `docs/adr/adr27-streaming-input.md`.
 | cost | about 15-25 % over `_pieces` in memory | about 15 % on every parse of the grammar, a third more when read |
 | context | cloned (or built) per piece | one, yours, `&mut` |
 
-Both are sized by `rt::Reading { block, max_frame }`: `block` is the size of
-a read (1 MiB by default), `max_frame` the bound on memory (16 MiB by
-default) - the buffer holds at most about `max_frame` plus one block. What the
+Both are sized by `rt::Reading::new(block, max_frame)` (or
+`Reading::default()`): `block` is the size of a read (1 MiB by default),
+`max_frame` the bound on memory (16 MiB by default) - the buffer holds at
+most about `max_frame` plus one block. `Reading` is not exhaustive: make it
+with `new` or `default` and set what differs. Its third field, `buffers`,
+is read by `parse_<rule>_reader_each_held` alone (*Keeping items past
+their turn*, below). What the
 parse returns outlives the block it was read from, so the result type must not
 borrow the input (`'a`): copy what you keep, or `intern(…)` it.
 
@@ -1383,10 +1387,18 @@ emits again, and only what the step that is taken emitted is handed on, so
 `each` sees every value once. `Break` on an emitted value ends the parse
 there, as `Break` on an item does.
 
-* The item type with `'static` for its lifetimes is what is emitted: an item
-  that borrows the input (`&'a str`) can be emitted only as one that borrows
-  nothing (`&'static str`). A value of another type panics.
-* Outside `parse_<rule>_reader_each` - in memory, from `parse_<rule>_reader`,
+* What is emitted is the item type with its lifetimes: an emitted item may
+  view the input as an item does (`&'a str`), for as long - one turn of a
+  reader, the whole parse of an input in memory - with no copy and no count.
+  A value of another type does not
+  compile. A grammar whose `#[stream(each)]` rules have different item types
+  cannot emit from a rule both reach.
+* In a grammar with a `#[stream(each)]` rule, `_state` is a
+  `winnow_grammar::Act` over the input's context: it reads and changes the
+  context as `&mut ParseContext` does, and its `emit` reaches the step's
+  sink. An emit through the context itself (`Ctx::cx_mut(&mut input.state)`)
+  panics during an `_each` parse, where it would be lost.
+* Outside the `_each` entries - in memory, from `parse_<rule>_reader`,
   in a rule no stream calls - `emit` does nothing and returns `false`. A
   grammar without `#[stream(each)]` generates the code it generated before.
 * Inside an item an emit is what a write to the state is (*What
@@ -1394,8 +1406,60 @@ there, as `Break` on an item does.
   emitted, once its item is taken. Where a lost branch must not count,
   return the value and emit it from the action of the rule that chose.
 
-`tests/stream_emit_test.rs` checks this; `docs/adr/adr28-emit-sink.md` is the
-record.
+`tests/stream_emit_test.rs` and `tests/stream_each_test.rs` check this;
+`docs/adr/adr28-emit-sink.md` is the record.
+
+### Keeping items past their turn: `_reader_each_held`
+
+An item `each` sees views the reader's buffer for that call only. To keep
+one longer - to send it to another thread, or to hold it until later -
+without copying it, use `parse_<rule>_reader_each_held`. Its `each` gets a
+`rt::Hold` beside every item, and `hold.keep(item)` is a
+`rt::Kept<<rule>_item>`: the item with a count on the buffer it views.
+`kept.get()` reads the item for as long as the `Kept` lives. A `Kept`
+stays on the parse's thread; `kept.send()` makes it a
+`rt::Sent<<rule>_item>`, `Send` where the item is, for another thread.
+With items that view the input, `Doc<'a>` here:
+
+```rust,ignore
+use std::ops::ControlFlow;
+use winnow_grammar::rt::{Reading, Sent};
+
+let (tx, rx) = std::sync::mpsc::channel::<Sent<Manifests::stream_item>>();
+let worker = std::thread::spawn(move || {
+    for doc in rx {
+        index(doc.get());      // views the input, nothing was copied
+    }
+});
+Manifests::parse_stream_reader_each_held(file, &mut context, Reading::default(), |d: &Doc<'_>, hold| {
+    tx.send(hold.keep(d.clone()).send()).unwrap();
+    ControlFlow::<()>::Continue(())
+})?;
+drop(tx);
+worker.join().unwrap();
+```
+
+`<rule>_item` is the rule's item type over the lifetime of the input it
+views; the item type must be covariant in that lifetime (any type built of
+references, slices, `Vec`s and enums of them is). Only a kept item costs
+anything - one atomic count; an item not kept costs what it does in
+`_reader_each`. The stream does not write into what a kept item views: it
+reads on past it, and when its buffer is full goes on in another, copying
+only the step it had not finished.
+
+The items may hold `reading.buffers` buffers the stream is done with (4 by
+default, `Reading::with_buffers`). While they hold that many and the
+stream needs another, the parse **waits** until a `Sent` is dropped on
+another thread: that is backpressure, and the answer of the parse does not
+depend on how fast that thread is. Where the items `Kept` on the parse's
+own thread hold every buffer that could come back, waiting would be for
+good: the parse **fails** instead, with an error that says so - keep
+fewer, send them, or raise `buffers` to what you keep. Exactly: the kept
+items may view at most `buffers` buffers besides the one being read into,
+and each buffer takes in at least half a block of input of its own, so
+keeping on the parse's thread only items that began within
+`(buffers - 1) * block / 2` bytes before the item just shown never fails.
+`docs/adr/adr29-held-items.md` is the record.
 
 ### A broken record: `recover` in the item
 
@@ -1436,9 +1500,12 @@ match Records::parse_doc_reader(file, &mut context, Reading::default()) {
 ```
 
 `e.offset` and `e.headline()` are there as always; the excerpt itself is
-`e.excerpt` (`line`, `column`, `text`). A line longer than `max_frame` begins
-where the oldest byte still held does, and its column is then counted in
-bytes from the line's real start.
+`e.excerpt` (`line`, `column`, `text`, `truncated`). A `#[stream]` reader
+keeps at most 256 bytes of a line before what it still needs, for the
+excerpt: an error on a line that began further back shows the line from
+the oldest byte still held, with `truncated` set (rendered with a leading
+`…`), and its column counted in bytes from the line's real start. A long
+line costs no memory and no move for its excerpt.
 
 ### Hand-written parsers in a stream grammar
 

@@ -580,7 +580,7 @@ impl<'a> Codegen<'a> {
         let input = &self.input_ident;
         // The rule's action sees what it sees in its own function:
         // its bindings and the context (`variants.rs`).
-        let state = quote! { let _state = ::winnow_grammar::Ctx::cx_mut(&mut #input.state); };
+        let state = self.state_binding(&quote! { #input });
         after.extend(quote_spanned! {span=>
             let #v_pat: #ret = {
                 #lets

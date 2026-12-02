@@ -8,6 +8,7 @@ use winnow_grammar_model::{
 
 impl<'a> Codegen<'a> {
     pub fn generate_rule(&self, rule: &Rule) -> TokenStream {
+        *self.current_rule.borrow_mut() = rule.name.to_string();
         let state_bound = self.state_bound();
         let ctx_param = self.ctx_param(&state_bound);
         if super::is_template(rule) {

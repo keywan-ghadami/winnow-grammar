@@ -27,10 +27,7 @@ grammar! {
 }
 
 fn reading() -> Reading {
-    Reading {
-        block: 4,
-        max_frame: 64,
-    }
+    Reading::new(4, 64)
 }
 
 #[test]

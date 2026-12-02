@@ -102,7 +102,7 @@ impl<'a> Codegen<'a> {
     /// field; it has no `state_mut()`.
     fn state_injection(&self) -> TokenStream {
         let input = &self.input_ident;
-        quote! { let _state = ::winnow_grammar::Ctx::cx_mut(&mut #input.state); }
+        self.state_binding(&quote! { #input })
     }
 
     /// One alternative of several, as the parser `alt` tries: labelled,
@@ -326,7 +326,7 @@ impl<'a> Codegen<'a> {
             // name a hidden part of the API. `&mut` so that an action can both
             // read the context and intern into it (ADR 18 §2). `Stateful`
             // keeps its state in a public field; it has no `state_mut()`.
-            let state_injection = quote! { let _state = ::winnow_grammar::Ctx::cx_mut(&mut #input.state); };
+            let state_injection = self.state_binding(&quote! { #input });
 
             let final_expr = if use_with_span && !is_explicit {
                 // If implicit action, use WithSpan.

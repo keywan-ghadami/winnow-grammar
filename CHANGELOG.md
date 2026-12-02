@@ -5,6 +5,54 @@
 
 ### Added
 
+- **An emitted item views its input (ADR 28, revised).** The emit sink is
+  typed by the items of `each` with their lifetimes: an action's
+  `_state.emit(item)` may hand over an item that borrows the input
+  (`&'a str`) - from a reader's buffer for the turn, or from the input in
+  memory - with no copy and no count. In a grammar with a `#[stream(each)]`
+  rule `_state` is a `winnow_grammar::Act` (a `Deref` to the
+  `ParseContext`) and every rule an emit lies below is bound
+  `__WgC: Emits<Item<'a>>`; each step of an `_each` entry parses with a sink
+  of its own (`Emitting`) and hands it to `each` where the step is taken.
+  An emit of another type no longer panics: it does not compile. The
+  `TypeId`-checked `EmitSink` and the rewrite of the item type to `'static`
+  are gone, and with them the driver's discards. An emit through the
+  context itself during an `_each` parse panics (it would be lost). The
+  sinks' room for a second value and more is reused from one attempt to the
+  next (`Spare`): a step that emits two values allocates once per parse.
+  A prefix or suffix step that ends the stream is parsed once: it asks the
+  stream whether anything follows (`rt::stream::Probe`, one read into the
+  free end of the buffer) instead of being parsed again after the read, so
+  its actions do not run twice in any `Diagnose` mode. Callgrind, 200 000
+  rows: a `_reader_each` 91.5 M -> 81.9 M Ir, one emitting per item 113.3 M
+  -> 85.7 M, `_str_each` 69.4 M -> 69.2 M, a reader without `each`
+  unchanged (2026-11-30, before the probe and the reused room).
+
+- **`parse_<rule>_reader_each_held`: items kept past their turn (ADR 29).**
+  `each` gets every item with a `rt::Hold` on the buffer it views;
+  `hold.keep(item)` is a `rt::Kept<<rule>_item>` - the item and one count
+  on that buffer, nothing copied - and `Kept::get` reads it for as long as
+  it lives. `Kept::send` makes it a `rt::Sent<<rule>_item>`, `Send` where
+  the item is, to go to another thread. The count is
+  taken only for an item kept. The entry reads into a pool of buffers: the
+  stream reads on into the free end of a held buffer, and when that is full
+  goes on in another, copying only the step it had not finished; what it
+  still needs of the earlier buffer it reads there. The items may hold
+  `Reading::buffers` buffers the stream is done with (default 4); while
+  they do, the parse waits for a `Sent` to be dropped on another thread.
+  Where items `Kept` on the parsing thread hold every buffer that could
+  come back, it fails with an error that says so instead of waiting for
+  good. Every other entry
+  reads into one buffer reused in place, as before. `<rule>_item` is the
+  rule's item type as a family over its lifetime (`rt::HeldItem`); the
+  item type must be covariant in it. Callgrind, 200 000 rows in blocks of
+  4 KiB (`examples/held_profile.rs`, ADR 29): `_str_each` 480 instructions
+  a row, `_reader_each` 532, `_reader_each_held` 531 with no item kept, 581
+  with every item kept and dropped at once, 566 with the first kept for
+  good, 619 with all kept; 0.0020 bytes copied per input byte against
+  `_reader_each`'s 0.0078. A nightly Miri job in CI runs the pool's unsafe
+  code.
+
 - **`parse_<rule>_str` and `parse_<rule>_str_each`: the slice entries over a
   `&str`.** In a text grammar the input of a `&str` is known to be UTF-8, so
   the stream does not check it again (`Stream::whole(.., checked, ..)`); both
@@ -130,6 +178,22 @@
   `docs/performance.md`, *Two builds*.
 
 ### Breaking Changes
+
+- **A stream keeps at most 256 bytes of a line for an error's excerpt**,
+  not the whole line up to `max_frame`. A line that began further back is
+  dropped like any other byte: on input without a newline `_reader_each`
+  no longer holds everything it read and moves it at every growth (1.50 ->
+  0.006 bytes moved per input byte, `held_profile each_flat` 548 -> 538
+  instructions a row). The excerpt of an error on such a line starts at
+  the oldest byte still kept, counts its column in bytes, and says so in
+  the new field `Excerpt::truncated`; `render_excerpt` shows it with a
+  leading `…`. A struct literal of `Excerpt` names the new field.
+
+- **`Reading` is `#[non_exhaustive]`**: a struct literal of it no longer
+  compiles. It is made with `Reading::new(block, max_frame)` or
+  `Reading::default()`, and `with_buffers`, or its fields are set on one;
+  a field added later breaks no caller. It gains the field `buffers`, read
+  by `_reader_each_held` alone.
 
 - **A stream lends its context to a step; the rules of a grammar with a
   `#[stream]` rule are generic over the context type.** A reader or slice

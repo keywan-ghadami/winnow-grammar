@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use winnow_grammar_model::ParsedGrammar;
 use winnow_grammar_model::frame::Frames;
 use winnow_grammar_model::model::{GrammarDefinition, InputKind};
-use winnow_grammar_model::stream::Streams;
+use winnow_grammar_model::stream::{StreamPath, Streams};
 
 /// Is the rule a template that is not generated as a function of its own but
 /// inlined at every call site?
@@ -98,6 +98,21 @@ pub struct Codegen<'a> {
     /// get a second caller, and the fold in memory would no longer take it
     /// in. A prefix or suffix calls its plain copy in the reader as well.
     pub plain_items: std::cell::Cell<bool>,
+    /// Set while the body of a `parse_<rule>_*_each` is generated: its
+    /// prefix and suffix steps parse with a sink for what their actions
+    /// emit and hand it to `each` (ADR 28).
+    pub each_body: std::cell::Cell<bool>,
+    /// Set, with `each_body`, while the body of a
+    /// `parse_<rule>_reader_each_held` is generated: its steps hand `each` a
+    /// `Hold` beside every item (ADR 29).
+    pub held_body: std::cell::Cell<bool>,
+    /// The rule whose code is being generated, for the items its context
+    /// takes ([`Self::emits_bound`]): set by `generate_rule`, and to `WS`
+    /// for the grammar's whitespace parser.
+    pub current_rule: RefCell<String>,
+    /// Per rule, the item types of the `#[stream(each)]` rules that reach
+    /// it, where it reaches an action that emits (ADR 28); worked out once.
+    pub emit_bounds: std::cell::OnceCell<HashMap<String, Vec<syn::Type>>>,
     /// Whether every rule's parser is generated twice (ADR 27 §3, *Per-mode
     /// copies*): untracked for the plain entry points, and tracked under
     /// `__edge_…` names for the stream readers and everything they reach.
@@ -237,9 +252,102 @@ impl Codegen<'_> {
     /// (the grammar's [`Self::state_bound`], or nothing) on the user state.
     pub fn ctx_param(&self, bound: &TokenStream) -> TokenStream {
         if self.dual {
-            quote! { __WgC: ::winnow_grammar::Ctx<State: ::std::fmt::Debug + Clone #bound> }
+            let emits = self.emits_bound();
+            quote! { __WgC: ::winnow_grammar::Ctx<State: ::std::fmt::Debug + Clone #bound> #emits }
         } else {
             quote! { __WgS: ::std::fmt::Debug + Clone #bound }
+        }
+    }
+
+    /// What the context of each rule takes from `_state.emit(…)` (ADR 28):
+    /// the item types of the `#[stream(each)]` rules that reach it, each
+    /// once, where the rule reaches an action that names `emit` - the rules
+    /// in between pass their context on to it. A rule no emit lies below
+    /// takes nothing, so a rule two `each` rules of different item types
+    /// share (the whitespace, a token) binds no type it cannot take.
+    fn emit_bounds(&self) -> &HashMap<String, Vec<syn::Type>> {
+        self.emit_bounds.get_or_init(|| {
+            use winnow_grammar_model::frame::reached_rules;
+            let mut bounds: HashMap<String, Vec<(String, syn::Type)>> = HashMap::new();
+            if !self.dual {
+                return HashMap::new();
+            }
+            let emitting: std::collections::HashSet<String> = self
+                .grammar
+                .rules
+                .iter()
+                .filter(|r| r.variants.iter().any(|v| names_emit(&v.action)))
+                .map(|r| r.name.to_string())
+                .collect();
+            if emitting.is_empty() {
+                return HashMap::new();
+            }
+            let reaches_emit = |rule: &str| {
+                emitting.contains(rule)
+                    || reached_rules(self.grammar, [rule])
+                        .iter()
+                        .any(|r| emitting.contains(r))
+            };
+            let mut below: HashMap<String, bool> = HashMap::new();
+            let mut paths: Vec<(&String, &StreamPath)> =
+                self.streams.paths.iter().filter(|(_, p)| p.each).collect();
+            paths.sort_by(|a, b| a.0.cmp(b.0));
+            for (root, path) in paths {
+                let ty = self.stream_item_type(path);
+                let key = quote!(#ty).to_string();
+                for rule in reached_rules(self.grammar, [root.as_str()])
+                    .into_iter()
+                    .chain(std::iter::once(root.clone()))
+                {
+                    let emits = *below
+                        .entry(rule.clone())
+                        .or_insert_with(|| reaches_emit(&rule));
+                    let list = bounds.entry(rule).or_default();
+                    if emits && !list.iter().any(|(k, _)| *k == key) {
+                        list.push((key.clone(), ty.clone()));
+                    }
+                }
+            }
+            bounds
+                .into_iter()
+                .map(|(r, l)| (r, l.into_iter().map(|(_, t)| t).collect()))
+                .collect()
+        })
+    }
+
+    /// The items the context of `rule` takes from `_state.emit(…)`.
+    pub fn rule_emit_items(&self, rule: &str) -> &[syn::Type] {
+        self.emit_bounds().get(rule).map_or(&[], Vec::as_slice)
+    }
+
+    /// The bound a rule's context parameter `__WgC` gets: it takes the items
+    /// of the `each` rules that reach it from an action's `_state.emit(…)`
+    /// (`Emits`, ADR 28), for the rule being generated. Empty where no emit
+    /// lies below the rule.
+    pub fn emits_bound(&self) -> TokenStream {
+        let rule = self.current_rule.borrow().clone();
+        let items = self.rule_emit_items(&rule);
+        quote! { #(+ ::winnow_grammar::Emits<#items>)* }
+    }
+
+    /// The bound of a step function of a stream's path: the path's items,
+    /// where it is an `each` rule's and an emit lies below it.
+    pub fn path_emits_bound(&self, path: &StreamPath) -> TokenStream {
+        let root = &path.levels[0].rule;
+        let items = self.rule_emit_items(root);
+        quote! { #(+ ::winnow_grammar::Emits<#items>)* }
+    }
+
+    /// The statement that binds an action's `_state`: where the rule's
+    /// context takes items from an emit, an `Act` over the input's context,
+    /// whose `emit` reaches the step's typed sink (ADR 28); otherwise the
+    /// `&mut ParseContext` itself.
+    pub fn state_binding(&self, input: &TokenStream) -> TokenStream {
+        let rule = self.current_rule.borrow().clone();
+        if self.rule_emit_items(&rule).is_empty() {
+            quote! { let _state = ::winnow_grammar::Ctx::cx_mut(&mut #input.state); }
+        } else {
+            quote! { let _state = &mut ::winnow_grammar::Act(&mut #input.state); }
         }
     }
 
@@ -288,6 +396,10 @@ impl<'a> Codegen<'a> {
             plain_steps: std::cell::Cell::new(false),
             plain_calls: std::cell::Cell::new(false),
             plain_items: std::cell::Cell::new(false),
+            each_body: std::cell::Cell::new(false),
+            held_body: std::cell::Cell::new(false),
+            current_rule: RefCell::new(String::new()),
+            emit_bounds: std::cell::OnceCell::new(),
             dual,
             tracked_rules,
             edge_k: edge::lookahead(grammar),
@@ -341,6 +453,7 @@ impl<'a> Codegen<'a> {
         let rt_error = self.rt_error();
         let rts = self.rts();
         let wgc = self.ctx_ty();
+        *self.current_rule.borrow_mut() = "WS".to_string();
         let ws_param = self.ctx_param(&quote! {});
 
         let class = quote_spanned! {span=>
@@ -472,6 +585,16 @@ impl<'a> Codegen<'a> {
             }
         })
     }
+}
+
+/// Whether an action's tokens name `emit`, at any depth: the rule may emit
+/// (ADR 28). A word in a string literal is a literal, not a name.
+fn names_emit(action: &TokenStream) -> bool {
+    action.clone().into_iter().any(|t| match t {
+        proc_macro2::TokenTree::Ident(i) => i == "emit",
+        proc_macro2::TokenTree::Group(g) => names_emit(&g.stream()),
+        _ => false,
+    })
 }
 
 #[cfg(test)]

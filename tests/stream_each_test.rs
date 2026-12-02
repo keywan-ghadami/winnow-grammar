@@ -71,10 +71,7 @@ const MODES: [Diagnose; 4] = [
     Diagnose::Eager,
 ];
 const STEPS: [usize; 3] = [1, 5, 1 << 20];
-const SMALL: Reading = Reading {
-    block: 16,
-    max_frame: 256,
-};
+const SMALL: Reading = Reading::new(16, 256);
 
 fn ctx(diagnose: Diagnose) -> ParseContext<()> {
     ParseContext {
@@ -330,15 +327,7 @@ fn a_recovery_that_skips_further_than_max_frame_says_so() {
     assert!(e.headline().contains("looked more than"), "{e:?}");
     // With a window large enough, it is the parse in memory's answer.
     let (mem, _) = rec_in_memory(&input, Diagnose::Replay);
-    let (got, _) = rec_reader(
-        &input,
-        7,
-        Diagnose::Replay,
-        Reading {
-            block: 64,
-            max_frame: 4096,
-        },
-    );
+    let (got, _) = rec_reader(&input, 7, Diagnose::Replay, Reading::new(64, 4096));
     assert_eq!(mem.unwrap(), got.unwrap());
 }
 

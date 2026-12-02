@@ -71,10 +71,7 @@ impl Read for Trickle<'_> {
 }
 
 /// Small blocks: every read is a refill.
-const SMALL: Reading = Reading {
-    block: 16,
-    max_frame: 256,
-};
+const SMALL: Reading = Reading::new(16, 256);
 
 #[test]
 fn the_cut_failure_wins_in_a_stream_as_in_memory() {
@@ -324,10 +321,7 @@ fn a_failure_under_an_open_cut_scope_is_a_cut_failure_in_a_stream() {
 }
 
 /// One-byte blocks: a step sees the input as it trickles in.
-const TINY: Reading = Reading {
-    block: 1,
-    max_frame: 256,
-};
+const TINY: Reading = Reading::new(1, 256);
 
 #[test]
 fn a_step_parsed_again_gives_back_what_its_cut_set_aside() {

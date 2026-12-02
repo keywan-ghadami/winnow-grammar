@@ -18,7 +18,8 @@ use winnow::stream::{LocatingSlice, Stream};
 /// It also keeps count of the lines it has dropped, so that an error can say
 /// where it is when its input is gone ([`Buf::excerpt`]).
 #[derive(Default)]
-pub(crate) struct Buf {
+#[doc(hidden)]
+pub struct Buf {
     data: Vec<u8>,
     filled: usize,
     /// Bytes dropped so far: the stream's offset of `data[0]`.
@@ -29,6 +30,11 @@ pub(crate) struct Buf {
     line_start: usize,
     /// The last read returned less than it was asked: the end may be next.
     short: bool,
+    /// How far [`Buf::droppable`] has looked for a `\n`, and the last one
+    /// it found before that: what it looked at it does not look at again,
+    /// so that a long line costs one pass, not one per read.
+    scanned: usize,
+    newline: Option<usize>,
 }
 
 impl Buf {
@@ -51,6 +57,9 @@ impl Buf {
         let free = self.data.len() - self.filled;
         if free < n && !(self.short && free > 0) {
             let need = self.filled + n;
+            // A move, at most, of what has been read.
+            #[cfg(test)]
+            copied::add(self.filled);
             self.data.resize(need.max(self.data.len() * 2), 0);
         }
         let end = (self.filled + n).min(self.data.len());
@@ -60,12 +69,49 @@ impl Buf {
         Ok(got)
     }
 
+    /// Room for a read past what has been read, made as [`Buf::read_from`]
+    /// makes it for `n` bytes, where there is none.
+    pub(crate) fn reserve(&mut self, n: usize) {
+        if self.data.len() == self.filled {
+            let need = self.filled + n.max(1);
+            #[cfg(test)]
+            copied::add(self.filled);
+            self.data.resize(need.max(self.data.len() * 2), 0);
+        }
+    }
+
+    /// What has been read, and the room past it to read into while that is
+    /// viewed ([`Buf::extend_read`] counts what went there).
+    pub(crate) fn split_tail(&mut self) -> (&[u8], &mut [u8]) {
+        let (read, tail) = self.data.split_at_mut(self.filled);
+        (read, tail)
+    }
+
+    /// `got` bytes were read into the room [`Buf::split_tail`] gave, which
+    /// was `asked` long.
+    pub(crate) fn extend_read(&mut self, got: usize, asked: usize) {
+        self.short = got < asked;
+        self.filled += got;
+    }
+
     /// How much of the first `k` bytes may go while the line the `k`-th is
     /// on stays, for an error's excerpt: all of them, unless that line began
     /// within `limit` bytes before - a line longer than that is cut, so the
     /// bound on memory holds for one long line too.
-    pub(crate) fn droppable(&self, k: usize, limit: usize) -> usize {
-        match memchr::memrchr(b'\n', &self.data[..k]) {
+    pub(crate) fn droppable(&mut self, k: usize, limit: usize) -> usize {
+        let newline = if k >= self.scanned {
+            if let Some(i) = memchr::memrchr(b'\n', &self.data[self.scanned..k]) {
+                self.newline = Some(self.scanned + i);
+            }
+            self.scanned = k;
+            self.newline
+        } else {
+            match self.newline {
+                Some(i) if i < k => Some(i),
+                _ => memchr::memrchr(b'\n', &self.data[..k]),
+            }
+        };
+        match newline {
             Some(i) if k - (i + 1) <= limit => i + 1,
             Some(_) => k,
             None if self.line_start == self.dropped && k <= limit => 0,
@@ -81,6 +127,10 @@ impl Buf {
             self.line_start = self.dropped + i + 1;
         }
         self.dropped += k;
+        self.scanned = self.scanned.saturating_sub(k);
+        self.newline = self.newline.and_then(|i| i.checked_sub(k));
+        #[cfg(test)]
+        copied::add(self.filled - k);
         self.data.copy_within(k..self.filled, 0);
         self.filled -= k;
     }
@@ -95,6 +145,131 @@ impl Buf {
             line_start: self.line_start,
         }
         .excerpt(offset)
+    }
+}
+
+/// **What a `#[stream]` reader reads into** (`rt::stream::Stream`'s `B`):
+/// one buffer reused in place ([`Buf`], every entry but one), or a pool of
+/// buffers that the items of a held parse may keep ([`Pool`](super::Pool),
+/// `parse_<rule>_reader_each_held`). Positions are the stream's, less the
+/// offset of the first byte still kept; a buffer that drops bytes from the
+/// front says by how much ([`Buffer::reclaim`]), and the stream moves its
+/// positions back by as much.
+#[doc(hidden)]
+pub trait Buffer {
+    /// An empty one, for a stream read as `reading` says.
+    fn with(reading: &Reading) -> Self;
+    /// The end of what has been read.
+    fn end(&self) -> usize;
+    /// Bytes `start..end`, `end` at most [`Buffer::end`], and whether they
+    /// are in the buffer read into now. A start in a buffer read before,
+    /// still kept, gives that buffer's bytes up to where a step could see
+    /// when the stream left it - all a step that began there saw.
+    fn window(&self, start: usize, end: usize) -> (&[u8], bool);
+    /// What a step is handed of the buffer its window is in, for the hold
+    /// of its items: nothing (`()`) where no item is kept, a
+    /// [`Shelf`](super::stream::Shelf) in a held parse.
+    type Shelf<'w>: Copy
+    where
+        Self: 'w;
+    /// The shelf of the buffer the bytes at `start` are in.
+    fn shelf(&self, start: usize) -> Self::Shelf<'_>;
+    /// How much of the first `k` bytes may go while the line the `k`-th is
+    /// on stays, for an error's excerpt; see [`Buf::droppable`].
+    fn droppable(&mut self, k: usize, limit: usize) -> usize;
+    /// Drops what lies before `keep` where that costs no more than it
+    /// saves - a move within the buffer only of a block or more - and says
+    /// how much went.
+    fn reclaim(&mut self, keep: usize, block: usize) -> usize;
+    /// One read of up to `n` bytes, appended; `Ok(0)` is the end. The next
+    /// step starts at `pos`, a step can see up to `visible`, and the stream
+    /// still needs what lies from `keep` on.
+    fn read_from(
+        &mut self,
+        reader: &mut impl Read,
+        n: usize,
+        keep: usize,
+        pos: usize,
+        visible: usize,
+    ) -> std::io::Result<usize>;
+    /// Room for a read past what has been read where there is none, as
+    /// [`Buffer::read_from`] would make it, and fails where it would.
+    fn reserve(&mut self, n: usize, keep: usize, pos: usize, visible: usize)
+        -> std::io::Result<()>;
+    /// Bytes `start..end` of the buffer read into now, the room past what
+    /// has been read, to read into while they are viewed, and the hold on
+    /// the buffer.
+    fn split_window(&mut self, start: usize, end: usize) -> (&[u8], &mut [u8], Self::Shelf<'_>);
+    /// `got` bytes went into the room [`Buffer::split_window`] gave, which
+    /// was `asked` long.
+    fn extend_read(&mut self, got: usize, asked: usize);
+    /// The line the stream position `offset` is on, if it is still kept.
+    fn excerpt(&self, offset: usize) -> Option<crate::error::Excerpt>;
+}
+
+impl Buffer for Buf {
+    fn with(_: &Reading) -> Self {
+        Buf::default()
+    }
+
+    #[inline(always)]
+    fn end(&self) -> usize {
+        self.filled
+    }
+
+    #[inline(always)]
+    fn window(&self, start: usize, end: usize) -> (&[u8], bool) {
+        (&self.data[start..end], true)
+    }
+
+    type Shelf<'w> = ();
+
+    #[inline(always)]
+    fn shelf(&self, _: usize) {}
+
+    #[inline(always)]
+    fn droppable(&mut self, k: usize, limit: usize) -> usize {
+        Buf::droppable(self, k, limit)
+    }
+
+    #[inline(always)]
+    fn reclaim(&mut self, keep: usize, block: usize) -> usize {
+        if keep >= block {
+            self.drop_front(keep);
+            keep
+        } else {
+            0
+        }
+    }
+
+    #[inline(always)]
+    fn read_from(
+        &mut self,
+        reader: &mut impl Read,
+        n: usize,
+        _: usize,
+        _: usize,
+        _: usize,
+    ) -> std::io::Result<usize> {
+        Buf::read_from(self, reader, n)
+    }
+
+    fn reserve(&mut self, n: usize, _: usize, _: usize, _: usize) -> std::io::Result<()> {
+        Buf::reserve(self, n);
+        Ok(())
+    }
+
+    fn split_window(&mut self, start: usize, end: usize) -> (&[u8], &mut [u8], ()) {
+        let (read, tail) = self.split_tail();
+        (&read[start..end], tail, ())
+    }
+
+    fn extend_read(&mut self, got: usize, asked: usize) {
+        Buf::extend_read(self, got, asked);
+    }
+
+    fn excerpt(&self, offset: usize) -> Option<crate::error::Excerpt> {
+        Buf::excerpt(self, offset)
     }
 }
 
@@ -143,7 +318,42 @@ impl Lines<'_> {
             column,
             text,
             at: pos,
+            truncated: !whole,
         })
+    }
+}
+
+/// **The most of a line a stream keeps for an error's excerpt** before the
+/// first byte it still needs. A line that began further back is dropped up
+/// to there like any other byte, and its excerpt starts where the bytes
+/// still kept do ([`Excerpt::truncated`](crate::error::Excerpt::truncated)):
+/// keeping the whole line - up to `max_frame` on input without a newline -
+/// moved and held all of it at every read for the few bytes before the
+/// error an excerpt shows (`span::caret_line` shows 48 characters before
+/// the caret; 256 bytes hold them in any UTF-8).
+pub(crate) const LINE_KEPT: usize = 256;
+
+/// The bytes a reader's buffers moved or copied on this thread, and how
+/// many times, for the tests that count them.
+#[cfg(test)]
+pub(crate) mod copied {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COPIED: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+
+    /// A move or copy of `n` bytes.
+    pub(crate) fn add(n: usize) {
+        COPIED.with(|c| {
+            let (bytes, times) = c.get();
+            c.set((bytes + n, times + 1));
+        });
+    }
+
+    /// The bytes moved or copied since the last call, and how many times.
+    pub(crate) fn take() -> (usize, usize) {
+        COPIED.with(|c| c.replace((0, 0)))
     }
 }
 
@@ -151,7 +361,7 @@ impl Lines<'_> {
 /// turns into a vector loop: `memchr_iter` pays per match, and a plain
 /// `filter().count()` per byte - 3.5 instructions a byte, a fifth of a
 /// 1BRC row's parse.
-fn count_lines(b: &[u8]) -> usize {
+pub(crate) fn count_lines(b: &[u8]) -> usize {
     b.chunks(255)
         .map(|c| c.iter().map(|&x| (x == b'\n') as u8).sum::<u8>() as usize)
         .sum()
@@ -163,21 +373,55 @@ fn count_lines(b: &[u8]) -> usize {
 /// The buffer holds at most `max_frame + block` bytes. An input in which more
 /// than `max_frame` bytes follow the last boundary is an error at the offset
 /// where they begin - not a buffer that grows with the input.
+///
+/// Not exhaustive: build it from [`Reading::new`] or [`Reading::default`] and
+/// set the fields to change, so that a field added later breaks no caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Reading {
     /// Bytes asked of the reader per step; `0` is read as `1`.
     pub block: usize,
     /// The longest stretch without a boundary that is waited out.
     pub max_frame: usize,
+    /// For `parse_<rule>_reader_each_held` only: how many buffers the items
+    /// `each` keeps ([`Hold::keep`](crate::rt::Hold::keep)) may hold that the
+    /// stream has done reading. While they hold that many and the stream
+    /// needs another buffer, the parse waits until a [`Sent`](crate::rt::Sent)
+    /// item is dropped on another thread; where items
+    /// [`Kept`](crate::rt::Kept) on the parsing thread hold every buffer
+    /// that could come back, it fails instead of waiting for good. At least 1.
+    /// Every other entry reads into one buffer and ignores it.
+    ///
+    /// Exactly: it fails only where the kept items view more than `buffers`
+    /// buffers besides the one being read into. Each buffer takes in at
+    /// least half a block of input no other buffer holds, so a caller that
+    /// keeps on the parsing thread only items that began within
+    /// `(buffers - 1) * block / 2` bytes before the item just shown never
+    /// fails.
+    pub buffers: usize,
+}
+
+impl Reading {
+    /// Blocks of `block` bytes, frames of up to `max_frame`, and four
+    /// [`buffers`](Reading::buffers).
+    pub const fn new(block: usize, max_frame: usize) -> Self {
+        Reading {
+            block,
+            max_frame,
+            buffers: 4,
+        }
+    }
+
+    /// The same with `buffers` [buffers](Reading::buffers).
+    pub const fn with_buffers(self, buffers: usize) -> Self {
+        Reading { buffers, ..self }
+    }
 }
 
 impl Default for Reading {
-    /// Blocks of 1 MiB, frames of up to 16 MiB.
+    /// Blocks of 1 MiB, frames of up to 16 MiB, four buffers.
     fn default() -> Self {
-        Reading {
-            block: 1 << 20,
-            max_frame: 1 << 24,
-        }
+        Reading::new(1 << 20, 1 << 24)
     }
 }
 
@@ -265,7 +509,7 @@ where
         }
         start += cut;
         searched = 0;
-        let gone = buf.droppable(start, reading.max_frame);
+        let gone = buf.droppable(start, reading.max_frame.min(LINE_KEPT));
         buf.drop_front(gone);
         start -= gone;
     }

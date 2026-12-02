@@ -65,14 +65,13 @@ fn main() {
             let mut sum = 0u64;
             for _ in 0..ROWS / 10 {
                 let mut ctx = ParseContext::<()>::default();
-                let s = Tracked::parse_list_reader(
-                    Cursor::new(list.as_bytes()),
-                    &mut ctx,
-                    Reading {
-                        block: 64,
-                        ..Reading::default()
-                    },
-                )
+                let s = Tracked::parse_list_reader(Cursor::new(list.as_bytes()), &mut ctx, {
+                    // Set rather than written as a literal: `Reading` is
+                    // not exhaustive.
+                    let mut reading = Reading::default();
+                    reading.block = 64;
+                    reading
+                })
                 .unwrap();
                 sum += s as u64;
             }

@@ -4,6 +4,10 @@
 
 // src/lib.rs
 
+// The crate's own unit tests use `grammar!`, whose code names the crate.
+#[cfg(test)]
+extern crate self as winnow_grammar;
+
 // Re-export the macro
 pub use winnow_grammar_macros::grammar;
 
@@ -33,8 +37,6 @@ pub use collect::Collect;
 pub use interner::{InternerContext, Symbol};
 pub use interner_trait::{Interner, InternerOf};
 pub use state::StateOf;
-
-use std::any::{Any, TypeId};
 
 /// When and how a failing parse produces its diagnostics.
 ///
@@ -197,191 +199,13 @@ pub struct ParseContext<S = ()> {
     /// on has to be diagnosed with (ADR 27 §3).
     #[doc(hidden)]
     pub reach: usize,
-    /// Where [`emit`](Self::emit) puts its values: open while a
-    /// `parse_<rule>_reader_each` runs, closed otherwise (ADR 28). Set and
-    /// emptied by the generated code and the stream driver only.
+    /// Set while a `parse_<rule>_*_each` runs (ADR 28): an action's emit then
+    /// goes through `_state` ([`Act`]) to the step's typed sink, and an emit
+    /// that reaches the context itself is a mistake of the code that bound
+    /// `_state` ([`ParseContext::emit`] panics). Set and cleared by the
+    /// generated code and the stream driver only.
     #[doc(hidden)]
-    pub emits: EmitSink,
-}
-
-/// The values [`ParseContext::emit`] holds for the `each` of a
-/// `parse_<rule>_reader_each` until the attempt that emitted them is taken
-/// (ADR 28).
-///
-/// Type-erased, because a typed slot would need a type parameter of
-/// `ParseContext` for the item type, which every user of the context would
-/// have to name. The item type is checked on [`push`](Self::push) instead,
-/// against the one the generated code opened the sink with, so the
-/// downcast that hands a value to `each` cannot fail.
-///
-/// A clone is closed and empty: a copy of a context is not the parse that
-/// runs `each`. An implementation detail, public because the generated code
-/// reaches it.
-#[doc(hidden)]
-pub struct EmitSink {
-    /// `None` while closed - in every parse but a `_reader_each`. Boxed so
-    /// that the field is one pointer: `ParseContext` is moved in and out of
-    /// the stream's window on every step, and its size shows in the item
-    /// loop of every stream, with `each` or without.
-    open: Option<Box<OpenSink>>,
-}
-
-/// An open [`EmitSink`]: the item type, its name and what is held - a
-/// `Vec` of the item type itself, so that an emit is a push, not a box.
-struct OpenSink {
-    item: TypeId,
-    name: &'static str,
-    pending: Box<dyn Held>,
-}
-
-/// What an open sink holds: a `Vec<T>` of its item type, behind one box.
-trait Held: Send {
-    fn len(&self) -> usize;
-    fn clear(&mut self);
-    /// What is held, leaving the same type empty.
-    fn take(&mut self) -> Box<dyn Held>;
-    fn as_any_mut(&mut self) -> &mut dyn Any;
-}
-
-impl<T: Any + Send> Held for Vec<T> {
-    fn len(&self) -> usize {
-        Vec::len(self)
-    }
-    fn clear(&mut self) {
-        Vec::clear(self);
-    }
-    fn take(&mut self) -> Box<dyn Held> {
-        Box::new(std::mem::take(self))
-    }
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-}
-
-/// What [`EmitSink::set_aside`] took, for [`EmitSink::restore`].
-#[doc(hidden)]
-pub struct Kept(Option<Box<dyn Held>>);
-
-// SAFETY: `pending` holds `Send` values that are not `Sync`. Nothing reads
-// them through a shared reference: every method that touches them takes
-// `&mut self`, `Clone` builds an empty sink and `Debug` prints the count.
-// A `&EmitSink` on another thread therefore reaches no value, which is
-// what `Sync` asks for - the reasoning of `std::sync::Exclusive`. It keeps
-// `ParseContext<S>` `Sync` where `S` is, as it was before the field.
-unsafe impl Sync for EmitSink {}
-
-impl EmitSink {
-    /// A sink that takes nothing: `emit` drops its value.
-    pub const fn closed() -> Self {
-        Self { open: None }
-    }
-
-    /// Opens the sink for items of type `T`, empty.
-    pub fn open<T: Any + Send>(&mut self) {
-        self.open = Some(Box::new(OpenSink {
-            item: TypeId::of::<T>(),
-            name: std::any::type_name::<T>(),
-            pending: Box::new(Vec::<T>::new()),
-        }));
-    }
-
-    /// Closes the sink and drops what it holds.
-    pub fn close(&mut self) {
-        self.open = None;
-    }
-
-    /// Whether a `parse_<rule>_reader_each` is running.
-    #[inline]
-    pub fn is_open(&self) -> bool {
-        self.open.is_some()
-    }
-
-    /// Holds `value` if the sink is open; see [`ParseContext::emit`].
-    pub fn push<T: Any + Send>(&mut self, value: T) -> bool {
-        let Some(open) = &mut self.open else {
-            return false;
-        };
-        assert!(
-            TypeId::of::<T>() == open.item,
-            "emit({}) in a parse whose `each` takes {}",
-            std::any::type_name::<T>(),
-            open.name,
-        );
-        open.pending
-            .as_any_mut()
-            .downcast_mut::<Vec<T>>()
-            .expect("the sink holds its item type")
-            .push(value);
-        true
-    }
-
-    /// Whether nothing is held.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.open.as_ref().is_none_or(|o| o.pending.len() == 0)
-    }
-
-    /// Hands out what is held, oldest first, for `each`: items of type `T`,
-    /// the type the sink was opened for.
-    pub fn drain<T: Any + Send>(&mut self) -> impl Iterator<Item = T> + '_ {
-        self.open.iter_mut().flat_map(|o| {
-            o.pending
-                .as_any_mut()
-                .downcast_mut::<Vec<T>>()
-                .expect("`each` takes the sink's item type")
-                .drain(..)
-        })
-    }
-
-    /// Drops what is held: its attempt was thrown away.
-    ///
-    /// The stream driver calls it around every attempt of every stream, with
-    /// `each` or without, so the common case - closed - is an inlined check
-    /// of one pointer.
-    #[inline]
-    pub fn discard(&mut self) {
-        if let Some(open) = &mut self.open {
-            open.pending.clear();
-        }
-    }
-
-    /// Takes what is held, leaving the sink open and empty: around a parse
-    /// whose emits are thrown away, with [`restore`](Self::restore).
-    pub fn set_aside(&mut self) -> Kept {
-        Kept(self.open.as_mut().map(|open| open.pending.take()))
-    }
-
-    /// Puts back what [`set_aside`](Self::set_aside) took, dropping what was
-    /// emitted since.
-    pub fn restore(&mut self, kept: Kept) {
-        if let (Some(open), Some(kept)) = (&mut self.open, kept.0) {
-            open.pending = kept;
-        }
-    }
-}
-
-impl Clone for EmitSink {
-    fn clone(&self) -> Self {
-        Self::closed()
-    }
-}
-
-impl Default for EmitSink {
-    fn default() -> Self {
-        Self::closed()
-    }
-}
-
-impl std::fmt::Debug for EmitSink {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EmitSink")
-            .field("item", &self.open.as_ref().map(|o| o.name))
-            .field(
-                "pending",
-                &self.open.as_ref().map_or(0, |o| o.pending.len()),
-            )
-            .finish()
-    }
+    pub emitting: bool,
 }
 
 impl<S: Default> Default for ParseContext<S> {
@@ -405,7 +229,7 @@ impl<S: Default> Default for ParseContext<S> {
             touched: false,
             origin: 0,
             reach: usize::MAX,
-            emits: EmitSink::closed(),
+            emitting: false,
         }
     }
 }
@@ -437,7 +261,7 @@ impl<S> ParseContext<S> {
             touched: false,
             origin: 0,
             reach: usize::MAX,
-            emits: EmitSink::closed(),
+            emitting: false,
         }
     }
 
@@ -480,30 +304,29 @@ impl<S> ParseContext<S> {
         self.trivia_memo = rt::TRIVIA_UNSEEN;
     }
 
-    /// Hands `value` to the `each` of the `#[stream(each)]` entry point that
-    /// is running, beside the items of its fold (ADR 28). Any action may
-    /// call it - the stream rule's, a rule of its path, the item's or a rule
-    /// the item calls - as `_state.emit(value)`.
+    /// An emit that reaches no `each`: `false`, and the value is dropped.
     ///
-    /// `T` is the type of the fold's items, with `'static` for its
-    /// lifetimes: `each` takes `&Item`, and an emitted value is shown to it
-    /// as one. A value emitted while an attempt runs is held until that
-    /// attempt is taken - an item when the fold takes it, before the item
-    /// itself; a step before or after the fold when it matched; an action
-    /// when it returned - and dropped with an attempt the stream driver
-    /// throws away (parsed again with more input, or by the diagnosing
-    /// pass), so `each` sees it once. Like a write to the user state, an
-    /// emit in a branch that loses *inside* an item has still happened.
-    ///
-    /// Returns whether an `each` will see the value: `false`, and the value
-    /// is dropped, in every parse but a `parse_<rule>_reader_each`, so a
-    /// grammar that emits parses as before through its other entry points.
+    /// An action calls `_state.emit(value)` (ADR 28). In a grammar with a
+    /// `#[stream(each)]` rule `_state` is an [`Act`], whose `emit` hands the
+    /// value to the step's sink, typed by the items of `each` with their
+    /// lifetime; there this method is not reached. Everywhere else - a
+    /// grammar without `each`, a parse that is not an `_each` - an emit goes
+    /// nowhere and says so.
     ///
     /// # Panics
     ///
-    /// When `T` is not the type of the fold's items.
-    pub fn emit<T: Any + Send>(&mut self, value: T) -> bool {
-        self.emits.push(value)
+    /// While a `parse_<rule>_*_each` runs: an emit that reaches the context
+    /// itself (`Ctx::cx_mut(&mut input.state).emit(v)`) would be lost, so
+    /// the code that bound `_state` that way is told. Bind it as the
+    /// generated code does: `let _state = &mut ::winnow_grammar::Act(&mut input.state);`.
+    pub fn emit<T>(&mut self, value: T) -> bool {
+        assert!(
+            !self.emitting,
+            "emit through the context itself while an `_each` parse runs: the value would be \
+             lost; bind `_state` as `&mut ::winnow_grammar::Act(&mut input.state)` (ADR 28)"
+        );
+        drop(value);
+        false
     }
 
     /// Records what a `recover(…)` swallowed: always the count, and the error
@@ -701,15 +524,324 @@ impl<S: Clone + std::fmt::Debug> Ctx for ParseContext<S> {
     }
 }
 
-impl<S: Clone + std::fmt::Debug> Ctx for &mut ParseContext<S> {
-    type State = S;
+impl<C: Ctx + ?Sized> Ctx for &mut C {
+    type State = C::State;
     #[inline(always)]
-    fn cx(&self) -> &ParseContext<S> {
-        self
+    fn cx(&self) -> &ParseContext<C::State> {
+        (**self).cx()
     }
     #[inline(always)]
-    fn cx_mut(&mut self) -> &mut ParseContext<S> {
-        self
+    fn cx_mut(&mut self) -> &mut ParseContext<C::State> {
+        (**self).cx_mut()
+    }
+}
+
+/// **Where an action's emit goes** (ADR 28): a context that takes values of
+/// type `T` for the `each` of the parse that runs. Every context takes every
+/// type and drops it (`false`), but [`Emitting`], the context of a step of
+/// an `_each` parse, which takes the items of `each` - with the lifetime of
+/// the input they view, so an emitted item borrows its buffer for the turn
+/// as an item does, with no count and no copy.
+///
+/// The generated rules of a grammar with a `#[stream(each)]` rule are bound
+/// by it, `__WgC: Emits<Item<'a>>`; an action emits through `_state`, an
+/// [`Act`].
+pub trait Emits<T> {
+    /// Takes `value`; whether an `each` will see it.
+    fn emit(&mut self, value: T) -> bool;
+}
+
+impl<S, T> Emits<T> for ParseContext<S> {
+    #[inline(always)]
+    fn emit(&mut self, value: T) -> bool {
+        drop(value);
+        false
+    }
+}
+
+impl<C: Emits<T> + ?Sized, T> Emits<T> for &mut C {
+    #[inline(always)]
+    fn emit(&mut self, value: T) -> bool {
+        (**self).emit(value)
+    }
+}
+
+/// **What one attempt of a step emitted**, oldest first: handed to `each`
+/// where the attempt is taken, dropped with it where it is not (ADR 28).
+/// The first value is held in place, so a step that emits one allocates
+/// nothing; the room for more comes from a [`Spare`] and goes back to it
+/// ([`Sink::recycle`]), so a step that emits two or more allocates once per
+/// parse, not once per attempt. An implementation detail, public because
+/// the generated code reaches it.
+#[doc(hidden)]
+pub struct Sink<E> {
+    first: Option<E>,
+    more: Vec<E>,
+}
+
+impl<E> Sink<E> {
+    /// Nothing held, and no room for more.
+    #[inline(always)]
+    pub const fn new() -> Self {
+        Sink {
+            first: None,
+            more: Vec::new(),
+        }
+    }
+
+    /// Nothing held, with the room `spare` kept for more.
+    #[inline(always)]
+    pub fn from_spare(spare: &mut Spare) -> Self {
+        Sink {
+            first: None,
+            more: spare.take(),
+        }
+    }
+
+    /// Holds `value` after what is held.
+    #[inline]
+    pub fn push(&mut self, value: E) {
+        if self.first.is_none() {
+            self.first = Some(value);
+        } else {
+            self.more.push(value);
+        }
+    }
+
+    /// How many values are held.
+    pub fn len(&self) -> usize {
+        usize::from(self.first.is_some()) + self.more.len()
+    }
+
+    /// Whether nothing is held.
+    pub fn is_empty(&self) -> bool {
+        self.first.is_none()
+    }
+
+    /// Hands out what is held, oldest first, keeping the room.
+    #[inline]
+    pub fn drain(&mut self) -> impl Iterator<Item = E> + '_ {
+        self.first.take().into_iter().chain(self.more.drain(..))
+    }
+
+    /// Gives the room for more back to `spare`, for the next attempt; what
+    /// is still held is dropped.
+    #[inline]
+    pub fn recycle(self, spare: &mut Spare) {
+        spare.put(self.more);
+    }
+}
+
+impl<E> Default for Sink<E> {
+    fn default() -> Self {
+        Sink::new()
+    }
+}
+
+impl<E> IntoIterator for Sink<E> {
+    type Item = E;
+    type IntoIter = std::iter::Chain<std::option::IntoIter<E>, std::vec::IntoIter<E>>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.first.into_iter().chain(self.more)
+    }
+}
+
+/// **The room of an emptied `Vec`, kept for the next one**, whatever its
+/// element type: what lets a [`Sink`] of items that view one window reuse
+/// the allocation of a sink of the same items over an earlier window - the
+/// same type but for a lifetime, which a `Vec` of its own cannot hold
+/// across. Handed out again only for a type of the same size and alignment,
+/// as `Vec::from_raw_parts` requires; for any other it hands out a new
+/// `Vec` and keeps what it has. An implementation detail, public because
+/// the generated code reaches it.
+#[doc(hidden)]
+pub struct Spare {
+    ptr: std::ptr::NonNull<u8>,
+    /// Elements of the room; 0 while there is none.
+    cap: usize,
+    size: usize,
+    align: usize,
+}
+
+// SAFETY: a `Spare` holds an allocation and no value in it; the allocation
+// is reached only through `&mut self`.
+unsafe impl Send for Spare {}
+// SAFETY: as for `Send`: nothing is reached through `&Spare`.
+unsafe impl Sync for Spare {}
+
+impl Spare {
+    /// No room.
+    pub const fn new() -> Self {
+        Spare {
+            ptr: std::ptr::NonNull::dangling(),
+            cap: 0,
+            size: 0,
+            align: 1,
+        }
+    }
+
+    /// An empty `Vec`, with the room kept where it fits `T`.
+    #[inline]
+    pub fn take<T>(&mut self) -> Vec<T> {
+        if self.cap == 0
+            || self.size != std::mem::size_of::<T>()
+            || self.align != std::mem::align_of::<T>()
+        {
+            return Vec::new();
+        }
+        let cap = std::mem::replace(&mut self.cap, 0);
+        // SAFETY: `ptr` was allocated by a `Vec` (`put`) of `cap` elements
+        // of this size and alignment, which is what `from_raw_parts` needs
+        // of `T`; the length is 0, so no element is read.
+        unsafe { Vec::from_raw_parts(self.ptr.as_ptr().cast::<T>(), 0, cap) }
+    }
+
+    /// Keeps the room of `v`, emptied; a room kept before is freed.
+    #[inline]
+    pub fn put<T>(&mut self, mut v: Vec<T>) {
+        if v.capacity() == 0 || std::mem::size_of::<T>() == 0 {
+            return;
+        }
+        v.clear();
+        self.free();
+        let mut v = std::mem::ManuallyDrop::new(v);
+        self.ptr = std::ptr::NonNull::new(v.as_mut_ptr().cast::<u8>())
+            .expect("a Vec with room of a sized type has allocated");
+        self.cap = v.capacity();
+        self.size = std::mem::size_of::<T>();
+        self.align = std::mem::align_of::<T>();
+    }
+
+    fn free(&mut self) {
+        if self.cap == 0 {
+            return;
+        }
+        let cap = std::mem::replace(&mut self.cap, 0);
+        // SAFETY: the layout a `Vec` of `cap` elements of this size and
+        // alignment allocated with (`Layout::array`), from the global
+        // allocator `Vec` uses.
+        unsafe {
+            let layout = std::alloc::Layout::from_size_align_unchecked(self.size * cap, self.align);
+            std::alloc::dealloc(self.ptr.as_ptr(), layout);
+        }
+    }
+}
+
+impl Default for Spare {
+    fn default() -> Self {
+        Spare::new()
+    }
+}
+
+impl Drop for Spare {
+    fn drop(&mut self) {
+        self.free();
+    }
+}
+
+impl std::fmt::Debug for Spare {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Spare").field("cap", &self.cap).finish()
+    }
+}
+
+/// **The context of a step of an `_each` parse**: the stream's context `cx`
+/// and the step's [`Sink`] of items `E` (ADR 28). The generated step wraps
+/// its input's context in it for the call of its rule
+/// ([`rt::stream::emitting`]); `E` is the item type with the lifetime of the
+/// step's window. An implementation detail, public because the generated
+/// code reaches it.
+#[doc(hidden)]
+pub struct Emitting<C, E> {
+    pub cx: C,
+    pub sink: Sink<E>,
+}
+
+impl<C: Ctx, E> Ctx for Emitting<C, E> {
+    type State = C::State;
+    #[inline(always)]
+    fn cx(&self) -> &ParseContext<C::State> {
+        self.cx.cx()
+    }
+    #[inline(always)]
+    fn cx_mut(&mut self) -> &mut ParseContext<C::State> {
+        self.cx.cx_mut()
+    }
+}
+
+impl<C, E> Emits<E> for Emitting<C, E> {
+    #[inline]
+    fn emit(&mut self, value: E) -> bool {
+        self.sink.push(value);
+        true
+    }
+}
+
+impl<C: std::fmt::Debug, E> std::fmt::Debug for Emitting<C, E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Emitting")
+            .field("cx", &self.cx)
+            .field("emitted", &self.sink.len())
+            .finish()
+    }
+}
+
+/// **`_state` in an action of a grammar with a `#[stream(each)]` rule**: the
+/// input's context, read and changed as a [`ParseContext`] through `Deref`,
+/// whose [`emit`](Act::emit) reaches the step's sink where the context is an
+/// [`Emitting`] (ADR 28). Any other grammar binds `_state` to the
+/// `&mut ParseContext` itself.
+pub struct Act<'x, C: ?Sized>(pub &'x mut C);
+
+impl<C: Ctx + ?Sized> std::ops::Deref for Act<'_, C> {
+    type Target = ParseContext<C::State>;
+    #[inline(always)]
+    fn deref(&self) -> &ParseContext<C::State> {
+        self.0.cx()
+    }
+}
+
+impl<C: Ctx + ?Sized> std::ops::DerefMut for Act<'_, C> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut ParseContext<C::State> {
+        self.0.cx_mut()
+    }
+}
+
+impl<C: Ctx + ?Sized> Act<'_, C> {
+    /// Hands `value` to the `each` of the `#[stream(each)]` entry point that
+    /// is running, beside the items of its fold (ADR 28). Any action may
+    /// call it - the stream rule's, a rule of its path, the item's or a rule
+    /// the item calls - as `_state.emit(value)`.
+    ///
+    /// `T` is the type of the fold's items, with their lifetimes: an emitted
+    /// item may view the input as an item does, and lives as long - one
+    /// turn of a reader, the parse of an input in memory. A value emitted
+    /// while an attempt runs is held until that attempt is taken - an item
+    /// when the fold takes it, before the item itself; a step before or
+    /// after the fold when it matched; an action when it returned - and
+    /// dropped with an attempt the stream driver throws away (parsed again
+    /// with more input, or by the diagnosing pass), so `each` sees it once.
+    /// Like a write to the user state, an emit in a branch that loses
+    /// *inside* an item has still happened.
+    ///
+    /// Returns whether an `each` will see the value: `false`, and the value
+    /// is dropped, in every parse but a `parse_<rule>_*_each`, so a grammar
+    /// that emits parses as before through its other entry points. A value
+    /// of another type than the items does not compile.
+    #[inline(always)]
+    pub fn emit<T>(&mut self, value: T) -> bool
+    where
+        C: Emits<T>,
+    {
+        self.0.emit(value)
+    }
+}
+
+impl<C: Ctx + ?Sized> std::fmt::Debug for Act<'_, C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
     }
 }
 

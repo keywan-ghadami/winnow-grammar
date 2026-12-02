@@ -1,4 +1,4 @@
-//! `ParseContext::emit` (ADR 28): an action anywhere in a parse run by
+//! `_state.emit` (ADR 28): an action anywhere in a parse run by
 //! `parse_<rule>_reader_each` hands a value of the item type to `each`,
 //! between the items, in the order the parse takes them.
 //!
@@ -11,7 +11,10 @@
 //!   stream run a step again;
 //! * a `Break` on an emitted value ends the parse as a `Break` on an item
 //!   does: what follows is not read, and is not checked;
-//! * outside `_reader_each` an emit goes nowhere and says so: `false`.
+//! * an emitted item views its input, for the turn, as an item does;
+//! * outside `_reader_each` an emit goes nowhere and says so: `false`;
+//! * a value of another type than the items does not compile
+//!   (`tests/ui/emit.rs`).
 
 use std::cell::Cell;
 use std::io::Read;
@@ -68,11 +71,49 @@ grammar! {
 }
 
 grammar! {
-    grammar Wrong {
+    grammar Views {
+        // An emitted item that views the input, from the item's own action
+        // and from a rule inside it.
         #[stream(each)]
         pub doc -> usize =
-            n:fold(entry, || 0usize, |n: usize, _e: String| n + 1) eof -> { n }
-        entry -> String = v:i64 ";" -> { _state.emit(v); v.to_string() }
+            n:fold(entry, || 0usize, |n: usize, _e: &str| n + 1) -> { n }
+        entry -> &'a str = k:raw_ident v:value ";" -> {
+            if !v.is_empty() {
+                _state.emit(v);
+            }
+            k
+        }
+        value -> &'a str = "=" v:raw_ident -> { v } | "" -> { "" }
+    }
+}
+
+grammar! {
+    grammar Raw {
+        // An action that emits through the context itself, as `_state` was
+        // bound before ADR 28 typed the sink: lost, so it panics.
+        #[stream(each)]
+        pub doc -> usize =
+            n:fold(entry, || 0usize, |n: usize, _e: String| n + 1) -> { n }
+        entry -> String = v:i64 ";" -> {
+            let _state = ::winnow_grammar::Ctx::cx_mut(&mut input.state);
+            _state.emit(v.to_string());
+            v.to_string()
+        }
+    }
+}
+
+grammar! {
+    grammar Two {
+        // Two `each` rules of different item types share the whitespace and
+        // `sep`; only what lies below an emit takes the emitter's items, so
+        // both compile, and each emits its own.
+        #[stream(each)]
+        pub words -> usize = n:fold(word, || 0usize, |n: usize, _w: &str| n + 1) -> { n }
+        #[stream(each)]
+        pub nums -> usize = n:fold(num, || 0usize, |n: usize, _v: i64| n + 1) -> { n }
+        word -> &'a str = w:raw_ident sep -> { _state.emit(w); w }
+        num -> i64 = v:i64 sep -> { v }
+        sep -> () = ";" -> { }
     }
 }
 
@@ -100,10 +141,7 @@ const MODES: [Diagnose; 4] = [
     Diagnose::Eager,
 ];
 const STEPS: [usize; 3] = [1, 5, 1 << 20];
-const SMALL: Reading = Reading {
-    block: 16,
-    max_frame: 256,
-};
+const SMALL: Reading = Reading::new(16, 256);
 
 fn ctx(diagnose: Diagnose) -> ParseContext<()> {
     ParseContext {
@@ -297,10 +335,49 @@ fn a_grammar_without_each_is_unaffected_and_its_emits_go_nowhere() {
     assert!(!c.emit("after".to_string()));
 }
 
+/// An emitted item views the input it was parsed from, for the turn, as an
+/// item does: from a reader (the buffer, borrowed for the turn, with no count
+/// and no copy) and from a slice in memory.
 #[test]
-#[should_panic(expected = "takes")]
-fn an_emit_of_another_type_than_the_items_panics() {
-    let _ = Wrong::parse_doc_reader_each(
+fn an_emitted_item_views_its_input_on_the_each_path() {
+    let input = "a=x; b; c=y; d=z;";
+    let want = ["x", "a", "b", "y", "c", "z", "d"];
+    for mode in MODES {
+        for step in STEPS {
+            let mut seen = Vec::new();
+            let r = Views::parse_doc_reader_each(
+                Trickle {
+                    data: input.as_bytes(),
+                    step,
+                    read: &Cell::new(0),
+                },
+                &mut ctx(mode),
+                SMALL,
+                |s: &&str| {
+                    seen.push(s.to_string());
+                    ControlFlow::<usize>::Continue(())
+                },
+            );
+            assert_eq!(seen, want, "{mode:?} step {step}");
+            assert_eq!(r.unwrap(), ControlFlow::Continue(4));
+        }
+    }
+    // In memory each emitted item is a view of the caller's input itself.
+    let range = input.as_bytes().as_ptr_range();
+    let mut seen = Vec::new();
+    let r = Views::parse_doc_str_each(input, &mut ctx(Diagnose::Replay), |s: &&str| {
+        assert!(range.contains(&s.as_ptr()), "{s} views the input");
+        seen.push(s.to_string());
+        ControlFlow::<usize>::Continue(())
+    });
+    assert_eq!(seen, want);
+    assert_eq!(r.unwrap(), ControlFlow::Continue(4));
+}
+
+#[test]
+#[should_panic(expected = "bind `_state`")]
+fn an_emit_through_the_context_itself_in_an_each_parse_panics() {
+    let _ = Raw::parse_doc_reader_each(
         Trickle {
             data: b"1;2;",
             step: 1 << 20,
@@ -310,4 +387,127 @@ fn an_emit_of_another_type_than_the_items_panics() {
         SMALL,
         |_: &String| ControlFlow::<usize>::Continue(()),
     );
+}
+
+/// Two `#[stream(each)]` rules of different item types in one grammar: the
+/// rules both reach take neither's items, so each entry parses and emits.
+#[test]
+fn two_each_rules_of_different_item_types_share_their_rules() {
+    let mut words = Vec::new();
+    let r = Two::parse_words_str_each("a; b;", &mut ctx(Diagnose::Replay), |w: &&str| {
+        words.push(w.to_string());
+        ControlFlow::<usize>::Continue(())
+    });
+    assert_eq!(r.unwrap(), ControlFlow::Continue(2));
+    assert_eq!(words, ["a", "a", "b", "b"]);
+    let mut nums = Vec::new();
+    let r = Two::parse_nums_str_each("1; 2;", &mut ctx(Diagnose::Replay), |v: &i64| {
+        nums.push(*v);
+        ControlFlow::<usize>::Continue(())
+    });
+    assert_eq!(r.unwrap(), ControlFlow::Continue(2));
+    assert_eq!(nums, [1, 2]);
+}
+
+// --- A step at the end of the stream is parsed once, emits and all --------
+
+/// Counts the runs of the actions of `head` and `tail` across the copies the
+/// stream takes of the state (a copy shares the counts), and keeps what they
+/// did to the state itself (a copy rolled back loses it).
+#[derive(Debug, Clone, Default)]
+pub struct Runs {
+    pub heads: std::rc::Rc<Cell<usize>>,
+    pub tails: std::rc::Rc<Cell<usize>>,
+    pub done: usize,
+}
+
+grammar! {
+    grammar Ends {
+        use super::Runs;
+        state Runs;
+
+        #[stream(each)]
+        pub doc -> usize =
+            _h:head n:fold(word, || 0usize, |n: usize, _w: String| n + 1) _t:tail -> { n }
+        head -> () = "%" raw_ident -> {
+            let c = _state.user().heads.clone();
+            c.set(c.get() + 1);
+            _state.user().done += 1;
+            _state.emit("head".to_string());
+        }
+        word -> String = "#" w:raw_ident -> { w.to_string() }
+        tail -> () = d:"."? -> {
+            if d.is_some() {
+                let c = _state.user().tails.clone();
+                c.set(c.get() + 1);
+                _state.user().done += 1;
+                _state.emit("tail".to_string());
+            }
+        }
+    }
+}
+
+/// A prefix that is the whole input, and a suffix that ends it, each touch
+/// the end of what was read and emit. Whether more comes is found out by a
+/// read from inside the step, so the attempt is taken as it is: its actions
+/// run once and what it emitted reaches `each` once - never parsed again over
+/// the same bytes - in every mode. Read a byte at a time a step is parsed
+/// again where more input did come, and the state is that of one run.
+#[test]
+fn a_step_that_ends_an_each_stream_is_parsed_once() {
+    for (input, want, done) in [
+        ("%title", &["head"][..], 1),
+        ("%t #a #b .", &["head", "a", "b", "tail"][..], 2),
+    ] {
+        for mode in MODES {
+            for step in STEPS {
+                let mut ctx = ParseContext::with_state(Runs::default());
+                ctx.diagnose = mode;
+                let mut seen = Vec::new();
+                let r = Ends::parse_doc_reader_each(
+                    Trickle {
+                        data: input.as_bytes(),
+                        step,
+                        read: &Cell::new(0),
+                    },
+                    &mut ctx,
+                    SMALL,
+                    |v: &String| {
+                        seen.push(v.clone());
+                        ControlFlow::<usize>::Continue(())
+                    },
+                );
+                assert!(r.is_ok(), "{input:?} {mode:?} step {step}: {r:?}");
+                assert_eq!(seen, want, "{input:?} {mode:?} step {step}");
+                assert_eq!(ctx.user_state.done, done, "{input:?} {mode:?} step {step}");
+                if step == 1 << 20 {
+                    let runs = ctx.user_state.heads.get() + ctx.user_state.tails.get();
+                    assert_eq!(runs, done, "{input:?} {mode:?}: actions run");
+                }
+                // The held parse takes its steps the same way.
+                let mut ctx = ParseContext::with_state(Runs::default());
+                ctx.diagnose = mode;
+                let mut held = Vec::new();
+                let r = Ends::parse_doc_reader_each_held(
+                    Trickle {
+                        data: input.as_bytes(),
+                        step,
+                        read: &Cell::new(0),
+                    },
+                    &mut ctx,
+                    SMALL,
+                    |v: &String, _| {
+                        held.push(v.clone());
+                        ControlFlow::<usize>::Continue(())
+                    },
+                );
+                assert!(r.is_ok(), "held {input:?} {mode:?} step {step}: {r:?}");
+                assert_eq!(held, want, "held {input:?} {mode:?} step {step}");
+                if step == 1 << 20 {
+                    let runs = ctx.user_state.heads.get() + ctx.user_state.tails.get();
+                    assert_eq!(runs, done, "held {input:?} {mode:?}: actions run");
+                }
+            }
+        }
+    }
 }
