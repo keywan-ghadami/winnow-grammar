@@ -83,8 +83,9 @@ fn each(rows: &str) -> usize {
     }
 }
 
-/// `keep`: 0 none, 1 every item at once, 2 the first for good.
-fn held(rows: &str, keep: u8) -> usize {
+/// `KEEP`: 0 none, 1 every item at once, 2 the first for good. A constant,
+/// so that each case is a closure of its own, measured without the others.
+fn held<const KEEP: u8>(rows: &str) -> usize {
     let mut seen = 0usize;
     let mut first = None;
     let r = Rows::parse_rows_reader_each_held(
@@ -92,7 +93,7 @@ fn held(rows: &str, keep: u8) -> usize {
         &mut ParseContext::<()>::default(),
         READING,
         |s: &&str, hold| {
-            match keep {
+            match KEEP {
                 0 => seen += s.len(),
                 1 => seen += hold.keep(*s).get().len(),
                 _ => {
@@ -123,9 +124,9 @@ fn main() {
         "str" => in_memory(&rows),
         "held_all" => held_all(&rows),
         "each" | "each_flat" => each(&rows),
-        "held" | "held_flat" => held(&rows, 0),
-        "held_keep" => held(&rows, 1),
-        "held_view" | "held_view_flat" => held(&rows, 2),
+        "held" | "held_flat" => held::<0>(&rows),
+        "held_keep" => held::<1>(&rows),
+        "held_view" | "held_view_flat" => held::<2>(&rows),
         _ => {
             eprintln!(
                 "usage: held_profile none|str|each|held|held_keep|held_view|held_all|each_flat|held_flat|held_view_flat"

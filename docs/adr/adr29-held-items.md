@@ -241,17 +241,21 @@ which a `realloc` may spare.
 | case | Ir | per row | bytes copied per input byte |
 |---|---:|---:|---:|
 | `each` | 109.64 M | 532 | 0.0078 |
-| `held` | 114.76 M | 558 | 0.0020 |
-| `held_keep` | 116.76 M | 568 | 0.0020 |
-| `held_view` | 115.97 M | 564 | 0.0020 |
+| `held` | 109.39 M | 531 | 0.0020 |
+| `held_keep` | 119.40 M | 581 | 0.0020 |
+| `held_view` | 116.41 M | 566 | 0.0020 |
 | `each_flat` | 110.74 M | 538 | 0.0060 |
-| `held_flat` | 115.85 M | 563 | 0.0020 |
-| `held_view_flat` | 117.06 M | 569 | 0.0020 |
+| `held_flat` | 110.47 M | 536 | 0.0020 |
+| `held_view_flat` | 117.49 M | 571 | 0.0020 |
 
-The held parse costs 26 instructions a row over `_reader_each`: the
-window and shelf of the buffer a step starts in, looked up among the
-buffers the stream keeps. Keeping an item costs 10 more, its count taken
-and dropped. Its copies are 343 changes of about 16 bytes - the cut row
+The held parse costs no more than `_reader_each`: the window and shelf
+of the buffer a step starts in are looked up once per step, not per item.
+Keeping an item does about 13 instructions of work, its count taken and
+dropped and the `Arc` cloned and dropped; what `held_keep` and
+`held_view` show beyond that is the caller's closure, inlined into the
+loop, which LLVM compiles differently once it keeps something (a closure
+that chose its case at run time and was not inlined measured `held` at
+558 and `held_keep` at 568). Its copies are 343 changes of about 16 bytes - the cut row
 and the space before it - with or without newlines, with or without a
 view held for good. `_reader_each` moves the cut step and, on rows with
 newlines, the line before it, at most 256 bytes. Before the line kept was
