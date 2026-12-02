@@ -45,7 +45,13 @@
   good. Every other entry
   reads into one buffer reused in place, as before. `<rule>_item` is the
   rule's item type as a family over its lifetime (`rt::HeldItem`); the
-  item type must be covariant in it.
+  item type must be covariant in it. Callgrind, 200 000 rows in blocks of
+  4 KiB (`examples/held_profile.rs`, ADR 29): `_str_each` 480 instructions
+  a row, `_reader_each` 532, `_reader_each_held` 531 with no item kept, 581
+  with every item kept and dropped at once, 566 with the first kept for
+  good, 619 with all kept; 0.0020 bytes copied per input byte against
+  `_reader_each`'s 0.0078. A nightly Miri job in CI runs the pool's unsafe
+  code.
 
 - **`parse_<rule>_str` and `parse_<rule>_str_each`: the slice entries over a
   `&str`.** In a text grammar the input of a `&str` is known to be UTF-8, so

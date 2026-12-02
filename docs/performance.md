@@ -138,7 +138,7 @@ only those counts are the ones CI checks.
 | `str_profile` | the same over a `&str` (`parse_<rule>_str`), which skips the second UTF-8 check |
 | `param_profile` | rules with value parameters, passed on at nearly every call (ADR 26) |
 | `span_profile` | spans bound with `@`, in memory, in a grammar without and with a `#[stream]` rule (whose spans add `origin`) |
-| `held_profile` | `parse_<rule>_reader_each` next to `parse_<rule>_reader_each_held` (ADR 29) - no item kept, every item kept, one kept for good - over rows with and without newlines, in blocks of 4 KiB |
+| `held_profile` | `parse_<rule>_str_each` and `parse_<rule>_reader_each` next to `parse_<rule>_reader_each_held` (ADR 29) - no item kept, every item kept, one kept for good, all kept to the end - over rows with and without newlines, in blocks of 4 KiB |
 
 `scripts/profile-cut.sh` and `scripts/profile-stream.sh` turn the counts of
 one revision into instructions per item, the tables of the ADRs. A new

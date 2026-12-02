@@ -240,10 +240,12 @@ which a `realloc` may spare.
 
 | case | Ir | per row | bytes copied per input byte |
 |---|---:|---:|---:|
+| `str` | 99.21 M | 480 | 0 |
 | `each` | 109.64 M | 532 | 0.0078 |
 | `held` | 109.39 M | 531 | 0.0020 |
 | `held_keep` | 119.40 M | 581 | 0.0020 |
 | `held_view` | 116.41 M | 566 | 0.0020 |
+| `held_all` | 127.00 M | 619 | 0.0020 |
 | `each_flat` | 110.74 M | 538 | 0.0060 |
 | `held_flat` | 110.47 M | 536 | 0.0020 |
 | `held_view_flat` | 117.49 M | 571 | 0.0020 |
@@ -255,7 +257,10 @@ dropped and the `Arc` cloned and dropped; what `held_keep` and
 `held_view` show beyond that is the caller's closure, inlined into the
 loop, which LLVM compiles differently once it keeps something (a closure
 that chose its case at run time and was not inlined measured `held` at
-558 and `held_keep` at 568). Its copies are 343 changes of about 16 bytes - the cut row
+558 and `held_keep` at 568). Against the parse in memory (`str`), a
+stream costs 52 instructions a row: the edge check at the window's end
+and the loop's checkpoint per item. `held_all` keeps all 200 000 items
+in a `Vec` and lends as many buffers as the input fills. Its copies are 343 changes of about 16 bytes - the cut row
 and the space before it - with or without newlines, with or without a
 view held for good. `_reader_each` moves the cut step and, on rows with
 newlines, the line before it, at most 256 bytes. Before the line kept was
