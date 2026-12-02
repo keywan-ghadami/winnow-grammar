@@ -11,17 +11,22 @@
 //! and nothing before it. What a diagnosis or an error's excerpt still needs
 //! of the earlier buffer is read there, while the stream keeps it.
 //!
-//! **A pool that is all held waits.** The items kept may hold at most
+//! **A pool that is all held waits, or fails where waiting is for good.**
+//! The items kept may hold at most
 //! [`Reading::buffers`](super::Reading::buffers) buffers the stream has done
-//! reading; when the stream needs another then, it waits until a [`Kept`]
-//! is dropped and its buffer comes back.
+//! reading; when the stream needs another then, it waits until one comes
+//! back - from another thread, where a [`Sent`] item is dropped. A [`Kept`]
+//! stays on the parsing thread, which cannot drop it while it waits: when
+//! every buffer that could come back is held by one, the read fails with an
+//! error that says so, and the parse with it.
 
 use super::reader::{count_lines, Buffer, Lines, Reading};
 use std::io::Read;
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::ptr::NonNull;
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 
 /// **The type of a held parse's items, as a family over the lifetime of
 /// the input they view** - what lets a kept item outlive the turn it was
@@ -43,21 +48,32 @@ pub trait HeldItem: 'static {
 /// **A hold on the buffer of the turn**, handed to the `each` of a held
 /// parse beside every item: [`Hold::keep`] turns the item, or anything of
 /// its type that views the same input, into a [`Kept`] that outlives the
-/// turn and may cross threads. The hold itself is a borrow for the turn and
-/// takes no count; only `keep` does.
+/// turn, and [`Kept::send`] into a [`Sent`] that crosses threads. The hold
+/// itself is a borrow for the turn and takes no count; only `keep` does.
+/// It stays on the parsing thread (neither `Send` nor `Sync`).
 ///
 /// Items kept on the parsing thread hold buffers the stream cannot get
-/// back: past [`Reading::buffers`](super::Reading::buffers) of them the
-/// parse waits for good. The bound, exactly: the kept items may view at
-/// most `buffers` buffers besides the one being read into, which a caller
-/// stays under by keeping only items that began within
-/// `(buffers - 1) * block / 2` bytes before the item just shown.
+/// back while it waits: past [`Reading::buffers`](super::Reading::buffers)
+/// of them the parse fails, with an error that says so. The bound,
+/// exactly: the kept items may view at most `buffers` buffers besides the
+/// one being read into, which a caller stays under by keeping only items
+/// that began within `(buffers - 1) * block / 2` bytes before the item just
+/// shown. Items sent to another thread may hold as many; the parse waits
+/// for one of them to be dropped then.
 pub struct Hold<'w, F: ?Sized> {
     /// `None` for values that view no buffer (`'w` is `'static` then).
     buf: Option<&'w Arc<Shared>>,
     /// Invariant in `'w`: a hold for one turn is never one for another.
-    _w: PhantomData<(Invariant<'w>, fn() -> F)>,
+    /// On the parsing thread only, where [`Shared::local`] is counted.
+    _w: PhantomData<HoldMarker<'w, F>>,
 }
+
+/// What a [`Hold`] is variant in and where it lives.
+type HoldMarker<'w, F> = (Invariant<'w>, fn() -> F, Local);
+
+/// Neither `Send` nor `Sync`: what is counted in [`Shared::local`] stays on
+/// the parsing thread.
+type Local = *const ();
 
 /// A type invariant in `'w`.
 type Invariant<'w> = fn(&'w ()) -> &'w ();
@@ -95,9 +111,9 @@ impl<F: ?Sized> Hold<'static, F> {
 
 impl<'w, F: HeldItem + ?Sized> Hold<'w, F> {
     /// `item`, with a count on the buffer it views: kept as long as the
-    /// [`Kept`] lives, wherever it goes. Nothing is copied; the stream reads
-    /// on into another buffer, or into the free end of this one, and never
-    /// into what `item` views.
+    /// [`Kept`] lives, or the [`Sent`] it becomes. Nothing is copied; the
+    /// stream reads on into another buffer, or into the free end of this
+    /// one, and never into what `item` views.
     pub fn keep(&self, item: F::Of<'w>) -> Kept<F> {
         let item = ManuallyDrop::new(item);
         // SAFETY: the same type but for the lifetime, so the same layout;
@@ -110,9 +126,13 @@ impl<'w, F: HeldItem + ?Sized> Hold<'w, F> {
         // free while it is counted; it hands the item out only as `Of<'s>`
         // for its own borrow (`HeldItem::shorten`).
         let item = unsafe { std::ptr::read((&*item as *const F::Of<'w>).cast::<F::Of<'static>>()) };
+        if let Some(buf) = self.buf {
+            buf.count_local(1);
+        }
         Kept {
             item: ManuallyDrop::new(item),
             buf: self.buf.cloned(),
+            _local: PhantomData,
         }
     }
 }
@@ -126,21 +146,41 @@ impl<F: ?Sized> std::fmt::Debug for Hold<'_, F> {
 }
 
 /// **An item of a held parse that outlives its turn**: the item and one
-/// count on the buffer it views ([`Hold::keep`]). `Send` where the item
-/// type is: what goes to another thread is the item and the count, no copy
-/// of what it views. Dropping the last `Kept` of a buffer gives the buffer
-/// back to its pool.
+/// count on the buffer it views ([`Hold::keep`]), on the parsing thread
+/// (neither `Send` nor `Sync`). Dropping the last count on a buffer gives
+/// the buffer back to its pool.
+///
+/// While the stream waits for a buffer, the parsing thread cannot drop a
+/// `Kept`: where every buffer that could come back is held by one, the
+/// parse fails rather than wait for good. To hand an item to another
+/// thread, [`Kept::send`] it.
 pub struct Kept<F: HeldItem + ?Sized> {
     /// Dropped before `buf`, whose bytes it views.
     item: ManuallyDrop<F::Of<'static>>,
-    #[expect(dead_code, reason = "held for its count on the buffer the item views")]
+    /// Counted in [`Shared::local`] too.
     buf: Option<Arc<Shared>>,
+    _local: PhantomData<Local>,
 }
 
 impl<F: HeldItem + ?Sized> Kept<F> {
     /// The item, viewing its buffer for as long as it is borrowed.
     pub fn get(&self) -> &F::Of<'_> {
         F::shorten(&self.item)
+    }
+
+    /// The item and its count, to go to another thread: `Send` where the
+    /// item type is. What goes is the item and the count, no copy of what
+    /// it views; while it lives elsewhere, the stream waits for its buffer
+    /// rather than fail.
+    pub fn send(self) -> Sent<F> {
+        let this = ManuallyDrop::new(self);
+        if let Some(buf) = &this.buf {
+            buf.count_local(-1);
+        }
+        // SAFETY: both fields are moved out once, and `this` is not dropped
+        // (`ManuallyDrop`), so neither is dropped twice.
+        let (item, buf) = unsafe { (std::ptr::read(&this.item), std::ptr::read(&this.buf)) };
+        Sent { item, buf }
     }
 }
 
@@ -149,6 +189,44 @@ impl<F: HeldItem + ?Sized> Drop for Kept<F> {
         // SAFETY: dropped once, here; `buf`, dropped after, keeps what it
         // views until then.
         unsafe { ManuallyDrop::drop(&mut self.item) }
+        if let Some(buf) = &self.buf {
+            buf.count_local(-1);
+        }
+    }
+}
+
+/// **A kept item on its way to, or in, another thread** ([`Kept::send`]):
+/// the item and one count on the buffer it views, `Send` and `Sync` where
+/// the item type is. Dropping the last count on a buffer gives the buffer
+/// back to its pool, and the stream waiting for one goes on.
+pub struct Sent<F: HeldItem + ?Sized> {
+    /// Dropped before `buf`, whose bytes it views.
+    item: ManuallyDrop<F::Of<'static>>,
+    #[expect(dead_code, reason = "held for its count on the buffer the item views")]
+    buf: Option<Arc<Shared>>,
+}
+
+impl<F: HeldItem + ?Sized> Sent<F> {
+    /// The item, viewing its buffer for as long as it is borrowed.
+    pub fn get(&self) -> &F::Of<'_> {
+        F::shorten(&self.item)
+    }
+}
+
+impl<F: HeldItem + ?Sized> Drop for Sent<F> {
+    fn drop(&mut self) {
+        // SAFETY: dropped once, here; `buf`, dropped after, keeps what it
+        // views until then.
+        unsafe { ManuallyDrop::drop(&mut self.item) }
+    }
+}
+
+impl<F: HeldItem + ?Sized> std::fmt::Debug for Sent<F>
+where
+    for<'s> F::Of<'s>: std::fmt::Debug,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Sent").field(self.get()).finish()
     }
 }
 
@@ -202,13 +280,19 @@ impl Home {
 }
 
 /// **One buffer of a pool**, counted by the `Arc` it is in: the stream's,
-/// and one per [`Kept`] item that views it. Its bytes are written only
-/// past what the stream has read into it, which no item views, or while no
-/// one else counts it. When the last count goes, it goes back to its pool.
+/// and one per [`Kept`] or [`Sent`] item that views it. Its bytes are
+/// written only past what the stream has read into it, which no item
+/// views, or while no one else counts it. When the last count goes, it
+/// goes back to its pool.
 pub(crate) struct Shared {
     ptr: NonNull<u8>,
     cap: usize,
     home: Arc<Home>,
+    /// The [`Kept`] items that view it: on the parsing thread, so it does
+    /// not come back while that thread waits. Written there only - by
+    /// [`Hold::keep`] and a `Kept`, neither of which leaves it - so a load
+    /// and a store suffice.
+    local: AtomicUsize,
 }
 
 // SAFETY: `Shared` owns its allocation like a `Box<[u8]>`. The stream
@@ -223,7 +307,20 @@ impl Shared {
     fn new(buf: Box<[u8]>, home: Arc<Home>) -> Self {
         let cap = buf.len();
         let ptr = NonNull::new(Box::into_raw(buf).cast::<u8>()).expect("a Box is not null");
-        Shared { ptr, cap, home }
+        Shared {
+            ptr,
+            cap,
+            home,
+            local: AtomicUsize::new(0),
+        }
+    }
+
+    /// `by` more, or fewer, [`Kept`] items view it. On the parsing thread
+    /// only ([`Shared::local`]).
+    fn count_local(&self, by: isize) {
+        let n = self.local.load(Ordering::Relaxed);
+        self.local
+            .store(n.wrapping_add_signed(by), Ordering::Relaxed);
     }
 
     /// `[..len]`.
@@ -317,6 +414,9 @@ pub struct Pool {
     /// the next one too, copied there when the stream went on.
     behind: Vec<Seg>,
     home: Arc<Home>,
+    /// Buffers the stream has let go while items held them: the ones that
+    /// may come back. Those back already, or freed, no longer upgrade.
+    out: Vec<Weak<Shared>>,
     /// Buffers made, wherever they are now.
     allocated: usize,
     /// [`Reading::buffers`].
@@ -391,18 +491,48 @@ impl Pool {
             let at = seg.start;
             self.count_dropped(counted, at);
         }
-        self.behind.drain(..gone);
+        for seg in self.behind.drain(..gone) {
+            Self::let_go(&mut self.out, seg.buf);
+        }
+    }
+
+    /// The stream is done with `buf`: where items still hold it, it is
+    /// among those that may come back.
+    fn let_go(out: &mut Vec<Weak<Shared>>, buf: Arc<Shared>) {
+        if Arc::strong_count(&buf) > 1 {
+            out.retain(|b| b.strong_count() > 0);
+            out.push(Arc::downgrade(&buf));
+        }
+    }
+
+    /// No buffer can come back while the parsing thread waits: each one the
+    /// stream let go that is still held is held by a [`Kept`] there.
+    fn stuck(&mut self) -> bool {
+        self.out.retain(|b| b.strong_count() > 0);
+        // An upgraded buffer may be the last count once another thread
+        // drops its item, and go home here: `free` is not locked.
+        !self
+            .out
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|b| b.local.load(Ordering::Relaxed) == 0)
     }
 
     /// Room for a read of `n` bytes in the buffer read into: what room is
     /// left - if it is enough for half the read, or the end may be next -
     /// or else the buffer the stream goes on in ([`Pool::go_on`]).
-    fn make_room(&mut self, n: usize, keep: usize, pos: usize, visible: usize) {
+    fn make_room(
+        &mut self,
+        n: usize,
+        keep: usize,
+        pos: usize,
+        visible: usize,
+    ) -> std::io::Result<()> {
         let room = self.cur.buf.cap - self.cur.filled;
         if room >= n || (room > 0 && (self.short || room * 2 >= n)) {
-            return;
+            return Ok(());
         }
-        self.go_on(n, keep, pos, visible);
+        self.go_on(n, keep, pos, visible)
     }
 
     /// Goes on with what lies from `pos` on - the start of the step not
@@ -411,8 +541,8 @@ impl Pool {
     /// and no item holds it, that is the same buffer, or a larger one in its
     /// place; else one from the pool, and the buffer left stays with the
     /// stream while it needs what lies before `pos` (`keep`), and with the
-    /// items that hold it.
-    fn go_on(&mut self, n: usize, keep: usize, pos: usize, visible: usize) {
+    /// items that hold it. Fails where none can be had ([`Pool::take_buffer`]).
+    fn go_on(&mut self, n: usize, keep: usize, pos: usize, visible: usize) -> std::io::Result<()> {
         let from = pos - self.cur.start;
         let rest = self.cur.filled - from;
         let need = rest + n;
@@ -451,10 +581,10 @@ impl Pool {
             }
             self.cur.start = pos;
             self.cur.filled = rest;
-            return;
+            return Ok(());
         }
         let behind = self.behind.len() + usize::from(keep_old);
-        let got = self.take_buffer(behind);
+        let got = self.take_buffer(behind)?;
         let from_old = &self.cur.bytes()[from..];
         let next = if got.len() >= cap {
             let mut got = got;
@@ -472,35 +602,47 @@ impl Pool {
         let old = std::mem::replace(&mut self.cur, next);
         if keep_old {
             self.behind.push(Seg { visible, ..old });
+        } else {
+            Self::let_go(&mut self.out, old.buf);
         }
+        Ok(())
     }
 
     /// A buffer of the pool no one holds: one given back, or a new one (empty,
     /// to be made at its size) while the items hold no more than `buffers`
     /// that the stream has done with - or else the wait for one to come
-    /// back. `behind` is how many the stream keeps besides the one it goes
-    /// on in.
-    fn take_buffer(&mut self, behind: usize) -> Box<[u8]> {
-        let mut free = self
-            .home
-            .free
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+    /// back, from another thread. Where none can ([`Pool::stuck`]), an
+    /// error instead of the wait. `behind` is how many the stream keeps
+    /// besides the one it goes on in.
+    fn take_buffer(&mut self, behind: usize) -> std::io::Result<Box<[u8]>> {
         loop {
+            let free = self.home.free.lock();
+            let mut free = free.unwrap_or_else(PoisonError::into_inner);
             if let Some(buf) = free.pop() {
-                return buf;
+                return Ok(buf);
             }
             // Made: the one read into, those the stream keeps behind, and
             // those only the items hold - the rest, once the stream goes on.
             if self.allocated - behind <= self.buffers {
                 self.allocated += 1;
-                return Box::default();
+                return Ok(Box::default());
             }
-            free = self
-                .home
-                .ready
-                .wait(free)
-                .unwrap_or_else(PoisonError::into_inner);
+            drop(free);
+            // Only this thread makes a buffer stuck (`Hold::keep`); one that
+            // can come back goes on being one until it does.
+            if self.stuck() {
+                return Err(std::io::Error::other(format!(
+                    "no buffer to read into: the items kept on the parsing thread hold \
+                     all {} that the pool lends (`Reading::buffers`); keep fewer, send \
+                     them to another thread (`Kept::send`), or lend more",
+                    self.buffers
+                )));
+            }
+            let free = self.home.free.lock();
+            let free = free.unwrap_or_else(PoisonError::into_inner);
+            if free.is_empty() {
+                drop(self.home.ready.wait(free));
+            }
         }
     }
 }
@@ -517,6 +659,7 @@ impl Buffer for Pool {
             },
             behind: Vec::new(),
             home,
+            out: Vec::new(),
             allocated: 0,
             buffers: reading.buffers.max(1),
             dropped: 0,
@@ -625,7 +768,7 @@ impl Buffer for Pool {
         visible: usize,
     ) -> std::io::Result<usize> {
         let n = n.max(1);
-        self.make_room(n, keep, pos, visible);
+        self.make_room(n, keep, pos, visible)?;
         let filled = self.cur.filled;
         let m = n.min(self.cur.buf.cap - filled);
         // SAFETY: past what has been read, which is all anyone views.
@@ -636,10 +779,17 @@ impl Buffer for Pool {
         Ok(got)
     }
 
-    fn reserve(&mut self, n: usize, keep: usize, pos: usize, visible: usize) {
+    fn reserve(
+        &mut self,
+        n: usize,
+        keep: usize,
+        pos: usize,
+        visible: usize,
+    ) -> std::io::Result<()> {
         if self.cur.filled == self.cur.buf.cap {
-            self.make_room(n.max(1), keep, pos, visible);
+            self.make_room(n.max(1), keep, pos, visible)?;
         }
+        Ok(())
     }
 
     fn split_window(&mut self, start: usize, end: usize) -> (&[u8], &mut [u8], Shelf<'_>) {
@@ -679,7 +829,7 @@ mod tests {
     use crate::{grammar, Diagnose, ParseContext};
     use std::io::Cursor;
     use std::ops::ControlFlow;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
 
     grammar! {
         grammar Held {
@@ -698,6 +848,10 @@ mod tests {
 
     /// `n` entries of 7 bytes or less, a line of ten each - or no line at
     /// all.
+    /// Entries for the tests that measure copies: fewer under Miri, which
+    /// checks the same paths a hundred times slower.
+    const ENTRIES: usize = if cfg!(miri) { 400 } else { 20_000 };
+
     fn entries(n: usize, lines: bool) -> String {
         let mut s = String::new();
         for i in 0..n {
@@ -759,7 +913,7 @@ mod tests {
     #[test]
     fn a_buffer_change_copies_the_cut_step_only() {
         for lines in [true, false] {
-            let input = entries(20_000, lines);
+            let input = entries(ENTRIES, lines);
             for mode in MODES {
                 for keep in [Keep::None, Keep::First, Keep::All] {
                     let block = 256;
@@ -807,7 +961,7 @@ mod tests {
             assert_eq!(got, want);
             drop(kept);
 
-            let (tx, rx) = std::sync::mpsc::channel::<Kept<Held::doc_item>>();
+            let (tx, rx) = std::sync::mpsc::channel::<Sent<Held::doc_item>>();
             let other = std::thread::spawn(move || {
                 rx.iter().map(|k| k.get().to_string()).collect::<Vec<_>>()
             });
@@ -816,7 +970,7 @@ mod tests {
                 &mut ctx(),
                 Reading::new(16, 4096).with_buffers(1),
                 |w: &&str, hold| {
-                    tx.send(hold.keep(*w)).unwrap();
+                    tx.send(hold.keep(*w).send()).unwrap();
                     ControlFlow::<()>::Continue(())
                 },
             );
@@ -833,7 +987,7 @@ mod tests {
     #[test]
     fn the_one_buffer_moves_the_cut_step_only_without_newlines_too() {
         for lines in [true, false] {
-            let input = entries(20_000, lines);
+            let input = entries(ENTRIES, lines);
             for mode in MODES {
                 copied::take();
                 let r = Held::parse_doc_reader_each(
@@ -846,7 +1000,10 @@ mod tests {
                     |_: &&str| ControlFlow::<()>::Continue(()),
                 );
                 let (bytes, _) = copied::take();
-                assert!(matches!(r, Ok(ControlFlow::Continue(20_000))), "{r:?}");
+                assert!(
+                    matches!(r, Ok(ControlFlow::Continue(n)) if n == ENTRIES),
+                    "{r:?}"
+                );
                 // A step cut per block of 256, a line of up to 70 bytes kept
                 // with it, and the buffer's growth to two blocks or so.
                 let limit = input.len() / 256 * (STEP + 70) + 4096;
@@ -864,7 +1021,7 @@ mod tests {
     /// its column in bytes from the line's start.
     #[test]
     fn an_excerpt_of_a_long_line_is_truncated_and_says_so() {
-        let mut input = entries(20_000, false);
+        let mut input = entries(ENTRIES, false);
         input.push('!');
         for reading in [Reading::new(256, 1 << 24), Reading::new(1 << 20, 1 << 24)] {
             let e = Held::parse_doc_reader(
@@ -917,29 +1074,81 @@ mod tests {
 
     /// On the parsing thread itself, items kept that began within
     /// `(buffers - 1) * block / 2` bytes before the item just shown never
-    /// make the parse wait (the bound `Hold` documents). A watchdog turns a
-    /// wait into a failure.
+    /// make the parse fail (the bound `Hold` documents).
     #[test]
-    fn items_kept_within_the_bound_never_wait() {
+    fn items_kept_within_the_bound_never_fail() {
         // Entries of 8 bytes each: `w123 ; `.
-        let input: String = (0..5000).map(|i| format!("w{:03} ; ", i % 1000)).collect();
+        let n = if cfg!(miri) { 200 } else { 5000 };
+        let input: String = (0..n).map(|i| format!("w{:03} ; ", i % 1000)).collect();
         for (block, buffers) in [(64, 1), (64, 2), (64, 3), (256, 2), (37, 4)] {
             for mode in MODES {
-                let input = input.clone();
-                let (tx, rx) = std::sync::mpsc::channel();
-                std::thread::spawn(move || {
-                    let _ = tx.send(keep_within(&input, block, buffers, mode));
-                });
-                let r = rx
-                    .recv_timeout(std::time::Duration::from_secs(20))
-                    .unwrap_or_else(|_| panic!("block {block} buffers {buffers} {mode:?}: waits"));
                 assert_eq!(
-                    r,
-                    Ok(ControlFlow::Continue(5000)),
+                    keep_within(&input, block, buffers, mode),
+                    Ok(ControlFlow::Continue(n)),
                     "{block} {buffers} {mode:?}"
                 );
             }
         }
+    }
+
+    /// Items kept on the parsing thread past the bound hold every buffer
+    /// the pool lends: the parse fails and says why, where waiting for one
+    /// to come back would be for good.
+    #[test]
+    fn items_kept_past_the_bound_fail_rather_than_wait() {
+        let input = entries(200, true);
+        for mode in MODES {
+            let mut kept = Vec::new();
+            let e = Held::parse_doc_reader_each_held(
+                Cursor::new(input.as_bytes()),
+                &mut ParseContext::<()> {
+                    diagnose: mode,
+                    ..Default::default()
+                },
+                Reading::new(16, 4096).with_buffers(2),
+                |w: &&str, hold| {
+                    kept.push(hold.keep(*w));
+                    ControlFlow::<()>::Continue(())
+                },
+            )
+            .unwrap_err();
+            let msg = e.to_string();
+            assert!(msg.contains("no buffer to read into"), "{mode:?}: {msg}");
+            assert!(msg.contains("Kept::send"), "{mode:?}: {msg}");
+            assert!(!kept.is_empty());
+        }
+    }
+
+    /// Kept items on the parsing thread and sent ones on another: the
+    /// stream waits for a sent one to be dropped and goes on, though kept
+    /// ones hold buffers too.
+    #[test]
+    fn a_stream_waits_for_sent_items_beside_kept_ones() {
+        let input = entries(120, true);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Sent<Held::doc_item>>(4);
+        let other = std::thread::spawn(move || rx.iter().count());
+        let mut kept = Vec::new();
+        let mut i = 0;
+        let r = Held::parse_doc_reader_each_held(
+            Cursor::new(input.as_bytes()),
+            &mut ParseContext::<()>::default(),
+            Reading::new(16, 4096).with_buffers(2),
+            |w: &&str, hold| {
+                // The first item kept for good, the rest sent.
+                let k = hold.keep(*w);
+                if i == 0 {
+                    kept.push(k);
+                } else {
+                    tx.send(k.send()).unwrap();
+                }
+                i += 1;
+                ControlFlow::<()>::Continue(())
+            },
+        );
+        drop(tx);
+        assert_eq!(r.unwrap(), ControlFlow::Continue(120));
+        assert_eq!(other.join().unwrap(), 119);
+        assert_eq!(*kept[0].get(), "w0");
     }
 
     fn read(pool: &mut Pool, data: &mut Cursor<&[u8]>, at: usize, keep: usize) -> usize {

@@ -193,8 +193,9 @@ pub trait Buffer {
         visible: usize,
     ) -> std::io::Result<usize>;
     /// Room for a read past what has been read where there is none, as
-    /// [`Buffer::read_from`] would make it.
-    fn reserve(&mut self, n: usize, keep: usize, pos: usize, visible: usize);
+    /// [`Buffer::read_from`] would make it, and fails where it would.
+    fn reserve(&mut self, n: usize, keep: usize, pos: usize, visible: usize)
+        -> std::io::Result<()>;
     /// Bytes `start..end` of the buffer read into now, the room past what
     /// has been read, to read into while they are viewed, and the hold on
     /// the buffer.
@@ -253,8 +254,9 @@ impl Buffer for Buf {
         Buf::read_from(self, reader, n)
     }
 
-    fn reserve(&mut self, n: usize, _: usize, _: usize, _: usize) {
+    fn reserve(&mut self, n: usize, _: usize, _: usize, _: usize) -> std::io::Result<()> {
         Buf::reserve(self, n);
+        Ok(())
     }
 
     fn split_window(&mut self, start: usize, end: usize) -> (&[u8], &mut [u8], ()) {
@@ -384,16 +386,18 @@ pub struct Reading {
     /// For `parse_<rule>_reader_each_held` only: how many buffers the items
     /// `each` keeps ([`Hold::keep`](crate::rt::Hold::keep)) may hold that the
     /// stream has done reading. While they hold that many and the stream
-    /// needs another buffer, the parse waits until a [`Kept`](crate::rt::Kept)
-    /// is dropped - on another thread, or it waits for good. At least 1.
+    /// needs another buffer, the parse waits until a [`Sent`](crate::rt::Sent)
+    /// item is dropped on another thread; where items
+    /// [`Kept`](crate::rt::Kept) on the parsing thread hold every buffer
+    /// that could come back, it fails instead of waiting for good. At least 1.
     /// Every other entry reads into one buffer and ignores it.
     ///
-    /// Exactly: it waits only while the kept items view more than `buffers`
+    /// Exactly: it fails only where the kept items view more than `buffers`
     /// buffers besides the one being read into. Each buffer takes in at
     /// least half a block of input no other buffer holds, so a caller that
     /// keeps on the parsing thread only items that began within
     /// `(buffers - 1) * block / 2` bytes before the item just shown never
-    /// waits.
+    /// fails.
     pub buffers: usize,
 }
 

@@ -30,7 +30,7 @@ pub mod stream;
 pub use find::{FindBytes, FindBytes2, FindBytes3};
 #[doc(hidden)]
 pub use pool::Pool;
-pub use pool::{HeldItem, Hold, Kept};
+pub use pool::{HeldItem, Hold, Kept, Sent};
 pub use reader::{fold_reader, text_block, Reading};
 #[doc(hidden)]
 pub use reader::{Buf, Buffer};

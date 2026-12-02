@@ -1415,22 +1415,24 @@ An item `each` sees views the reader's buffer for that call only. To keep
 one longer - to send it to another thread, or to hold it until later -
 without copying it, use `parse_<rule>_reader_each_held`. Its `each` gets a
 `rt::Hold` beside every item, and `hold.keep(item)` is a
-`rt::Kept<<rule>_item>`: the item with a count on the buffer it views,
-`Send` where the item is. `kept.get()` reads the item for as long as the
-`Kept` lives. With items that view the input, `Doc<'a>` here:
+`rt::Kept<<rule>_item>`: the item with a count on the buffer it views.
+`kept.get()` reads the item for as long as the `Kept` lives. A `Kept`
+stays on the parse's thread; `kept.send()` makes it a
+`rt::Sent<<rule>_item>`, `Send` where the item is, for another thread.
+With items that view the input, `Doc<'a>` here:
 
 ```rust,ignore
 use std::ops::ControlFlow;
-use winnow_grammar::rt::{Kept, Reading};
+use winnow_grammar::rt::{Reading, Sent};
 
-let (tx, rx) = std::sync::mpsc::channel::<Kept<Manifests::stream_item>>();
+let (tx, rx) = std::sync::mpsc::channel::<Sent<Manifests::stream_item>>();
 let worker = std::thread::spawn(move || {
     for doc in rx {
         index(doc.get());      // views the input, nothing was copied
     }
 });
 Manifests::parse_stream_reader_each_held(file, &mut context, Reading::default(), |d: &Doc<'_>, hold| {
-    tx.send(hold.keep(d.clone())).unwrap();
+    tx.send(hold.keep(d.clone()).send()).unwrap();
     ControlFlow::<()>::Continue(())
 })?;
 drop(tx);
@@ -1447,14 +1449,16 @@ only the step it had not finished.
 
 The items may hold `reading.buffers` buffers the stream is done with (4 by
 default, `Reading::with_buffers`). While they hold that many and the
-stream needs another, the parse **waits** until a `Kept` is dropped: on
-another thread that is backpressure, and the answer of the parse does not
-depend on how fast that thread is. Kept on the parse's own thread beyond
-that, it waits for good - raise `buffers` to what you keep. Exactly: the
-kept items may view at most `buffers` buffers besides the one being read
-into, and each buffer takes in at least half a block of input of its own,
-so keeping on the parse's thread only items that began within
-`(buffers - 1) * block / 2` bytes before the item just shown never waits.
+stream needs another, the parse **waits** until a `Sent` is dropped on
+another thread: that is backpressure, and the answer of the parse does not
+depend on how fast that thread is. Where the items `Kept` on the parse's
+own thread hold every buffer that could come back, waiting would be for
+good: the parse **fails** instead, with an error that says so - keep
+fewer, send them, or raise `buffers` to what you keep. Exactly: the kept
+items may view at most `buffers` buffers besides the one being read into,
+and each buffer takes in at least half a block of input of its own, so
+keeping on the parse's thread only items that began within
+`(buffers - 1) * block / 2` bytes before the item just shown never fails.
 `docs/adr/adr29-held-items.md` is the record.
 
 ### A broken record: `recover` in the item

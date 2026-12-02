@@ -60,8 +60,13 @@ pub struct Hold<'w, F: ?Sized>;            // Copy, invariant in 'w
 impl<'w, F: HeldItem> Hold<'w, F> {
     pub fn keep(&self, item: F::Of<'w>) -> Kept<F>;
 }
-pub struct Kept<F: HeldItem + ?Sized>;     // Send where the item is
-impl<F: HeldItem> Kept<F> { pub fn get(&self) -> &F::Of<'_>; }
+pub struct Kept<F: HeldItem + ?Sized>;     // on the parsing thread: !Send
+impl<F: HeldItem> Kept<F> {
+    pub fn get(&self) -> &F::Of<'_>;
+    pub fn send(self) -> Sent<F>;
+}
+pub struct Sent<F: HeldItem + ?Sized>;     // Send where the item is
+impl<F: HeldItem> Sent<F> { pub fn get(&self) -> &F::Of<'_>; }
 ```
 
 `each` is `impl for<'a> FnMut(&Item<'a>, Hold<'a, <rule>_item>) -> ControlFlow<B>`.
@@ -153,11 +158,11 @@ remember how far they have searched and the last `\n` found. Before,
 every read searched all that was kept back to its start again: on input
 without a newline a search quadratic in its length (in `Buf` as well).
 
-### 4. A pool that is all held waits
+### 4. A pool that is all held waits, or fails where waiting is for good
 
 `Reading::buffers` (default 4, at least 1) is how many buffers the items
 may hold that the stream is done with. When the stream must go on and the
-items hold that many, it waits on a condition variable until a `Kept` is
+items hold that many, it waits on a condition variable until an item is
 dropped and its buffer comes back, then reads into that buffer. Buffers the
 stream itself keeps behind do not count, so it never waits for itself.
 
@@ -165,18 +170,30 @@ Waiting is the one behaviour whose outcome does not depend on timing: the
 parse's answer is the same whether the consumer is fast or slow, only its
 duration differs. An error when the pool is full makes the answer depend on
 when the consumer drops what it holds; a pool that grows instead makes the
-memory depend on it, without a bound. The price is that a caller that keeps
-more than `buffers` buffers' worth of items on the parse's own thread waits
-for good: the documentation of the entry, of `Hold` and of
-`Reading::buffers` says so, with the bound as a number. Exactly, the parse
-waits only while the kept items view more than `buffers` buffers besides
-the one being read into. A buffer changes only when less than half a read
+memory depend on it, without a bound.
+
+But the parsing thread cannot drop what it holds while it waits. So where
+an item lives is in its type: a `Kept` stays on the parsing thread
+(neither `Send` nor `Sync`), and `Kept::send` makes it a `Sent`, which may
+go anywhere. Each buffer counts the `Kept` items that view it (`local`, an
+atomic only for `Sync`: written by the parsing thread alone, with a load
+and a store), and the pool remembers, as `Weak`, the buffers it let go
+while items held them. When it would wait, it first looks whether any of
+those is still held and by no `Kept`: one that can come back. If none
+can, it fails with an I/O error that names `Reading::buffers` and
+`Kept::send` - the parse fails at the read, as for any read error. The
+verdict cannot turn wrong while it waits: only the parsing thread makes a
+buffer local, and a buffer that could come back stays one until it does,
+which wakes the wait. Nor does it depend on timing: it depends on what the
+parsing thread keeps alone. Exactly, it fails only where the kept items
+view more than `buffers` buffers besides the one being read into. A buffer changes only when less than half a read
 is left in it, so each takes in at least half a block of input that no
 other buffer holds, and items that began within
 `(buffers - 1) * block / 2` bytes before the item just shown view at most
 `buffers` of them: a caller that keeps only those on the parsing thread
-never waits (`rt::pool` test `items_kept_within_the_bound_never_wait`). A
-caller that keeps everything sets `buffers` as high as it needs.
+never fails (`rt::pool` tests `items_kept_within_the_bound_never_fail`,
+`items_kept_past_the_bound_fail_rather_than_wait`). A caller that keeps
+everything sets `buffers` as high as it needs.
 
 ## Considered and not done
 
@@ -190,11 +207,14 @@ caller that keeps everything sets `buffers` as high as it needs.
   step only.
 * **A count per attempt or per window**: an atomic operation on the hot
   path for every item, kept or not. §2 counts only what is kept.
-* **The pool full as a parse error**: §4.
+* **The pool full as a parse error**, whatever holds it: §4. It fails
+  only where waiting would be for good.
+* **A timeout instead of the check**: the answer would depend on timing,
+  and a slow consumer would read as a stuck one.
 
 ## Consequences
 
-* Public API: `rt::HeldItem`, `rt::Hold`, `rt::Kept`; a function
+* Public API: `rt::HeldItem`, `rt::Hold`, `rt::Kept`, `rt::Sent`; a function
   `parse_<rule>_reader_each_held` and a type `<rule>_item` per
   `#[stream(each)]` rule; the field `Reading::buffers`. Hidden:
   `rt::Buffer` (with `Buffer::Shelf`), `rt::Buf`, `rt::Pool`,
@@ -203,7 +223,7 @@ caller that keeps everything sets `buffers` as high as it needs.
   driver became generic over the buffer, with `Buf` the default.
 * Cost: `examples/held_profile.rs`, 200 000 rows of `station12;345` in
   blocks of 4 KiB (about 340 buffer changes). See the table below.
-* Where it lives: `src/rt/pool.rs` (`HeldItem`, `Hold`, `Kept`, `Shared`,
+* Where it lives: `src/rt/pool.rs` (`HeldItem`, `Hold`, `Kept`, `Sent`, `Shared`,
   `Pool`), `src/rt/reader.rs` (`Buffer`, `Buf`, `Reading::buffers`),
   `src/rt/stream.rs` (`Shelf`, the generic `Stream`), and
   `winnow-grammar-macros/src/codegen/stream.rs` (`stream_held_fn`).

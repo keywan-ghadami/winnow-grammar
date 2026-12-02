@@ -1391,6 +1391,17 @@ impl<
         Err(e)
     }
 
+    /// Room past what was read, for the probe to read into; a pool that
+    /// can lend none fails as a read does.
+    fn probe_room(&mut self) -> Result<(), crate::error::ParseError> {
+        let keep = self.needed();
+        let room = self.buf.reserve(self.block, keep, self.pos, self.visible);
+        room.map_err(|e| {
+            let len = filled!(self);
+            reader::at(self.base + len, format_args!("read failed: {e}"))
+        })
+    }
+
     /// The step of [`Stream::chunk`], and under `EACH` of
     /// [`Stream::chunk_each`]: its attempts get a [`Probe`].
     fn run<T, F, G, const EACH: bool>(
@@ -1445,9 +1456,7 @@ impl<
                 self.context().reach = usize::MAX;
             }
             if EACH && !WHOLE && !last {
-                // Room past what was read, for the probe to read into.
-                let keep = self.needed();
-                self.buf.reserve(self.block, keep, self.pos, self.visible);
+                self.probe_room()?;
             }
             let (r, touched) = self.attempt::<T, F, EACH>(self.pos, rules, f, first, None);
             // `each` asked to stop at what the step emitted: taken, nothing

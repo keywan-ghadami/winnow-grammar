@@ -17,7 +17,7 @@ use std::io::Read;
 use std::ops::ControlFlow;
 use std::sync::mpsc;
 use std::time::Duration;
-use winnow_grammar::rt::{Kept, Reading};
+use winnow_grammar::rt::{Kept, Reading, Sent};
 use winnow_grammar::{grammar, Diagnose, ParseContext, ParseError};
 
 grammar! {
@@ -231,7 +231,7 @@ fn a_value_emitted_after_the_last_step_is_kept_too() {
 /// The held parse with every item sent to a thread that keeps up to `hold`
 /// of them at a time; what that thread saw, in order.
 fn threaded(input: &str, mode: Diagnose, reading: Reading, hold: usize) -> (Answer, Vec<String>) {
-    let (tx, rx) = mpsc::channel::<Kept<Words::doc_item>>();
+    let (tx, rx) = mpsc::channel::<Sent<Words::doc_item>>();
     let consumer = std::thread::spawn(move || {
         let mut held = std::collections::VecDeque::new();
         let mut seen = Vec::new();
@@ -259,7 +259,7 @@ fn threaded(input: &str, mode: Diagnose, reading: Reading, hold: usize) -> (Answ
         &mut ctx(mode),
         reading,
         |w: &&str, h| {
-            tx.send(h.keep(*w)).expect("the consumer runs");
+            tx.send(h.keep(*w).send()).expect("the consumer runs");
             ControlFlow::Continue(())
         },
     );

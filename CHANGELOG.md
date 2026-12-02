@@ -31,14 +31,18 @@
 - **`parse_<rule>_reader_each_held`: items kept past their turn (ADR 29).**
   `each` gets every item with a `rt::Hold` on the buffer it views;
   `hold.keep(item)` is a `rt::Kept<<rule>_item>` - the item and one count
-  on that buffer, `Send` where the item is, nothing copied - and
-  `Kept::get` reads it for as long as it lives, on any thread. The count is
+  on that buffer, nothing copied - and `Kept::get` reads it for as long as
+  it lives. `Kept::send` makes it a `rt::Sent<<rule>_item>`, `Send` where
+  the item is, to go to another thread. The count is
   taken only for an item kept. The entry reads into a pool of buffers: the
   stream reads on into the free end of a held buffer, and when that is full
   goes on in another, copying only the step it had not finished; what it
   still needs of the earlier buffer it reads there. The items may hold
   `Reading::buffers` buffers the stream is done with (default 4); while
-  they do, the parse waits for a `Kept` to be dropped. Every other entry
+  they do, the parse waits for a `Sent` to be dropped on another thread.
+  Where items `Kept` on the parsing thread hold every buffer that could
+  come back, it fails with an error that says so instead of waiting for
+  good. Every other entry
   reads into one buffer reused in place, as before. `<rule>_item` is the
   rule's item type as a family over its lifetime (`rt::HeldItem`); the
   item type must be covariant in it.

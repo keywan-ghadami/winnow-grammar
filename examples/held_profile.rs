@@ -8,10 +8,12 @@
 //! | case | what runs |
 //! |---|---|
 //! | `none` | nothing: the input is built and dropped |
+//! | `str` | `_str_each`: the same parse in memory, the baseline |
 //! | `each` | `_reader_each`: one buffer, reused in place |
 //! | `held` | `_reader_each_held`, no item kept |
 //! | `held_keep` | every item kept, and dropped at once |
 //! | `held_view` | the first item kept for the whole parse |
+//! | `held_all` | every item kept to the end, in a `Vec` sized up front |
 //! | `each_flat`, `held_flat`, `held_view_flat` | the same without a newline |
 
 use std::io::Cursor;
@@ -30,6 +32,39 @@ grammar! {
 }
 
 const READING: Reading = Reading::new(4096, 1 << 24);
+
+fn in_memory(rows: &str) -> usize {
+    let mut seen = 0usize;
+    let r = Rows::parse_rows_str_each(rows, &mut ParseContext::<()>::default(), |s: &&str| {
+        seen += s.len();
+        ControlFlow::<()>::Continue(())
+    });
+    match r.unwrap() {
+        ControlFlow::Continue(n) => n + seen,
+        ControlFlow::Break(()) => unreachable!(),
+    }
+}
+
+/// Every item kept until the parse has ended: as many buffers lent as the
+/// input fills, so that the pool never runs dry.
+fn held_all(rows: &str) -> usize {
+    let mut kept = Vec::with_capacity(ROWS);
+    let lend = rows.len() / READING.block + 2;
+    let r = Rows::parse_rows_reader_each_held(
+        Cursor::new(rows.as_bytes()),
+        &mut ParseContext::<()>::default(),
+        READING.with_buffers(lend),
+        |s: &&str, hold| {
+            kept.push(hold.keep(*s));
+            ControlFlow::<()>::Continue(())
+        },
+    );
+    let seen: usize = kept.iter().map(|k| k.get().len()).sum();
+    match r.unwrap() {
+        ControlFlow::Continue(n) => n + seen,
+        ControlFlow::Break(()) => unreachable!(),
+    }
+}
 
 fn each(rows: &str) -> usize {
     let mut seen = 0usize;
@@ -85,13 +120,15 @@ fn main() {
     };
     let sum = match case.as_str() {
         "none" => 0,
+        "str" => in_memory(&rows),
+        "held_all" => held_all(&rows),
         "each" | "each_flat" => each(&rows),
         "held" | "held_flat" => held(&rows, 0),
         "held_keep" => held(&rows, 1),
         "held_view" | "held_view_flat" => held(&rows, 2),
         _ => {
             eprintln!(
-                "usage: held_profile none|each|held|held_keep|held_view|each_flat|held_flat|held_view_flat"
+                "usage: held_profile none|str|each|held|held_keep|held_view|held_all|each_flat|held_flat|held_view_flat"
             );
             std::process::exit(2);
         }
