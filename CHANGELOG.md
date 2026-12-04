@@ -241,7 +241,10 @@
   `param_profile yaml` +0.08 % / -2.7 %, `span_profile plain` -3.3 % / 0,
   `slice_profile memory` -2.0 % / -2.5 %, `cut_profile stmts_none`
   -1.1 % / -0.3 %; no case is slower in both builds, seven in one
-  (`slice_profile list` +1.5 % / -0.2 % the largest). Nikaia's yaml, with
+  (`slice_profile list` +1.5 % / -0.2 % the largest). A new profile,
+  `alt_profile`, measures exactly this - alternatives that fail at their
+  first byte, in rules that yield 120 bytes - and catches the regression in
+  both builds: `dual` -7.8 % / -2.7 %, `plain` -1.1 % / -1.0 %. Nikaia's yaml, with
   its own build (lto, one unit): load 5,174 M -> 4,986 M Ir on its large
   input, 143.8 M -> 139.6 M on its deep one, events -4.7 % / -3.5 %, the
   typed facade -4.1 %, nothing slower.

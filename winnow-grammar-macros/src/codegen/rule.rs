@@ -241,6 +241,11 @@ impl<'a> Codegen<'a> {
                     use ::winnow::prelude::*;
                     #body
                 };
+                // The fast pass collects no label, so it calls the body
+                // itself. Through `.context(Label)` LLVM merged the return
+                // of a body that failed with the one that succeeded, and a
+                // rule that did not apply wrote its whole result where the
+                // error is three words (`examples/alt_profile.rs`, #52).
                 #[cfg(not(feature = "trace"))]
                 if !<__WgEr as ::winnow_grammar::Diagnostics>::RECORDING {
                     return body(#input);
