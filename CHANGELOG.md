@@ -228,6 +228,24 @@
 
 ### Performance
 
+- **The fast pass calls a rule's body, not the body wrapped in its label.**
+  A rule's inner function ran its body through `.context(Label)` in both
+  passes, though the fast pass collects no label. Since the rules of a
+  stream grammar became generic over the context (`Ctx`), LLVM merged the
+  return of a body that failed with the one that succeeded: a rule that
+  did not apply wrote its whole result, a `Node` of 120 bytes in yaml,
+  where it had written the error's three words - sixteen stores for every
+  alternative tried and dropped. The fast pass now calls the body
+  directly; the label wraps it where errors are recorded, and under
+  `trace`. callgrind against main, default build / one codegen unit:
+  `param_profile yaml` +0.08 % / -2.7 %, `span_profile plain` -3.3 % / 0,
+  `slice_profile memory` -2.0 % / -2.5 %, `cut_profile stmts_none`
+  -1.1 % / -0.3 %; no case is slower in both builds, seven in one
+  (`slice_profile list` +1.5 % / -0.2 % the largest). Nikaia's yaml, with
+  its own build (lto, one unit): load 5,174 M -> 4,986 M Ir on its large
+  input, 143.8 M -> 139.6 M on its deep one, events -4.7 % / -3.5 %, the
+  typed facade -4.1 %, nothing slower.
+
 - **A stream parses on the caller's context, not a clone of it.**
   `Stream::new` cloned the context and its `Drop` wrote the clone back - Vec
   and Arc clones, a drop of the old context and three copies of 256 bytes a

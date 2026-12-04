@@ -237,11 +237,15 @@ impl<'a> Codegen<'a> {
 
                 #ws_shadow
 
-                let mut parser = (|#input: &mut #input_ty| -> ::winnow::Result<#ret_type, #inner_err_type> {
+                let mut body = |#input: &mut #input_ty| -> ::winnow::Result<#ret_type, #inner_err_type> {
                     use ::winnow::prelude::*;
                     #body
-                })
-                .context(::winnow::error::StrContext::Label(#rule_name_str));
+                };
+                #[cfg(not(feature = "trace"))]
+                if !<__WgEr as ::winnow_grammar::Diagnostics>::RECORDING {
+                    return body(#input);
+                }
+                let mut parser = ::winnow::Parser::context(body, ::winnow::error::StrContext::Label(#rule_name_str));
 
                 // The rule name sits on the live stack for the duration of the
                 // body, so that an error RECORDED along the way picks it up.
