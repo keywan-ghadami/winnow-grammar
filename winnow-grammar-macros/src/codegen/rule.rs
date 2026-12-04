@@ -237,11 +237,20 @@ impl<'a> Codegen<'a> {
 
                 #ws_shadow
 
-                let mut parser = (|#input: &mut #input_ty| -> ::winnow::Result<#ret_type, #inner_err_type> {
+                let mut body = |#input: &mut #input_ty| -> ::winnow::Result<#ret_type, #inner_err_type> {
                     use ::winnow::prelude::*;
                     #body
-                })
-                .context(::winnow::error::StrContext::Label(#rule_name_str));
+                };
+                // The fast pass collects no label, so it calls the body
+                // itself. Through `.context(Label)` LLVM merged the return
+                // of a body that failed with the one that succeeded, and a
+                // rule that did not apply wrote its whole result where the
+                // error is three words (`examples/alt_profile.rs`, #52).
+                #[cfg(not(feature = "trace"))]
+                if !<__WgEr as ::winnow_grammar::Diagnostics>::RECORDING {
+                    return body(#input);
+                }
+                let mut parser = ::winnow::Parser::context(body, ::winnow::error::StrContext::Label(#rule_name_str));
 
                 // The rule name sits on the live stack for the duration of the
                 // body, so that an error RECORDED along the way picks it up.
