@@ -260,6 +260,23 @@
 
 ### Performance
 
+- **The first-byte guard sees through values, parameters and `empty`.** An
+  alternative that began with a call with arguments, a call of a rule with
+  parameters, or `empty` / a rule that consumes nothing (Nikaia's `here`,
+  `rule __nikaia_here = empty @ at`) had no first-byte set and was always
+  entered. A call's values are now left out - a typed parameter reaches a
+  guard, a computed bound, an action or a further call's values (ADR 26
+  D2), none of which changes where the rule begins - and the rule's set is
+  its own patterns'; a bound computed from a value still counts as one that
+  may be 0. `empty` is passed over like a lookahead, a rule that may match
+  nothing is a nullable element instead of an unknown one, and a syntactic
+  rule called in a lexical one begins with the grammar's own `WS` (with
+  `WS = ""`, at its own first token). Templates and calls with type
+  arguments still get no set. callgrind against main: `param_profile yaml`
+  -0.26 % / -0.47 % (one codegen unit), every other case the identical
+  binary; Nikaia's YAML events bench, large input, 3,303.8 M → 2,962.2 M
+  instructions (-10.3 %), 6.0 M fewer rule calls.
+
 - **The fast pass calls a rule's body, not the body wrapped in its label.**
   A rule's inner function ran its body through `.context(Label)` in both
   passes, though the fast pass collects no label. Since the rules of a
