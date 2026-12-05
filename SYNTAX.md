@@ -129,6 +129,13 @@ Match one of several alternatives using `|`. The first one that matches wins.
 # }
 ```
 
+Where the choice's value is read - bound, or as the value of its group - its
+alternatives must yield the same type. Where nobody reads it, they need not:
+an unbound group in a sequence or under `?`, `*`, `peek(…)`, `not(…)`,
+`count(…)`, the terminator of `until(…)` or the synchronization point of
+`recover(…)` throws each alternative's value away, so a literal may stand
+beside a literal and a lookahead: `"b" not(("," | ":" not("x")))`.
+
 ### Repetitions
 - `pattern*`: Match zero or more times. Returns a `Vec` (or the grammar's
   `collect L;` list - see *Collections* below).

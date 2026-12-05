@@ -326,6 +326,17 @@
 
 ### Fixed
 
+- **A choice whose value nobody reads may have alternatives of different
+  shapes (#59).** `("," | ":" not("x"))? "a"` failed to build with E0271:
+  the alternatives yield `&str` and `(&str, ())`, and `alt` needs one
+  output type. A discarded group already voided each alternative; now every
+  place that never reads what it matched generates its pattern as
+  discarded: an unbound `?`, `peek(..)` and `paren`/`[..]`/`brace(..)`,
+  `not(..)`, the terminator of `until(..)`, `count(..)`, the
+  synchronization point of `recover(..)`, and the sequence of an unread
+  group (as in `("q" ("," | ":" not("x"))?)*`). A labelled element in such
+  a sequence keeps its value for the guard that reads it. Found by Nikaia.
+
 - **A call of a rule followed by a cut no longer ends the rule (#58).**
   `rule Item = "a" -> { 1 } | sep => "b" -> { 2 }` failed to build with
   "expected ident": the lookahead that detects the next rule (an identifier
