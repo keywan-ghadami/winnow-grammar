@@ -1900,7 +1900,7 @@ is a prefix of a later one (`"a" | "a" "b"`).
 An action can fail by returning an error; the parser then backtracks and
 tries the next alternative, just as when the pattern fails:
 
-```rust
+```rust,ignore
 pub small -> &'a str =
     d:digit1 -> { if d.len() > 1 { return Err(/* backtrack */); } "one digit" }
   | _d:digit1 -> { "several digits" }
