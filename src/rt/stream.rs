@@ -459,11 +459,17 @@ pub use super::pool::Shelf;
 /// with what it emitted, for the caller to hand to `each` where the attempt
 /// is taken and drop where it is not, and to give the room back
 /// ([`Sink::recycle`](crate::Sink::recycle)).
+///
+/// `shelf` is where the attempt's actions shelve the text they make
+/// ([`Shelves`](crate::Shelves), ADR 30): the step's shelf, with the
+/// window's lifetime, in a grammar whose actions shelve; `()` - nothing at
+/// all once compiled - in every other.
 #[inline(always)]
-pub fn emitting<'s, V: Clone, C: crate::Ctx, E, R>(
+pub fn emitting<'s, V: Clone, C: crate::Ctx, E, H, R>(
     input: &'s mut InputOf<V, C>,
     spare: &mut crate::Spare,
-    f: impl FnOnce(&mut InputOf<V, crate::Emitting<&'s mut C, E>>) -> R,
+    shelf: H,
+    f: impl FnOnce(&mut InputOf<V, crate::Emitting<&'s mut C, E, H>>) -> R,
 ) -> (R, crate::Sink<E>) {
     let winnow::stream::Stateful { input: at, state } = input;
     let mut step = winnow::stream::Stateful {
@@ -471,6 +477,7 @@ pub fn emitting<'s, V: Clone, C: crate::Ctx, E, R>(
         state: crate::Emitting {
             cx: state,
             sink: crate::Sink::from_spare(spare),
+            shelf,
         },
     };
     let r = f(&mut step);
@@ -2080,8 +2087,8 @@ impl<
     }
 }
 
-impl<'c, K: Kind, S: Clone + std::fmt::Debug, const TRACK: bool>
-    Stream<'c, K, std::io::Empty, S, TRACK, true>
+impl<'c, K: Kind, S: Clone + std::fmt::Debug, const TRACK: bool, B: reader::Buffer>
+    Stream<'c, K, std::io::Empty, S, TRACK, true, B>
 {
     /// A stream over an input that is all in memory: the steps read it
     /// where it is, nothing is copied, and every step knows it has the rest

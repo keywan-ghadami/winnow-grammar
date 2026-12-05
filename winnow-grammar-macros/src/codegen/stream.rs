@@ -84,7 +84,7 @@ impl Codegen<'_> {
             self.plain_steps.set(false);
         }
         let finish = |plain: bool| {
-            let call = step_call(&view, &end_fn, &[], plain, (false, false));
+            let call = step_call(&view, &end_fn, &[], plain, (false, false, false));
             let keep = step_keep(&kind, &view, &end_fn, &[]);
             quote! { #call, #keep }
         };
@@ -269,6 +269,7 @@ impl Codegen<'_> {
         let each_fn = format_ident!("parse_{}_reader_each", rule.name, span = span);
         let slice_each_fn = format_ident!("parse_{}_slice_each", rule.name, span = span);
         let slice_doc = slice_doc(&format!("parse_{}_reader_each", rule.name));
+        let (buf_ty, whole_ty) = self.each_buffer(path);
         self.each_body.set(true);
         let body = self.with_plain_calls(false, || {
             self.stream_level(path, 0, view, &mut TokenStream::new(), true)
@@ -282,6 +283,7 @@ impl Codegen<'_> {
         });
         self.held_body.set(false);
         self.each_body.set(false);
+        self.shelf_body.set(false);
         let item = self.stream_item_type(path);
         let held = self.stream_held_fn(rule, path, &held_body, finish, params);
         let whole_each_fn = format_ident!("__wg_{}_whole_each", rule.name, span = span);
@@ -312,7 +314,7 @@ impl Codegen<'_> {
                 let __again = false;
                 // The room of the steps' sinks, from one attempt to the next.
                 let mut __wg_spare = ::winnow_grammar::Spare::new();
-                let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, _, __WgS, #reach>::new(
+                let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, _, __WgS, #reach #buf_ty>::new(
                     reader, context, reading, #k,
                 );
                 // An emit reaches `each` through `_state` from here on, never
@@ -337,7 +339,7 @@ impl Codegen<'_> {
                 {
                     let mut __broken: ::core::option::Option<__WgB> = ::core::option::Option::None;
                     let mut __wg_spare = ::winnow_grammar::Spare::new();
-                    let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, _, __WgS, #reach, true>::whole(
+                    let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, _, __WgS, #reach, true #whole_ty>::whole(
                         input, checked, context, #k,
                     );
                     __stream.context().emitting = true;
@@ -364,6 +366,25 @@ impl Codegen<'_> {
             }
 
             #str_each
+        }
+    }
+
+    /// The buffer type of the `_each` entries of `path`, as the last type
+    /// arguments of the reader's `Stream` and of the one in memory: a
+    /// stream whose actions shelve reads into a buffer with a store for
+    /// their text, and its steps hand it on (`shelf_body`, ADR 30); any
+    /// other keeps the one buffer, whose steps get nothing beside the
+    /// window.
+    fn each_buffer(&self, path: &StreamPath) -> (TokenStream, TokenStream) {
+        let shelving = self.shelves(&path.levels[0].rule);
+        self.shelf_body.set(shelving);
+        if shelving {
+            (
+                quote! { , false, ::winnow_grammar::rt::Shelved },
+                quote! { , ::winnow_grammar::rt::Shelved },
+            )
+        } else {
+            (quote! {}, quote! {})
         }
     }
 
@@ -507,6 +528,9 @@ impl Codegen<'_> {
                     let mut __wg_emitting: ::winnow_grammar::Emitting<_, #elided> = ::winnow_grammar::Emitting {
                         cx: __stream.context(),
                         sink: ::winnow_grammar::Sink::from_spare(&mut __wg_spare),
+                        // Between steps no window is lent: a shelve gives
+                        // its text back (ADR 30).
+                        shelf: (),
                     };
                     let #state = &mut ::winnow_grammar::Act(&mut __wg_emitting);
                 },
@@ -626,7 +650,11 @@ impl Codegen<'_> {
             &prefix_fn,
             &clones(&params),
             self.plain_calls.get(),
-            (self.each_body.get(), self.held_body.get()),
+            (
+                self.each_body.get(),
+                self.held_body.get(),
+                self.shelf_body.get(),
+            ),
         );
         let prefix_keep = step_keep(&self.stream_kind(), view, &prefix_fn, &clones(&params));
         let stopped = chunk_stopped(self.each_body.get());
@@ -700,7 +728,11 @@ impl Codegen<'_> {
             &suffix_fn,
             &clones(&s_in),
             self.plain_calls.get(),
-            (self.each_body.get(), self.held_body.get()),
+            (
+                self.each_body.get(),
+                self.held_body.get(),
+                self.shelf_body.get(),
+            ),
         );
         let suffix_keep = step_keep(&self.stream_kind(), view, &suffix_fn, &clones(&s_in));
         let stopped = chunk_stopped(self.each_body.get());
@@ -739,7 +771,8 @@ impl Codegen<'_> {
         let state_bound = self.state_bound();
         let emits_bound = {
             let items = self.rule_emit_items(stream_rule);
-            quote! { #(+ ::winnow_grammar::Emits<#items>)* }
+            let shelves = self.shelves_bound(stream_rule);
+            quote! { #(+ ::winnow_grammar::Emits<#items>)* #shelves }
         };
         let item_ret = &item_rule.return_type;
         let item_inner = self.inner_name(&item_rule.name.to_string(), self.edge_copy());
@@ -890,7 +923,7 @@ impl Codegen<'_> {
         };
         let held = self.held_body.get();
         let (tap, untap, stopped) = each_tap(each, held);
-        let shelf_param = shelf_param(held);
+        let shelf_param = shelf_param(held, self.shelf_body.get());
         let (bounds, at_max, short) = fold_bounds(computed.as_deref(), *min, *max);
         let item_keep = item_keep(
             &self.stream_kind(),
@@ -953,8 +986,9 @@ impl Codegen<'_> {
             }
         };
         if each {
+            let shelf = shelf_arg(self.shelf_body.get());
             quote_spanned! {span=>
-                let (__r, mut __wg_sink) = ::winnow_grammar::rt::stream::emitting(input, &mut __wg_spare, #[inline(always)] |input| {
+                let (__r, mut __wg_sink) = ::winnow_grammar::rt::stream::emitting(input, &mut __wg_spare, #shelf, #[inline(always)] |input| {
                     ::core::result::Result::<_, ::winnow_grammar::rt::stream::Fail>::Ok(#parse)
                 });
                 // An item that fails gives the room back too: at the end of
@@ -1108,7 +1142,7 @@ fn step_call(
     f: &syn::Ident,
     args: &[TokenStream],
     plain: bool,
-    (each, held): (bool, bool),
+    (each, held, shelving): (bool, bool, bool),
 ) -> TokenStream {
     let span = Span::mixed_site();
     // With the input all there, the step function from the plain rules:
@@ -1147,7 +1181,8 @@ fn step_call(
         };
     }
     let see = see_call(held, &quote_spanned! {Span::mixed_site()=> __e });
-    let shelf = shelf_param(held);
+    let shelf = shelf_param(held, shelving);
+    let shelf_arg = shelf_arg(shelving);
     // `_each`: the step parses with a sink for what its actions emit, typed
     // by the items with the window's lifetime, and hands it to `each` where
     // the stream takes the attempt - inside the step, while the window it
@@ -1157,7 +1192,7 @@ fn step_call(
     // `chunk_each` came back.
     quote_spanned! {span=>
         |input: &mut #view, pass: &::winnow_grammar::rt::stream::Pass, _: usize, #shelf, __wg_probe: ::core::option::Option<&mut ::winnow_grammar::rt::stream::Probe<'_>>| {
-            let (__r, mut __wg_sink) = ::winnow_grammar::rt::stream::emitting(input, &mut __wg_spare, |input| { #call });
+            let (__r, mut __wg_sink) = ::winnow_grammar::rt::stream::emitting(input, &mut __wg_spare, #shelf_arg, |input| { #call });
             if __r.is_ok() && !__wg_sink.is_empty() && ::winnow_grammar::rt::stream::taken(input, pass, __wg_probe) {
                 for __e in __wg_sink.drain() {
                     if let ::core::ops::ControlFlow::Break(__b) = #see {
@@ -1352,14 +1387,31 @@ fn each_tap(each: bool, held: bool) -> (TokenStream, TokenStream, TokenStream) {
 
 /// The parameter of a step closure that takes what the stream's buffer
 /// hands it of the window's buffer (`rt::Buffer::Shelf`): the pool's
-/// `Shelf` in a held parse, for the `Hold` of its items; `()` - no argument
-/// at all once compiled - for the one buffer of every other entry.
-fn shelf_param(held: bool) -> TokenStream {
+/// `Shelf` in a held parse, for the `Hold` of its items and the text its
+/// actions shelve; the store of `rt::Shelved` in another `_each` entry of
+/// a stream that shelves (ADR 30); `()` - no argument at all once compiled
+/// - for the one buffer of every other entry.
+fn shelf_param(held: bool, shelving: bool) -> TokenStream {
     let span = Span::mixed_site();
     if held {
         quote_spanned! {span=> __wg_shelf: ::winnow_grammar::rt::stream::Shelf<'_> }
+    } else if shelving {
+        quote_spanned! {span=> __wg_shelf: &::winnow_grammar::rt::Texts }
     } else {
         quote_spanned! {span=> _: () }
+    }
+}
+
+/// The shelf a step's actions shelve on, for `rt::stream::emitting`: the
+/// step's, where the stream shelves (ADR 30); `()` otherwise, which costs
+/// nothing - a held parse that does not shelve passes its `Shelf` to the
+/// `Hold` alone.
+fn shelf_arg(shelving: bool) -> TokenStream {
+    let span = Span::mixed_site();
+    if shelving {
+        quote_spanned! {span=> __wg_shelf }
+    } else {
+        quote_spanned! {span=> () }
     }
 }
 

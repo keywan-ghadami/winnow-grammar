@@ -19,8 +19,15 @@
 //! stays on the parsing thread, which cannot drop it while it waits: when
 //! every buffer that could come back is held by one, the read fails with an
 //! error that says so, and the parse with it.
+//!
+//! **Text an action makes lives beside the buffer** (ADR 30): an action of a
+//! step puts it on the step's [`Shelf`] (`_state.shelve(text)`), in the
+//! buffer's [`Texts`], and gets back a view with the window's lifetime. A
+//! kept item that views it keeps it with the count it takes on the buffer;
+//! it is freed when the buffer is, or reused in place.
 
 use super::reader::{count_lines, Buffer, Lines, Reading};
+use std::cell::UnsafeCell;
 use std::io::Read;
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
@@ -245,11 +252,15 @@ where
 /// made from it is a hold on what the window views
 /// (`rt::Buffer::Shelf`; the one buffer of every other entry hands out
 /// `()`).
+///
+/// An action's text goes on it too (`_state.shelve(text)`, ADR 30), into
+/// the buffer's [`Texts`]. It stays on the parsing thread (neither `Send`
+/// nor `Sync`): only that thread puts text there.
 #[doc(hidden)]
 #[derive(Clone, Copy)]
 pub struct Shelf<'w> {
     buf: &'w Arc<Shared>,
-    _w: PhantomData<Invariant<'w>>,
+    _w: PhantomData<(Invariant<'w>, Local)>,
 }
 
 impl<'w> Shelf<'w> {
@@ -258,6 +269,87 @@ impl<'w> Shelf<'w> {
             buf,
             _w: PhantomData,
         }
+    }
+}
+
+impl<'w> crate::Shelves<'w> for Shelf<'w> {
+    /// Beside the buffer the step reads: freed with it, so a [`Kept`] item
+    /// that views it keeps it with the one count it takes on the buffer.
+    #[inline]
+    fn shelve(&mut self, text: String) -> Result<&'w str, String> {
+        let buf: &'w Shared = self.buf;
+        Ok(buf.texts.put(text))
+    }
+}
+
+/// **Text the actions of a step made, beside the input the step reads**
+/// (ADR 30): put there by `_state.shelve(text)` and viewed for as long as
+/// the store is borrowed - the window's lifetime, where the stream lends it
+/// with the window. Append-only: a text put is never moved or written, so
+/// the views of earlier puts stay valid while later ones arrive; all of it
+/// goes at once, where the store is held alone ([`Texts::clear`]) or
+/// dropped. In a held parse it is a field of each pool buffer; for every
+/// other `_each` entry the stream's one store ([`super::Shelved`]).
+///
+/// Neither `Sync` nor, through `&Texts`, `Send`: one thread puts.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct Texts {
+    held: UnsafeCell<Vec<String>>,
+}
+
+impl Texts {
+    /// `text`, kept here until the store is cleared or dropped; a view of it
+    /// for as long as `self` is borrowed.
+    #[inline]
+    pub fn put(&self, text: String) -> &str {
+        if text.is_empty() {
+            return "";
+        }
+        // SAFETY: `held` is reached through `&self` only here, and no
+        // reference into the `Vec` itself outlives this call: what is handed
+        // out views the heap bytes of a `String`, which do not move when the
+        // `Vec` moves its elements, and are not written or freed until
+        // `clear` or `drop` - both of which take `self` alone, so no view
+        // borrowed from `&self` is alive then. No other thread reaches it:
+        // `Texts` is not `Sync`, and the pool's buffers, which are, put text
+        // only from the parsing thread (`Shelf` stays there).
+        unsafe {
+            let held = &mut *self.held.get();
+            held.push(text);
+            let s: &str = held.last().map_or("", String::as_str);
+            let s: *const str = s;
+            &*s
+        }
+    }
+
+    /// Frees all that was put.
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        let held = self.held.get_mut();
+        if !held.is_empty() {
+            held.clear();
+        }
+    }
+
+    /// How many texts are kept.
+    #[cfg(test)]
+    pub(crate) fn len(&mut self) -> usize {
+        self.held.get_mut().len()
+    }
+}
+
+impl std::fmt::Debug for Texts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Texts").finish_non_exhaustive()
+    }
+}
+
+impl<'w> crate::Shelves<'w> for &'w Texts {
+    #[inline]
+    fn shelve(&mut self, text: String) -> Result<&'w str, String> {
+        let texts: &'w Texts = self;
+        Ok(texts.put(text))
     }
 }
 
@@ -293,12 +385,19 @@ pub(crate) struct Shared {
     /// [`Hold::keep`] and a `Kept`, neither of which leaves it - so a load
     /// and a store suffice.
     local: AtomicUsize,
+    /// What the actions of the steps that read it shelved (ADR 30): freed
+    /// with the last count, or where the stream reuses it in place.
+    texts: Texts,
 }
 
 // SAFETY: `Shared` owns its allocation like a `Box<[u8]>`. The stream
 // writes into it only past what has been read, which no other thread
 // views (`Pool::read_from`), or with `Arc::get_mut`, when no other thread
-// holds it; every other access reads bytes no one writes any more.
+// holds it; every other access reads bytes no one writes any more. Its
+// `texts` are put only from the parsing thread (`Shelf` is neither `Send`
+// nor `Sync`) and cleared only by whoever holds it alone (`Arc::get_mut`,
+// `drop`); another thread reads only the bytes of a text, never written
+// after it was put.
 unsafe impl Send for Shared {}
 // SAFETY: as for `Send`.
 unsafe impl Sync for Shared {}
@@ -312,6 +411,7 @@ impl Shared {
             cap,
             home,
             local: AtomicUsize::new(0),
+            texts: Texts::default(),
         }
     }
 
@@ -568,6 +668,9 @@ impl Pool {
         if !keep_old && !self.held() {
             let filled = self.cur.filled;
             let buf = Arc::get_mut(&mut self.cur.buf).expect("a buffer no item holds");
+            // No item holds it, and no step views it: what was shelved for
+            // the steps that read it before goes (ADR 30).
+            buf.texts.clear();
             if cap == old_cap {
                 // SAFETY: no one else holds the buffer; both ranges lie
                 // within what has been read.
@@ -836,6 +939,25 @@ mod tests {
             #[stream(each)]
             pub doc -> usize = n:fold(entry, || 0usize, |n: usize, _e: &str| n + 1) -> { n }
             entry -> &'a str = k:raw_ident ";" -> { k }
+        }
+    }
+
+    grammar! {
+        grammar Shelving {
+            // Each entry shelves its key doubled and emits both halves,
+            // two views of one text, before the item: the whole of it.
+            #[stream(each)]
+            pub doc -> usize = n:fold(entry, || 0usize, |n: usize, _e: &str| n + 1) -> { n }
+            entry -> &'a str = k:raw_ident ";" -> {
+                match _state.shelve(format!("{k}{k}")) {
+                    Ok(t) => {
+                        _state.emit(&t[..k.len()]);
+                        _state.emit(&t[k.len()..]);
+                        t
+                    }
+                    Err(_) => k,
+                }
+            }
         }
     }
 
@@ -1149,6 +1271,127 @@ mod tests {
         assert_eq!(r.unwrap(), ControlFlow::Continue(120));
         assert_eq!(other.join().unwrap(), 119);
         assert_eq!(*kept[0].get(), "w0");
+    }
+
+    /// Texts put one after another stay where they were put while the
+    /// store grows: every view of an earlier one reads as it did.
+    #[test]
+    fn texts_stay_where_they_were_put() {
+        let texts = Texts::default();
+        let views: Vec<&str> = (0..100).map(|i| texts.put(format!("t{i}"))).collect();
+        for (i, v) in views.iter().enumerate() {
+            assert_eq!(*v, format!("t{i}"));
+        }
+        assert_eq!(texts.put(String::new()), "");
+        let mut texts = texts;
+        assert_eq!(texts.len(), 100);
+        texts.clear();
+        assert_eq!(texts.len(), 0);
+    }
+
+    /// What a step shelved beside a buffer lives as long as the buffer:
+    /// past the stream's going on while an item counts the buffer, freed
+    /// with the buffer as it goes home, and freed when the buffer is reused
+    /// in place.
+    #[test]
+    fn shelved_text_lives_as_long_as_its_buffer() {
+        use crate::Shelves;
+        let bytes = [b'x'; 64];
+        let mut data = Cursor::new(&bytes[..]);
+        let mut pool = Pool::with(&Reading::new(8, 64).with_buffers(1));
+        read(&mut pool, &mut data, 0, 0);
+        read(&mut pool, &mut data, 8, 8);
+        // Shelved, and viewed by an item that counts the buffer.
+        let mut shelf = pool.shelf(0);
+        let text = shelf.shelve(String::from("kept text")).unwrap();
+        let text: *const str = text;
+        let held = Arc::clone(&pool.cur.buf);
+        // The stream goes on in another buffer; the text is where it was.
+        read(&mut pool, &mut data, 16, 16);
+        assert!(!Arc::ptr_eq(&held, &pool.cur.buf));
+        // SAFETY: `held` counts the buffer the text was shelved beside.
+        assert_eq!(unsafe { &*text }, "kept text");
+        drop(held);
+        // The buffer went home with its texts.
+        assert_eq!(pool.home.free.lock().unwrap().len(), 1);
+        // No one holds the buffer read into: reused in place, and what was
+        // shelved beside it goes.
+        let mut shelf = pool.shelf(16);
+        shelf.shelve(String::from("gone")).unwrap();
+        read(&mut pool, &mut data, 24, 24);
+        read(&mut pool, &mut data, 32, 32);
+        let buf = Arc::get_mut(&mut pool.cur.buf).expect("no one holds it");
+        assert_eq!(buf.texts.held.get_mut().len(), 0);
+    }
+
+    /// A held parse whose items view shelved text: kept and sent items
+    /// read as they did after the parse went on and ended, and with one
+    /// buffer to lend, a parse of many goes through - every buffer and
+    /// its texts came back (small, for Miri).
+    #[test]
+    fn kept_and_sent_items_view_shelved_text() {
+        let input = entries(60, true);
+        let want: Vec<String> = (0..60)
+            .flat_map(|i| {
+                let k = format!("w{i}");
+                [k.clone(), k.clone(), format!("{k}{k}")]
+            })
+            .collect();
+        for mode in [Diagnose::Off, Diagnose::Replay] {
+            let mut kept = Vec::new();
+            let r = Shelving::parse_doc_reader_each_held(
+                Cursor::new(input.as_bytes()),
+                &mut ParseContext::<()> {
+                    diagnose: mode,
+                    ..Default::default()
+                },
+                Reading::new(16, 4096).with_buffers(64),
+                |w: &&str, hold| {
+                    kept.push(hold.keep(*w));
+                    ControlFlow::<()>::Continue(())
+                },
+            );
+            assert_eq!(r.unwrap(), ControlFlow::Continue(60));
+            let got: Vec<String> = kept.iter().map(|k| k.get().to_string()).collect();
+            assert_eq!(got, want);
+            drop(kept);
+
+            let (tx, rx) = std::sync::mpsc::channel::<Sent<Shelving::doc_item>>();
+            let other = std::thread::spawn(move || {
+                rx.iter().map(|k| k.get().to_string()).collect::<Vec<_>>()
+            });
+            let r = Shelving::parse_doc_reader_each_held(
+                Cursor::new(input.as_bytes()),
+                &mut ParseContext::<()> {
+                    diagnose: mode,
+                    ..Default::default()
+                },
+                Reading::new(16, 4096).with_buffers(1),
+                |w: &&str, hold| {
+                    tx.send(hold.keep(*w).send()).unwrap();
+                    ControlFlow::<()>::Continue(())
+                },
+            );
+            drop(tx);
+            assert_eq!(r.unwrap(), ControlFlow::Continue(60));
+            assert_eq!(other.join().unwrap(), want);
+
+            let mut seen = Vec::new();
+            let r = Shelving::parse_doc_reader_each(
+                Cursor::new(input.as_bytes()),
+                &mut ParseContext::<()> {
+                    diagnose: mode,
+                    ..Default::default()
+                },
+                Reading::new(16, 4096),
+                |w: &&str| {
+                    seen.push(w.to_string());
+                    ControlFlow::<()>::Continue(())
+                },
+            );
+            assert_eq!(r.unwrap(), ControlFlow::Continue(60));
+            assert_eq!(seen, want);
+        }
     }
 
     fn read(pool: &mut Pool, data: &mut Cursor<&[u8]>, at: usize, keep: usize) -> usize {

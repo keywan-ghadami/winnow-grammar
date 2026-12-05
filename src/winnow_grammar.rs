@@ -329,6 +329,18 @@ impl<S> ParseContext<S> {
         false
     }
 
+    /// A shelve that keeps nothing: the text back, `Err(text)` (ADR 30).
+    ///
+    /// An action calls `_state.shelve(text)` to keep text it made beside
+    /// the input and view it. In a grammar with a `#[stream(each)]` rule
+    /// `_state` is an [`Act`], whose `shelve` reaches the step's shelf in an
+    /// `_each` parse; there this method is not reached. Everywhere else -
+    /// a grammar without `each`, an input in memory whose items may outlive
+    /// the parse - nothing keeps the text as long as an item may view it.
+    pub fn shelve<'w>(&mut self, text: String) -> Result<&'w str, String> {
+        Err(text)
+    }
+
     /// Records what a `recover(…)` swallowed: always the count, and the error
     /// itself when the diagnosing engine produced one.
     pub fn record_recovery(&mut self, error: Option<ParseError>) {
@@ -566,6 +578,52 @@ impl<C: Emits<T> + ?Sized, T> Emits<T> for &mut C {
     }
 }
 
+/// **Where an action's text goes to be viewed** (ADR 30): a context that
+/// keeps text an action made beside the input its step reads, for as long
+/// as the step's window - `'w` - and hands back a view of it, so that an
+/// item the action emits or returns may view the text as it views the
+/// input, with no copy.
+///
+/// The step of an `_each` parse does ([`Emitting`] with its shelf). Every
+/// other context gives the text back (`Err`): an input in memory parsed by
+/// `parse_<rule>`, whose items may outlive the parse - nothing here lives
+/// that long -, a stream entry without `each`, and an action between two
+/// steps, whose values view no window. An emit goes nowhere in all of
+/// them but the last, so `shelve` fails exactly where `emit` would drop
+/// the value, and an action between steps emits what owns its text.
+///
+/// The generated rules of a grammar with a `#[stream]` rule are bound by
+/// it, `__WgC: Shelves<'a>`, where an action that names `shelve` lies at or
+/// below them; an action shelves through `_state`, an [`Act`].
+pub trait Shelves<'w> {
+    /// Keeps `text` for `'w` and views it, or gives it back where this
+    /// context keeps nothing.
+    fn shelve(&mut self, text: String) -> Result<&'w str, String>;
+}
+
+impl<'w, S> Shelves<'w> for ParseContext<S> {
+    #[inline(always)]
+    fn shelve(&mut self, text: String) -> Result<&'w str, String> {
+        Err(text)
+    }
+}
+
+impl<'w, C: Shelves<'w> + ?Sized> Shelves<'w> for &mut C {
+    #[inline(always)]
+    fn shelve(&mut self, text: String) -> Result<&'w str, String> {
+        (**self).shelve(text)
+    }
+}
+
+/// No shelf: the steps of a grammar whose actions do not shelve, and the
+/// actions between steps.
+impl<'w> Shelves<'w> for () {
+    #[inline(always)]
+    fn shelve(&mut self, text: String) -> Result<&'w str, String> {
+        Err(text)
+    }
+}
+
 /// **What one attempt of a step emitted**, oldest first: handed to `each`
 /// where the attempt is taken, dropped with it where it is not (ADR 28).
 /// The first value is held in place, so a step that emits one allocates
@@ -747,18 +805,21 @@ impl std::fmt::Debug for Spare {
 }
 
 /// **The context of a step of an `_each` parse**: the stream's context `cx`
-/// and the step's [`Sink`] of items `E` (ADR 28). The generated step wraps
-/// its input's context in it for the call of its rule
+/// and the step's [`Sink`] of items `E` (ADR 28), and where its actions
+/// shelve the text they make, `shelf` (ADR 30): the step's shelf in a
+/// grammar whose actions shelve, `()` otherwise and between steps. The
+/// generated step wraps its input's context in it for the call of its rule
 /// ([`rt::stream::emitting`]); `E` is the item type with the lifetime of the
 /// step's window. An implementation detail, public because the generated
 /// code reaches it.
 #[doc(hidden)]
-pub struct Emitting<C, E> {
+pub struct Emitting<C, E, H = ()> {
     pub cx: C,
     pub sink: Sink<E>,
+    pub shelf: H,
 }
 
-impl<C: Ctx, E> Ctx for Emitting<C, E> {
+impl<C: Ctx, E, H> Ctx for Emitting<C, E, H> {
     type State = C::State;
     #[inline(always)]
     fn cx(&self) -> &ParseContext<C::State> {
@@ -770,7 +831,7 @@ impl<C: Ctx, E> Ctx for Emitting<C, E> {
     }
 }
 
-impl<C, E> Emits<E> for Emitting<C, E> {
+impl<C, E, H> Emits<E> for Emitting<C, E, H> {
     #[inline]
     fn emit(&mut self, value: E) -> bool {
         self.sink.push(value);
@@ -778,7 +839,14 @@ impl<C, E> Emits<E> for Emitting<C, E> {
     }
 }
 
-impl<C: std::fmt::Debug, E> std::fmt::Debug for Emitting<C, E> {
+impl<'w, C, E, H: Shelves<'w>> Shelves<'w> for Emitting<C, E, H> {
+    #[inline(always)]
+    fn shelve(&mut self, text: String) -> Result<&'w str, String> {
+        self.shelf.shelve(text)
+    }
+}
+
+impl<C: std::fmt::Debug, E, H> std::fmt::Debug for Emitting<C, E, H> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Emitting")
             .field("cx", &self.cx)
@@ -836,6 +904,40 @@ impl<C: Ctx + ?Sized> Act<'_, C> {
         C: Emits<T>,
     {
         self.0.emit(value)
+    }
+}
+
+impl<C: Ctx + ?Sized> Act<'_, C> {
+    /// Keeps `text`, which the action made, beside the input its step
+    /// reads, and views it with the input's lifetime: an item built from
+    /// the view - emitted, or the rule's value - views it as it views the
+    /// input, and nothing is copied (ADR 30). Called as
+    /// `_state.shelve(text)`, by any action of a step.
+    ///
+    /// How long the text lives is how long the items may:
+    ///
+    /// * `parse_<rule>_reader_each_held`: beside the pool buffer the step
+    ///   reads, freed with it. An item kept with `hold.keep` keeps it with
+    ///   the one count it takes on that buffer - on this thread or, sent,
+    ///   on another;
+    /// * `parse_<rule>_reader_each`: for the turn, freed at the next read;
+    /// * `parse_<rule>_slice_each` and `parse_<rule>_str_each`: for the
+    ///   parse.
+    ///
+    /// A text is put once and never moved, so every view of it stays valid
+    /// while later ones are put. An attempt the stream parses again - with
+    /// more input, or to diagnose it - shelves again; what the first put
+    /// stays until the store is freed.
+    ///
+    /// Everywhere else the text comes back, `Err(text)`: in every parse but
+    /// an `_each` one - where an emit goes nowhere too - and in an action
+    /// between two steps, whose values view no window.
+    #[inline(always)]
+    pub fn shelve<'w>(&mut self, text: String) -> Result<&'w str, String>
+    where
+        C: Shelves<'w>,
+    {
+        self.0.shelve(text)
     }
 }
 

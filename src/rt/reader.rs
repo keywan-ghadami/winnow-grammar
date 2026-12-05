@@ -151,7 +151,8 @@ impl Buf {
 /// **What a `#[stream]` reader reads into** (`rt::stream::Stream`'s `B`):
 /// one buffer reused in place ([`Buf`], every entry but one), or a pool of
 /// buffers that the items of a held parse may keep ([`Pool`](super::Pool),
-/// `parse_<rule>_reader_each_held`). Positions are the stream's, less the
+/// `parse_<rule>_reader_each_held`); [`Shelved`] is `Buf` with a store for
+/// the text actions shelve (ADR 30). Positions are the stream's, less the
 /// offset of the first byte still kept; a buffer that drops bytes from the
 /// front says by how much ([`Buffer::reclaim`]), and the stream moves its
 /// positions back by as much.
@@ -167,8 +168,10 @@ pub trait Buffer {
     /// when the stream left it - all a step that began there saw.
     fn window(&self, start: usize, end: usize) -> (&[u8], bool);
     /// What a step is handed of the buffer its window is in, for the hold
-    /// of its items: nothing (`()`) where no item is kept, a
-    /// [`Shelf`](super::stream::Shelf) in a held parse.
+    /// of its items and the text its actions shelve: nothing (`()`) where
+    /// no item is kept and nothing shelved, a
+    /// [`Shelf`](super::stream::Shelf) in a held parse, the store of
+    /// [`Shelved`].
     type Shelf<'w>: Copy
     where
         Self: 'w;
@@ -270,6 +273,98 @@ impl Buffer for Buf {
 
     fn excerpt(&self, offset: usize) -> Option<crate::error::Excerpt> {
         Buf::excerpt(self, offset)
+    }
+}
+
+/// **[`Buf`] with a store for the text an action makes** (ADR 30): the
+/// buffer of `parse_<rule>_reader_each` and of the `_each` entries in
+/// memory, in a grammar whose actions `shelve` - the others keep [`Buf`],
+/// whose steps get nothing beside the window. A step gets the store as its
+/// shelf, with the window's lifetime; what was put there goes at the next
+/// read ([`Buffer::reclaim`]), where the stream drops what it no longer
+/// needs - items live one turn here, and nothing the stream keeps across a
+/// read views a window. An input all in memory reads once, so its texts
+/// live as long as the parse.
+#[derive(Default)]
+#[doc(hidden)]
+pub struct Shelved {
+    buf: Buf,
+    texts: super::pool::Texts,
+}
+
+impl Buffer for Shelved {
+    fn with(reading: &Reading) -> Self {
+        Shelved {
+            buf: Buf::with(reading),
+            texts: super::pool::Texts::default(),
+        }
+    }
+
+    #[inline(always)]
+    fn end(&self) -> usize {
+        self.buf.end()
+    }
+
+    #[inline(always)]
+    fn window(&self, start: usize, end: usize) -> (&[u8], bool) {
+        Buffer::window(&self.buf, start, end)
+    }
+
+    type Shelf<'w> = &'w super::pool::Texts;
+
+    #[inline(always)]
+    fn shelf(&self, _: usize) -> &super::pool::Texts {
+        &self.texts
+    }
+
+    #[inline(always)]
+    fn droppable(&mut self, k: usize, limit: usize) -> usize {
+        Buf::droppable(&mut self.buf, k, limit)
+    }
+
+    #[inline(always)]
+    fn reclaim(&mut self, keep: usize, block: usize) -> usize {
+        self.texts.clear();
+        Buffer::reclaim(&mut self.buf, keep, block)
+    }
+
+    #[inline(always)]
+    fn read_from(
+        &mut self,
+        reader: &mut impl Read,
+        n: usize,
+        keep: usize,
+        pos: usize,
+        visible: usize,
+    ) -> std::io::Result<usize> {
+        Buffer::read_from(&mut self.buf, reader, n, keep, pos, visible)
+    }
+
+    fn reserve(
+        &mut self,
+        n: usize,
+        keep: usize,
+        pos: usize,
+        visible: usize,
+    ) -> std::io::Result<()> {
+        Buffer::reserve(&mut self.buf, n, keep, pos, visible)
+    }
+
+    fn split_window(
+        &mut self,
+        start: usize,
+        end: usize,
+    ) -> (&[u8], &mut [u8], &super::pool::Texts) {
+        let (read, tail, ()) = Buffer::split_window(&mut self.buf, start, end);
+        (read, tail, &self.texts)
+    }
+
+    fn extend_read(&mut self, got: usize, asked: usize) {
+        Buffer::extend_read(&mut self.buf, got, asked);
+    }
+
+    fn excerpt(&self, offset: usize) -> Option<crate::error::Excerpt> {
+        Buffer::excerpt(&self.buf, offset)
     }
 }
 
