@@ -26,6 +26,7 @@ mod find;
 mod pool;
 mod reader;
 pub mod stream;
+mod sync;
 
 pub use find::{FindBytes, FindBytes2, FindBytes3};
 pub use pool::{HeldItem, Hold, Kept, Sent};

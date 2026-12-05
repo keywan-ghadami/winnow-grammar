@@ -138,6 +138,37 @@ jobs:
           MIRIFLAGS: -Zmiri-strict-provenance ${{ matrix.flags }}
         run: cargo miri test --lib -- rt::pool rt::reader
 
+  loom:
+    name: Loom (rt::pool)
+    runs-on: ubuntu-latest
+    # The pool's threads under the `loom` model checker: every interleaving,
+    # up to three preemptions, of a parsing thread that goes on or waits for
+    # a buffer and threads that read and drop sent items (ADR 29 *Checks*).
+    # Built with `--cfg loom`, the pool's `Arc`, atomics, `Mutex` and
+    # `Condvar` are `loom`'s (`src/rt/sync.rs`).
+    env:
+      RUSTFLAGS: --cfg loom
+      LOOM_MAX_PREEMPTIONS: 3
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          components: clippy
+
+      - name: Cache Cargo Registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: loom
+
+      - name: Linting (Clippy, --cfg loom)
+        run: cargo clippy --lib --profile test -- -D warnings
+
+      - name: Run the pool's model
+        run: cargo test --release --lib rt::pool::loom
+
   lint-preview:
     name: Lint preview (stable, non-blocking)
     runs-on: ubuntu-latest

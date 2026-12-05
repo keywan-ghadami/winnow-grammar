@@ -27,13 +27,13 @@
 //! it is freed when the buffer is, or reused in place.
 
 use super::reader::{count_lines, Buffer, Lines, Reading};
+use super::sync::{Arc, AtomicUsize, Condvar, Mutex, Ordering, Weak};
 use std::cell::UnsafeCell;
 use std::io::Read;
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::sync::PoisonError;
 
 /// **The type of a held parse's items, as a family over the lifetime of
 /// the input they view** - what lets a kept item outlive the turn it was
@@ -172,6 +172,9 @@ pub struct Kept<F: HeldItem + ?Sized> {
 impl<F: HeldItem + ?Sized> Kept<F> {
     /// The item, viewing its buffer for as long as it is borrowed.
     pub fn get(&self) -> &F::Of<'_> {
+        if let Some(buf) = &self.buf {
+            buf.viewed();
+        }
         F::shorten(&self.item)
     }
 
@@ -209,13 +212,16 @@ impl<F: HeldItem + ?Sized> Drop for Kept<F> {
 pub struct Sent<F: HeldItem + ?Sized> {
     /// Dropped before `buf`, whose bytes it views.
     item: ManuallyDrop<F::Of<'static>>,
-    #[expect(dead_code, reason = "held for its count on the buffer the item views")]
+    /// Held for its count on the buffer the item views.
     buf: Option<Arc<Shared>>,
 }
 
 impl<F: HeldItem + ?Sized> Sent<F> {
     /// The item, viewing its buffer for as long as it is borrowed.
     pub fn get(&self) -> &F::Of<'_> {
+        if let Some(buf) = &self.buf {
+            buf.viewed();
+        }
         F::shorten(&self.item)
     }
 }
@@ -296,6 +302,10 @@ impl<'w> crate::Shelves<'w> for Shelf<'w> {
 #[derive(Default)]
 pub struct Texts {
     held: UnsafeCell<Vec<String>>,
+    /// Under `loom`, the puts, the clearing and the drop as accesses the
+    /// model checks, on whatever thread they happen.
+    #[cfg(loom)]
+    access: ::loom::cell::UnsafeCell<()>,
 }
 
 impl Texts {
@@ -306,6 +316,8 @@ impl Texts {
         if text.is_empty() {
             return "";
         }
+        #[cfg(loom)]
+        let _put = self.access.get_mut();
         // SAFETY: `held` is reached through `&self` only here, and no
         // reference into the `Vec` itself outlives this call: what is handed
         // out views the heap bytes of a `String`, which do not move when the
@@ -326,6 +338,8 @@ impl Texts {
     /// Frees all that was put.
     #[inline]
     pub(crate) fn clear(&mut self) {
+        #[cfg(loom)]
+        self.access.with_mut(|_| ());
         let held = self.held.get_mut();
         if !held.is_empty() {
             held.clear();
@@ -336,6 +350,15 @@ impl Texts {
     #[cfg(test)]
     pub(crate) fn len(&mut self) -> usize {
         self.held.get_mut().len()
+    }
+}
+
+/// Under `loom` the texts' going is an access the model checks: on
+/// whatever thread drops the last count on a buffer, after every put.
+#[cfg(loom)]
+impl Drop for Texts {
+    fn drop(&mut self) {
+        self.access.with_mut(|_| ());
     }
 }
 
@@ -388,6 +411,10 @@ pub(crate) struct Shared {
     /// What the actions of the steps that read it shelved (ADR 30): freed
     /// with the last count, or where the stream reuses it in place.
     texts: Texts,
+    /// Under `loom`, what items read of the bytes and where they are written
+    /// over or go, as accesses the model checks ([`Shared::viewed`]).
+    #[cfg(loom)]
+    seen: ::loom::cell::UnsafeCell<()>,
 }
 
 // SAFETY: `Shared` owns its allocation like a `Box<[u8]>`. The stream
@@ -412,7 +439,26 @@ impl Shared {
             home,
             local: AtomicUsize::new(0),
             texts: Texts::default(),
+            #[cfg(loom)]
+            seen: ::loom::cell::UnsafeCell::new(()),
         }
+    }
+
+    /// An item reads the bytes it views. Nothing but under `loom`, whose
+    /// model checks that this happens before they are written over or go
+    /// ([`Shared::overwritten`]), on whatever thread.
+    #[inline(always)]
+    fn viewed(&self) {
+        #[cfg(loom)]
+        self.seen.with(|_| ());
+    }
+
+    /// What has been read into the buffer is written over, or the buffer
+    /// goes: only where no one else counts it. Nothing but under `loom`.
+    #[inline(always)]
+    fn overwritten(&self) {
+        #[cfg(loom)]
+        self.seen.with_mut(|_| ());
     }
 
     /// `by` more, or fewer, [`Kept`] items view it. On the parsing thread
@@ -475,6 +521,7 @@ fn fresh(rest: &[u8], cap: usize) -> Box<[u8]> {
 impl Drop for Shared {
     fn drop(&mut self) {
         if self.cap > 0 {
+            self.overwritten();
             let buf = self.take();
             self.home.give(buf);
         }
@@ -671,6 +718,7 @@ impl Pool {
             // No item holds it, and no step views it: what was shelved for
             // the steps that read it before goes (ADR 30).
             buf.texts.clear();
+            buf.overwritten();
             if cap == old_cap {
                 // SAFETY: no one else holds the buffer; both ranges lie
                 // within what has been read.
@@ -1476,5 +1524,181 @@ mod tests {
         assert_eq!(copied::take(), (3, 1));
         assert_eq!(pool.cur.buf.ptr, ptr);
         assert_eq!(pool.allocated, 1);
+    }
+}
+
+/// **The pool's threads under `loom`** (ADR 29 *Checks*): every
+/// interleaving, up to `LOOM_MAX_PREEMPTIONS`, of a parsing thread that
+/// goes on - into the buffer it read, in place, or another one, or waiting
+/// for one to come back - and threads that read a sent item's bytes and
+/// shelved text and drop it. Built with `--cfg loom` only:
+/// `RUSTFLAGS="--cfg loom" cargo test --release --lib rt::pool::loom`.
+#[cfg(all(test, loom))]
+mod loom {
+    use super::*;
+    use crate::Shelves;
+    use ::loom::thread;
+    use std::io::Cursor;
+
+    /// An item as a step keeps it: bytes of its window and a text its
+    /// action shelved beside them.
+    struct Item;
+
+    impl HeldItem for Item {
+        type Of<'a> = (&'a [u8], &'a str);
+        fn shorten<'s>(item: &'s Self::Of<'static>) -> &'s Self::Of<'s> {
+            item
+        }
+    }
+
+    /// The input: byte `i` is `i`, so a view says where it lies.
+    const INPUT: [u8; 64] = {
+        let mut b = [0; 64];
+        let mut i = 0;
+        while i < 64 {
+            b[i] = i as u8;
+            i += 1;
+        }
+        b
+    };
+
+    /// Reads of 8 bytes into buffers of 16; `buffers` lent to the items.
+    fn pool(buffers: usize) -> Pool {
+        Pool::with(&Reading::new(8, 64).with_buffers(buffers))
+    }
+
+    fn read(pool: &mut Pool, data: &mut Cursor<&[u8]>, at: usize) {
+        assert_eq!(pool.read_from(data, 8, at, at, at).unwrap(), 8);
+    }
+
+    /// Bytes `start..end` kept with `text` shelved beside them, as a step's
+    /// `each` keeps its item.
+    fn keep(pool: &Pool, start: usize, end: usize, text: &str) -> Kept<Item> {
+        let mut shelf = pool.shelf(start);
+        let text = shelf.shelve(text.to_string()).unwrap();
+        let (bytes, _) = pool.window(start, end);
+        Hold::<Item>::new(shelf).keep((&bytes[..end - start], text))
+    }
+
+    fn check(item: &(&[u8], &str), start: u8, text: &str) {
+        let want: Vec<u8> = (start..start + item.0.len() as u8).collect();
+        assert_eq!(item.0, &want[..]);
+        assert_eq!(item.1, text);
+    }
+
+    /// Every buffer made is the stream's or home, once: none lost, none
+    /// given back twice.
+    fn all_home_once(pool: &Pool) {
+        let free = pool.home.free.lock().unwrap();
+        assert_eq!(
+            free.len() + 1,
+            pool.allocated,
+            "the stream's one, the rest home"
+        );
+        let mut ptrs: Vec<*const u8> = free.iter().map(|b| b.as_ptr()).collect();
+        ptrs.push(pool.cur.buf.ptr.as_ptr());
+        ptrs.sort();
+        ptrs.dedup();
+        assert_eq!(ptrs.len(), pool.allocated, "a buffer home twice");
+    }
+
+    /// An item kept with a shelved text and sent to another thread, which
+    /// reads both and drops them, while a later step shelves beside the
+    /// same buffer and the stream goes on: in the same
+    /// buffer, in place, where the item is gone - its texts cleared - else
+    /// in another; then, with the buffer it went on in held on this thread,
+    /// once more: in a new buffer, or the first one when it comes back,
+    /// waited for.
+    #[test]
+    fn a_sent_item_goes_while_the_stream_goes_on_or_waits() {
+        ::loom::model(|| {
+            let mut data = Cursor::new(&INPUT[..]);
+            let mut pool = pool(1);
+            read(&mut pool, &mut data, 0);
+            read(&mut pool, &mut data, 8);
+            let sent = keep(&pool, 2, 6, "sent").send();
+            let other = thread::spawn(move || {
+                check(sent.get(), 2, "sent");
+                drop(sent);
+            });
+            // A later step of the same buffer shelves too: the other thread,
+            // if its drop is the buffer's last count, frees this text.
+            let mut shelf = pool.shelf(8);
+            assert_eq!(shelf.shelve(String::from("later")).unwrap(), "later");
+            read(&mut pool, &mut data, 16);
+            read(&mut pool, &mut data, 24);
+            let kept = keep(&pool, 16, 24, "kept");
+            read(&mut pool, &mut data, 32);
+            check(kept.get(), 16, "kept");
+            other.join().unwrap();
+            drop(kept);
+            assert_eq!(pool.allocated, 2);
+            all_home_once(&pool);
+        });
+    }
+
+    /// Two items of one buffer sent to two threads, dropped in either
+    /// order, while the stream goes on: the buffer is reused in place where
+    /// both are gone, else comes home with the last of them - once.
+    #[test]
+    fn two_items_of_one_buffer_on_two_threads() {
+        ::loom::model(|| {
+            let mut data = Cursor::new(&INPUT[..]);
+            let mut pool = pool(1);
+            read(&mut pool, &mut data, 0);
+            read(&mut pool, &mut data, 8);
+            let first = pool.cur.buf.ptr.as_ptr().cast_const();
+            let threads: Vec<_> = [(0, "a"), (8, "b")]
+                .into_iter()
+                .map(|(at, text)| {
+                    let sent = keep(&pool, at, at + 4, text).send();
+                    thread::spawn(move || {
+                        check(sent.get(), at as u8, text);
+                        drop(sent);
+                    })
+                })
+                .collect();
+            read(&mut pool, &mut data, 16);
+            read(&mut pool, &mut data, 24);
+            for t in threads {
+                t.join().unwrap();
+            }
+            all_home_once(&pool);
+            if pool.allocated == 2 {
+                assert_eq!(pool.home.free.lock().unwrap()[0].as_ptr(), first);
+            }
+        });
+    }
+
+    /// An item kept for good on the parsing thread beside one sent: the
+    /// stream, all its buffers lent, waits for the sent one's buffer - it
+    /// can come back, though the kept one's cannot - and never fails
+    /// for it.
+    #[test]
+    fn the_stream_waits_for_a_sent_item_beside_a_kept_one() {
+        ::loom::model(|| {
+            let mut data = Cursor::new(&INPUT[..]);
+            let mut pool = pool(2);
+            read(&mut pool, &mut data, 0);
+            read(&mut pool, &mut data, 8);
+            let kept = keep(&pool, 0, 8, "kept");
+            read(&mut pool, &mut data, 16);
+            read(&mut pool, &mut data, 24);
+            let sent = keep(&pool, 16, 24, "sent").send();
+            let other = thread::spawn(move || {
+                check(sent.get(), 16, "sent");
+                drop(sent);
+            });
+            read(&mut pool, &mut data, 32);
+            read(&mut pool, &mut data, 40);
+            let last = keep(&pool, 32, 40, "last");
+            read(&mut pool, &mut data, 48);
+            check(kept.get(), 0, "kept");
+            check(last.get(), 32, "last");
+            other.join().unwrap();
+            drop((kept, last));
+            assert_eq!(pool.allocated, 3);
+            all_home_once(&pool);
+        });
     }
 }
