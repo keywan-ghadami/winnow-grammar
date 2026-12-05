@@ -1893,4 +1893,18 @@ term -> i32 = i:i32 -> { i }
 ```
 
 ### Shadowing Detection
-The compiler checks for unreachable alternatives (e.g., if a prefix shadows a longer rule) and emits warnings or errors.
+The compiler rejects an alternative that can never match because an earlier
+one always matches first: two identical alternatives, or an earlier one that
+is a prefix of a later one (`"a" | "a" "b"`).
+
+An action can fail by returning an error; the parser then backtracks and
+tries the next alternative, just as when the pattern fails:
+
+```rust
+pub small -> &'a str =
+    d:digit1 -> { if d.len() > 1 { return Err(/* backtrack */); } "one digit" }
+  | _d:digit1 -> { "several digits" }
+```
+
+So an alternative whose action contains `return` or `?` is not checked: the
+alternatives after it can still be reached.
