@@ -1750,7 +1750,7 @@ impl<'a> Codegen<'a> {
             ModelPattern::Lit { lit, .. } => self.lit_parser(lit),
             ModelPattern::Group { alts, .. } => self.group_parser(alts, is_lexical, is_discarded),
             ModelPattern::Optional(inner, _) => {
-                let p = self.generate_parser_expr(inner, is_lexical, false);
+                let p = self.generate_parser_expr(inner, is_lexical, is_discarded);
                 quote_spanned! {span=> ::winnow_grammar::rt::opt_recording(#p) }
             }
             ModelPattern::Repeat(inner, _span) => {
@@ -1787,8 +1787,9 @@ impl<'a> Codegen<'a> {
                     ::winnow_grammar::rt::lookahead(::winnow::combinator::peek(#p))
                 }
             }
+            // What `not` matched is never read: its alternatives may differ.
             ModelPattern::Not(inner, _) => {
-                let p = self.generate_parser_expr(inner, is_lexical, false);
+                let p = self.generate_parser_expr(inner, is_lexical, true);
                 quote_spanned! {span=>
                     ::winnow_grammar::rt::lookahead(::winnow::combinator::not(#p))
                 }
