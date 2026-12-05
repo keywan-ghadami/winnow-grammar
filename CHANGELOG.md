@@ -277,6 +277,12 @@
 
 ### Fixed
 
+- **Shadowing check rejected valid grammars.** If an action returns an
+  error, the parser backtracks and tries the next alternative, but the check
+  reported that alternative as dead code ("Alternative 1 and 2 are
+  identical"). It now skips an alternative whose action contains `return` or
+  `?`.
+
 - **An emit is a push, not a box.** The sink of `parse_<rule>_reader_each` /
   `_slice_each` held each emitted item as a `Box<dyn Any + Send>` and
   downcast it again for `each`; it now holds a `Vec` of the item type behind

@@ -349,7 +349,8 @@ grammar.
 `winnow-grammar` provides compile-time checks to ensure your grammar is sound. It detects:
 - **Indirect left recursion**: cycles like `A -> B -> A`. (Direct left recursion,
   `expr = expr "+" term`, is supported.)
-- **Unreachable alternatives**: an alternative that an earlier one shadows.
+- **Unreachable alternatives**: an alternative that an earlier one shadows
+  (unless the earlier one's action can fail, see `SYNTAX.md`).
 - **Whitespace cycles**: a rule used by `WS` that would itself skip whitespace.
 - **Misused declarations**: `state`, `interner`, `input`, `#[stream]`,
   `#[frame]` and `fold` arguments in places they cannot work.

@@ -904,6 +904,11 @@ fn compute_first_sets_and_errors(
     // 2. Generate Shadowing Errors (Exact Duplicate and Prefix Shadowing)
     for rule in &grammar.rules {
         for (i, v1) in rule.variants.iter().enumerate() {
+            // If an action returns an error, the parser backtracks to the
+            // next alternative, so this one cannot shadow anything.
+            if action_may_fail(&v1.action) {
+                continue;
+            }
             // Check against subsequent variants
             for (j, v2) in rule.variants.iter().enumerate().skip(i + 1) {
                 // Determine span for error reporting
@@ -943,6 +948,18 @@ fn compute_first_sets_and_errors(
     }
 
     (first_sets, errors)
+}
+
+/// Whether an action can fail: it contains `return` or `?` anywhere.
+/// Conservative - at worst a dead alternative goes unreported, but a
+/// working grammar is never rejected.
+fn action_may_fail(action: &TokenStream) -> bool {
+    action.clone().into_iter().any(|token| match token {
+        proc_macro2::TokenTree::Ident(word) => word == "return",
+        proc_macro2::TokenTree::Punct(mark) => mark.as_char() == '?',
+        proc_macro2::TokenTree::Group(inner) => action_may_fail(&inner.stream()),
+        proc_macro2::TokenTree::Literal(_) => false,
+    })
 }
 
 fn collect_first_from_sequence(
