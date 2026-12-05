@@ -7,6 +7,11 @@ resolver = "2"
 too_many_lines = "warn"
 excessive_nesting = "warn"
 
+[workspace.lints.rust]
+# `--cfg loom`: the pool's threads under the `loom` model checker
+# (`src/rt/sync.rs`, ADR 29 *Checks*).
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+
 [package]
 name = "winnow-grammar"
 version = "0.2.0"
@@ -67,6 +72,12 @@ ahash = { version = "0.8.12", optional = true, default-features = false }
 [dev-dependencies]
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 trybuild = "1.0.116"
+
+# The pool's model under every interleaving of its threads, up to a bound:
+# `RUSTFLAGS="--cfg loom" cargo test --release --lib rt::pool::loom`
+# (ADR 29 *Checks*). Only in that build.
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
 
 [[bench]]
 name = "interning"

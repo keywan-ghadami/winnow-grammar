@@ -3,7 +3,7 @@
 **Status:** Accepted, implemented. **Date:** 2026-12-01.
 **Tests:** `tests/stream_held_test.rs`; the unit tests of `src/rt/pool.rs`
 (copies counted, the wait, the stream's own buffers, reuse in place; they
-pass Miri).
+run under Miri and ThreadSanitizer) and its `loom` model (*Checks*).
 **Raised by:** a caller of `parse_<rule>_reader_each` that hands items to
 another thread, or keeps some of them after `each` returns, has to copy
 what they view: the item borrows the reader's buffer for its turn only
@@ -178,9 +178,14 @@ an item lives is in its type: a `Kept` stays on the parsing thread
 go anywhere. Each buffer counts the `Kept` items that view it (`local`, an
 atomic only for `Sync`: written by the parsing thread alone, with a load
 and a store), and the pool remembers, as `Weak`, the buffers it let go
-while items held them. When it would wait, it first looks whether any of
-those is still held and by no `Kept`: one that can come back. If none
-can, it fails with an I/O error that names `Reading::buffers` and
+while items held them. When it would wait, it counts rather than looks.
+Every buffer the pool made is the stream's, home, held by items, or on its
+way home: its last item is gone but it is not back yet. Only one held by a
+`Kept` cannot come back. A buffer on its way home no longer upgrades, so a
+pool that looked for one that can come back would miss it, and would fail
+where the buffer arrives a moment later (found by the Loom model,
+*Checks*). So it fails only where every buffer besides the stream's is held
+by a `Kept`, with an I/O error that names `Reading::buffers` and
 `Kept::send` - the parse fails at the read, as for any read error. The
 verdict cannot turn wrong while it waits: only the parsing thread makes a
 buffer local, and a buffer that could come back stays one until it does,
@@ -194,6 +199,47 @@ other buffer holds, and items that began within
 never fails (`rt::pool` tests `items_kept_within_the_bound_never_fail`,
 `items_kept_past_the_bound_fail_rather_than_wait`). A caller that keeps
 everything sets `buffers` as high as it needs.
+
+## Checks
+
+The pool is the crate's unsafe code shared across threads; CI checks it
+four ways besides its tests (`.github/workflows/ci.yaml`):
+
+* **Miri, under both aliasing models** (job *Miri*, a matrix): the unit
+  tests of `rt::pool` and of `rt::reader` (`Shelved`, the store of
+  `_reader_each`) under Stacked Borrows and under Tree Borrows, with
+  `-Zmiri-strict-provenance`. Miri sees every access to the buffers' raw
+  bytes and to the texts, on whichever thread, and reports undefined
+  behaviour and data races in the interleavings it happens to run. The
+  tests shrink under `cfg(miri)`.
+* **Loom** (job *Loom*): the protocol between the parsing thread and the
+  threads that hold sent items, under every interleaving up to three
+  preemptions (`LOOM_MAX_PREEMPTIONS=3`), and every result a weak memory
+  ordering allows. Built with `--cfg loom`, the pool's `Arc`, atomics,
+  `Mutex` and `Condvar` are `loom`'s, through `src/rt/sync.rs`; a build
+  without the flag compiles to what it did, instruction for instruction
+  (`scripts/compare-perf.sh`). `loom` 0.7 has no `Weak`, which the pool
+  keeps of the buffers it let go, so `Arc` and `Weak` there are `std`'s
+  counting on `loom`'s atomics, with `std`'s orderings. What `loom` cannot
+  see by itself - raw bytes, the texts behind std's `UnsafeCell` - is
+  marked with `loom` cells beside it: an item's reads of its buffer, the
+  buffer's being written over or freed (`Shared::viewed`,
+  `Shared::overwritten`), and a buffer's texts put, cleared and dropped
+  (`Texts::access`) are accesses the model checks; outside `loom` they
+  are nothing. The
+  model (`rt::pool::loom`): an item kept with a shelved text and sent to
+  another thread while the stream reuses the buffer in place or goes on in
+  another; two items of one buffer on two threads, dropped in either
+  order, the buffer home once; an item kept for good beside a sent one,
+  the stream waiting for the sent one's buffer.
+  `RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=3 cargo test --release --lib rt::pool::loom`.
+* **ThreadSanitizer** (job *ThreadSanitizer*): `tests/stream_held_test.rs`,
+  `tests/stream_shelve_test.rs` and the unit tests of `rt::pool`, built
+  with `-Zsanitizer=thread` over a std built with it (`-Zbuild-std`): the
+  races of real threads on real hardware, where Miri runs one
+  interleaving.
+* The nightly of Miri and ThreadSanitizer is pinned (`NIGHTLY` in the
+  workflow) for the reason the stable toolchain is.
 
 ## Considered and not done
 
