@@ -28,12 +28,12 @@ mod reader;
 pub mod stream;
 
 pub use find::{FindBytes, FindBytes2, FindBytes3};
-#[doc(hidden)]
-pub use pool::Pool;
 pub use pool::{HeldItem, Hold, Kept, Sent};
+#[doc(hidden)]
+pub use pool::{Pool, Texts};
 pub use reader::{fold_reader, text_block, Reading};
 #[doc(hidden)]
-pub use reader::{Buf, Buffer};
+pub use reader::{Buf, Buffer, Shelved};
 pub use stream::{edge, edge_quoted, edge_reach, span_at, touch};
 
 /// What a grammar reads: `&'a str` ([`ParseInput`](crate::ParseInput)) or, with `input bytes;`,

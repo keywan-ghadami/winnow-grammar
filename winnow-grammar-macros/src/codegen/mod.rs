@@ -106,6 +106,10 @@ pub struct Codegen<'a> {
     /// `parse_<rule>_reader_each_held` is generated: its steps hand `each` a
     /// `Hold` beside every item (ADR 29).
     pub held_body: std::cell::Cell<bool>,
+    /// Set, with `each_body`, while the body of an `_each` entry of a
+    /// stream that shelves is generated (ADR 30): its steps hand their
+    /// shelf to the context their actions shelve through.
+    pub shelf_body: std::cell::Cell<bool>,
     /// The rule whose code is being generated, for the items its context
     /// takes ([`Self::emits_bound`]): set by `generate_rule`, and to `WS`
     /// for the grammar's whitespace parser.
@@ -113,6 +117,11 @@ pub struct Codegen<'a> {
     /// Per rule, the item types of the `#[stream(each)]` rules that reach
     /// it, where it reaches an action that emits (ADR 28); worked out once.
     pub emit_bounds: std::cell::OnceCell<HashMap<String, Vec<syn::Type>>>,
+    /// The rules that reach an action naming `shelve`, themselves
+    /// included (ADR 30): their context is bound by `Shelves<'a>`, and a
+    /// stream whose root is among them shelves on its steps' shelves.
+    /// Worked out once; empty in a grammar without a `#[stream]` rule.
+    pub shelve_rules: std::cell::OnceCell<std::collections::HashSet<String>>,
     /// Whether every rule's parser is generated twice (ADR 27 §3, *Per-mode
     /// copies*): untracked for the plain entry points, and tracked under
     /// `__edge_…` names for the stream readers and everything they reach.
@@ -253,7 +262,9 @@ impl Codegen<'_> {
     pub fn ctx_param(&self, bound: &TokenStream) -> TokenStream {
         if self.dual {
             let emits = self.emits_bound();
-            quote! { __WgC: ::winnow_grammar::Ctx<State: ::std::fmt::Debug + Clone #bound> #emits }
+            let rule = self.current_rule.borrow().clone();
+            let shelves = self.shelves_bound(&rule);
+            quote! { __WgC: ::winnow_grammar::Ctx<State: ::std::fmt::Debug + Clone #bound> #emits #shelves }
         } else {
             quote! { __WgS: ::std::fmt::Debug + Clone #bound }
         }
@@ -276,7 +287,7 @@ impl Codegen<'_> {
                 .grammar
                 .rules
                 .iter()
-                .filter(|r| r.variants.iter().any(|v| names_emit(&v.action)))
+                .filter(|r| r.variants.iter().any(|v| names(&v.action, "emit")))
                 .map(|r| r.name.to_string())
                 .collect();
             if emitting.is_empty() {
@@ -331,20 +342,74 @@ impl Codegen<'_> {
     }
 
     /// The bound of a step function of a stream's path: the path's items,
-    /// where it is an `each` rule's and an emit lies below it.
+    /// where it is an `each` rule's and an emit lies below it, and
+    /// `Shelves<'a>` where a `shelve` does.
     pub fn path_emits_bound(&self, path: &StreamPath) -> TokenStream {
         let root = &path.levels[0].rule;
         let items = self.rule_emit_items(root);
-        quote! { #(+ ::winnow_grammar::Emits<#items>)* }
+        let shelves = self.shelves_bound(root);
+        quote! { #(+ ::winnow_grammar::Emits<#items>)* #shelves }
+    }
+
+    /// The rules that reach an action naming `shelve`, themselves included
+    /// (ADR 30). Empty in a grammar without a `#[stream]` rule, whose
+    /// `_state` is the `ParseContext` itself and keeps nothing.
+    fn shelve_rules(&self) -> &std::collections::HashSet<String> {
+        self.shelve_rules.get_or_init(|| {
+            use winnow_grammar_model::frame::reached_rules;
+            if !self.dual {
+                return std::collections::HashSet::new();
+            }
+            let shelving: std::collections::HashSet<String> = self
+                .grammar
+                .rules
+                .iter()
+                .filter(|r| r.variants.iter().any(|v| names(&v.action, "shelve")))
+                .map(|r| r.name.to_string())
+                .collect();
+            if shelving.is_empty() {
+                return shelving;
+            }
+            self.grammar
+                .rules
+                .iter()
+                .map(|r| r.name.to_string())
+                .chain(std::iter::once("WS".to_string()))
+                .filter(|rule| {
+                    shelving.contains(rule)
+                        || reached_rules(self.grammar, [rule.as_str()])
+                            .iter()
+                            .any(|r| shelving.contains(r))
+                })
+                .collect()
+        })
+    }
+
+    /// Whether `rule` reaches an action that shelves (ADR 30): its context
+    /// is bound by `Shelves<'a>`, and a stream rooted in it hands its
+    /// steps' actions the shelf.
+    pub fn shelves(&self, rule: &str) -> bool {
+        self.shelve_rules().contains(rule)
+    }
+
+    /// `+ Shelves<'a>` where `rule` reaches an action that shelves; nothing
+    /// otherwise.
+    pub fn shelves_bound(&self, rule: &str) -> TokenStream {
+        if self.shelves(rule) {
+            quote! { + ::winnow_grammar::Shelves<'a> }
+        } else {
+            quote! {}
+        }
     }
 
     /// The statement that binds an action's `_state`: where the rule's
-    /// context takes items from an emit, an `Act` over the input's context,
-    /// whose `emit` reaches the step's typed sink (ADR 28); otherwise the
+    /// context takes items from an emit, or the rule shelves, an `Act` over
+    /// the input's context, whose `emit` reaches the step's typed sink
+    /// (ADR 28) and whose `shelve` the step's shelf (ADR 30); otherwise the
     /// `&mut ParseContext` itself.
     pub fn state_binding(&self, input: &TokenStream) -> TokenStream {
         let rule = self.current_rule.borrow().clone();
-        if self.rule_emit_items(&rule).is_empty() {
+        if self.rule_emit_items(&rule).is_empty() && !self.shelves(&rule) {
             quote! { let _state = ::winnow_grammar::Ctx::cx_mut(&mut #input.state); }
         } else {
             quote! { let _state = &mut ::winnow_grammar::Act(&mut #input.state); }
@@ -398,8 +463,10 @@ impl<'a> Codegen<'a> {
             plain_items: std::cell::Cell::new(false),
             each_body: std::cell::Cell::new(false),
             held_body: std::cell::Cell::new(false),
+            shelf_body: std::cell::Cell::new(false),
             current_rule: RefCell::new(String::new()),
             emit_bounds: std::cell::OnceCell::new(),
+            shelve_rules: std::cell::OnceCell::new(),
             dual,
             tracked_rules,
             edge_k: edge::lookahead(grammar),
@@ -587,12 +654,13 @@ impl<'a> Codegen<'a> {
     }
 }
 
-/// Whether an action's tokens name `emit`, at any depth: the rule may emit
-/// (ADR 28). A word in a string literal is a literal, not a name.
-fn names_emit(action: &TokenStream) -> bool {
+/// Whether an action's tokens name `word`, at any depth: `emit`, the rule
+/// may emit (ADR 28); `shelve`, it may shelve (ADR 30). A word in a string
+/// literal is a literal, not a name.
+fn names(action: &TokenStream, word: &str) -> bool {
     action.clone().into_iter().any(|t| match t {
-        proc_macro2::TokenTree::Ident(i) => i == "emit",
-        proc_macro2::TokenTree::Group(g) => names_emit(&g.stream()),
+        proc_macro2::TokenTree::Ident(i) => i == word,
+        proc_macro2::TokenTree::Group(g) => names(&g.stream(), word),
         _ => false,
     })
 }

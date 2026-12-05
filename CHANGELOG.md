@@ -5,6 +5,27 @@
 
 ### Added
 
+- **`_state.shelve(text)`: items that view text an action made (ADR 30).**
+  An action of a step of an `_each` entry keeps text of its own - a value
+  with its escapes decoded - beside the input the step reads, and gets back
+  a view with the input's lifetime: an item it emits or returns views that
+  text as it views the input, several items the same text, with no copy.
+  In `_reader_each_held` the text lies beside the pool buffer the step
+  reads and goes with it, so a `Kept` or `Sent` item keeps it with the
+  count it takes on the buffer anyway; in `_reader_each` it goes at the
+  next read; in `_slice_each` and `_str_each` it lives for the parse. A
+  text is never moved once kept. Every other parse - `parse_<rule>` in
+  memory, whose items may outlive it, and the entries without `each` - and
+  an action between two steps get the text back, `Err(text)`, where an emit
+  goes nowhere too. `Act::shelve`, `ParseContext::shelve` and the trait
+  `Shelves`; a rule whose action names `shelve` binds `_state` as `Act`,
+  and the rules that reach it are bound `__WgC: Shelves<'a>`. A grammar
+  that does not shelve generates the code it did. Callgrind (`examples/shelve_profile.rs`,
+  ADR 30): 1375 instructions a row in `_reader_each` with the item a view
+  of the shelved text, against 1391 with the item the decoded `String`;
+  the existing profiles count the same, the held ones within 0.011 % (the
+  store of each pool buffer, made once per buffer).
+
 - **An emitted item views its input (ADR 28, revised).** The emit sink is
   typed by the items of `each` with their lifetimes: an action's
   `_state.emit(item)` may hand over an item that borrows the input

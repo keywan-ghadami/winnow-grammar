@@ -1461,6 +1461,55 @@ keeping on the parse's thread only items that began within
 `(buffers - 1) * block / 2` bytes before the item just shown never fails.
 `docs/adr/adr29-held-items.md` is the record.
 
+### Text an action makes: `shelve`
+
+An item views the input. An action that makes text of its own - a value
+with its escapes decoded, a name put together - and wants an item to view
+*that* hands it to the stream with `_state.shelve(text)`: the text is kept
+beside the input the step reads, and what comes back is a view of it with
+the input's lifetime. An item built from it - emitted, or the rule's value
+- views it as it views the input, several items the same text, and nothing
+is copied:
+
+```rust,ignore
+grammar! {
+    grammar Tags {
+        #[stream(each)]
+        pub doc -> usize = n:fold(tag, || 0usize, |n: usize, _t: &str| n + 1) eof -> { n }
+        tag -> &'a str = k:raw_ident "=" v:until(";") ";" -> {
+            match _state.shelve(percent_decode(v)) {
+                Ok(text) => {
+                    for word in text.split(' ') {
+                        _state.emit(word);      // views the decoded text
+                    }
+                    text
+                }
+                Err(_) => k,                    // not an `_each` parse
+            }
+        }
+    }
+}
+```
+
+The text lives as long as the items that may view it:
+
+* `parse_<rule>_reader_each_held`: beside the buffer the step reads, and
+  freed with it. An item kept with `hold.keep` - on this thread or sent to
+  another - keeps the text with the count it takes on that buffer anyway;
+  there is no count of its own;
+* `parse_<rule>_reader_each`: for the turn - it goes at the next read;
+* `parse_<rule>_slice_each`, `parse_<rule>_str_each`: for the parse.
+
+Every other parse gives the text back, `Err(text)`: `parse_<rule>` in
+memory, whose items may outlive the call, and the entries without `each`,
+where an emit goes nowhere either. So does an action between two steps (the
+stream rule's own, a rule of its path), whose values view no input. A text
+is never moved once it is kept, so its views stay valid while more is
+kept; a step the stream parses again shelves again, and what the first
+attempt kept goes with the rest. A grammar whose actions do not name
+`shelve` generates the code it did. `tests/stream_shelve_test.rs` checks
+this; `docs/adr/adr30-shelved-text.md` is the record.
+
 ### A broken record: `recover` in the item
 
 A stream of many records should usually go on past a broken one. That is
