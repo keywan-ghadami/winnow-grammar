@@ -3,7 +3,9 @@
 **Status:** Accepted, implemented. **Date:** 2026-12-05.
 **Tests:** `tests/stream_shelve_test.rs`; the unit tests of `src/rt/pool.rs`
 (`texts_stay_where_they_were_put`, `shelved_text_lives_as_long_as_its_buffer`,
-`kept_and_sent_items_view_shelved_text`; they pass Miri).
+`kept_and_sent_items_view_shelved_text`) and of `src/rt/reader.rs`
+(`Shelved`), under Miri with both aliasing models; the pool's also under
+ThreadSanitizer, and its `loom` model (ADR 29 *Checks*).
 **Raised by:** a grammar whose action makes text of its own - a tag with its
 escapes decoded - and emits items that view it: a slice of it, or several
 items the same text. The action's `String` dies when the action returns, and

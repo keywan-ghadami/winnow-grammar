@@ -198,6 +198,17 @@
   its first version, a discard per item, fails at +14.4 % / +6.0 %.
   `docs/performance.md`, *Two builds*.
 
+- **The pool's unsafe code is checked three ways in CI** (ADR 29 *Checks*):
+  Miri runs the tests of `rt::pool` and now of `rt::reader` (`Shelved`, new
+  unit tests) under Tree Borrows as well as Stacked Borrows; a `loom` model
+  of the pool (`--cfg loom`, its `Arc`, atomics, `Mutex` and `Condvar` from
+  `loom` through `src/rt/sync.rs`, its bytes and texts marked with `loom`
+  cells) runs every
+  interleaving of a parsing thread and threads that drop sent items, up to
+  three preemptions; ThreadSanitizer runs the held and shelve tests over a
+  std built with it. Miri and ThreadSanitizer run on a pinned nightly. A
+  build without `--cfg loom` compiles to what it did.
+
 ### Breaking Changes
 
 - **A stream keeps at most 256 bytes of a line for an error's excerpt**,
