@@ -140,6 +140,7 @@ only those counts are the ones CI checks.
 | `span_profile` | spans bound with `@`, in memory, in a grammar without and with a `#[stream]` rule (whose spans add `origin`) |
 | `held_profile` | `parse_<rule>_str_each` and `parse_<rule>_reader_each` next to `parse_<rule>_reader_each_held` (ADR 29) - no item kept, every item kept, one kept for good, all kept to the end - over rows with and without newlines, in blocks of 4 KiB |
 | `alt_profile` | alternatives that fail at their first byte, for twelve values in thirteen, in rules that yield 120 bytes and call each other through a list - what a rule that does not apply costs, in a grammar without and with a `#[stream]` rule (#52) |
+| `shelve_profile` | an action that decodes text of its own: the item the decoded `String` (`owned`), or a view of it shelved beside the input (ADR 30) under `_reader_each`, `_str_each` and `_reader_each_held`, kept or not |
 
 `scripts/profile-cut.sh` and `scripts/profile-stream.sh` turn the counts of
 one revision into instructions per item, the tables of the ADRs. A new

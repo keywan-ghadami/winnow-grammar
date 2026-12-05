@@ -88,6 +88,15 @@ grammar! {
     }
 }
 
+grammar! {
+    grammar Plain {
+        // No stream: `_state` is the context itself, which keeps nothing.
+        pub entry -> (&'a str, bool) = k:raw_ident ";" -> {
+            (k, _state.shelve(k.to_uppercase()).is_err())
+        }
+    }
+}
+
 /// At most `step` bytes a read.
 struct Trickle<'d>(&'d [u8], usize);
 
@@ -355,4 +364,17 @@ fn other_entries_get_the_text_back() {
         state: ctx(Diagnose::Off),
     };
     assert_eq!(Tags::parse_entry().parse_next(&mut i).unwrap(), "k1");
+}
+
+/// A grammar without a stream: the context itself gives the text back.
+#[test]
+fn a_grammar_without_a_stream_gets_the_text_back() {
+    let mut i = ParseInput {
+        input: LocatingSlice::new("abc;"),
+        state: ctx(Diagnose::Off),
+    };
+    assert_eq!(
+        Plain::parse_entry().parse_next(&mut i).unwrap(),
+        ("abc", true)
+    );
 }
