@@ -309,6 +309,14 @@
 
 ### Fixed
 
+- **`_reader_each_held` no longer fails while a buffer is on its way home
+  (ADR 29 §4, #56).** The pool decided whether to wait or fail by looking
+  for a buffer that can come back; one whose last item another thread had
+  just dropped no longer upgraded and was missed, so the parse failed
+  although the buffer arrived a moment later. It now counts: it fails only
+  where every buffer besides the stream's is held by a `Kept`. Found by the
+  Loom model of the pool.
+
 - **Shadowing check rejected valid grammars.** If an action returns an
   error, the parser backtracks and tries the next alternative, but the check
   reported that alternative as dead code ("Alternative 1 and 2 are

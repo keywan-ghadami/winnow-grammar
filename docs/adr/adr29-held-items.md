@@ -178,9 +178,14 @@ an item lives is in its type: a `Kept` stays on the parsing thread
 go anywhere. Each buffer counts the `Kept` items that view it (`local`, an
 atomic only for `Sync`: written by the parsing thread alone, with a load
 and a store), and the pool remembers, as `Weak`, the buffers it let go
-while items held them. When it would wait, it first looks whether any of
-those is still held and by no `Kept`: one that can come back. If none
-can, it fails with an I/O error that names `Reading::buffers` and
+while items held them. When it would wait, it counts rather than looks.
+Every buffer the pool made is the stream's, home, held by items, or on its
+way home: its last item is gone but it is not back yet. Only one held by a
+`Kept` cannot come back. A buffer on its way home no longer upgrades, so a
+pool that looked for one that can come back would miss it, and would fail
+where the buffer arrives a moment later (found by the Loom model,
+*Checks*). So it fails only where every buffer besides the stream's is held
+by a `Kept`, with an I/O error that names `Reading::buffers` and
 `Kept::send` - the parse fails at the read, as for any read error. The
 verdict cannot turn wrong while it waits: only the parsing thread makes a
 buffer local, and a buffer that could come back stays one until it does,

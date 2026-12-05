@@ -653,16 +653,20 @@ impl Pool {
     }
 
     /// No buffer can come back while the parsing thread waits: each one the
-    /// stream let go that is still held is held by a [`Kept`] there.
+    /// pool made besides the stream's is held by a [`Kept`] there (ADR 29
+    /// §4). Counted, not looked for: a buffer whose last item another thread
+    /// just dropped no longer upgrades, yet is on its way home.
     fn stuck(&mut self) -> bool {
         self.out.retain(|b| b.strong_count() > 0);
-        // An upgraded buffer may be the last count once another thread
-        // drops its item, and go home here: `free` is not locked.
-        !self
+        // Only this thread makes a buffer local, so this count holds while
+        // it waits; an upgraded buffer may still go home meanwhile.
+        let kept = self
             .out
             .iter()
             .filter_map(Weak::upgrade)
-            .any(|b| b.local.load(Ordering::Relaxed) == 0)
+            .filter(|b| b.local.load(Ordering::Relaxed) > 0)
+            .count();
+        self.allocated - 1 - self.behind.len() == kept
     }
 
     /// Room for a read of `n` bytes in the buffer read into: what room is
