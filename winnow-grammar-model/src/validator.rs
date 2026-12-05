@@ -744,6 +744,36 @@ mod tests {
     }
 
     #[test]
+    fn an_alternative_whose_action_may_fail_shadows_nothing() {
+        // If the first action fails, the parser tries the second `"a"`.
+        let input = quote! {
+            grammar test {
+                main
+                    = "a" -> { if refused() { return Err(nope()); } 1 }
+                    | "a" -> { 2 }
+            }
+        };
+        let model = parse_model(input);
+        validate::<TestBackend>(&model).unwrap();
+    }
+
+    #[test]
+    fn an_action_that_cannot_fail_still_shadows() {
+        let input = quote! {
+            grammar test {
+                main
+                    = "a" -> { 1 }
+                    | "a" "b" -> { 2 }
+            }
+        };
+        let model = parse_model(input);
+        let err = validate::<TestBackend>(&model).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("Alternative 1 shadows Alternative 2"));
+    }
+
+    #[test]
     fn test_no_shadowing() {
         let input = quote! {
             grammar test {
