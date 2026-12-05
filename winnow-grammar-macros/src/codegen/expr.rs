@@ -824,7 +824,8 @@ impl<'a> Codegen<'a> {
         match set {
             Some(set) => self.generate_scan(&set),
             None => {
-                let p = self.generate_parser_expr(terminator, is_lexical, false);
+                // The terminator is only looked for, never read.
+                let p = self.generate_parser_expr(terminator, is_lexical, true);
                 quote_spanned! {span=>
                     ::winnow::Parser::take(::winnow::combinator::repeat::<_, _, (), _, _>(0.., (
                         ::winnow::combinator::not(::winnow::combinator::peek(#p)),
@@ -1302,7 +1303,7 @@ impl<'a> Codegen<'a> {
                 return run;
             }
         }
-        let inner = self.generate_sequence_parser_with(&seq, is_lexical, true);
+        let inner = self.generate_sequence_parser(&seq, is_lexical, true);
         if self.is_bytes() {
             // ADR 25 D3: checked where it becomes text.
             quote_spanned! {span=> #rts::text(::winnow::Parser::take(#inner)) }
@@ -1333,7 +1334,7 @@ impl<'a> Codegen<'a> {
         {
             return run;
         }
-        let inner = self.generate_sequence_parser_with(&seq, is_lexical, true);
+        let inner = self.generate_sequence_parser(&seq, is_lexical, true);
         quote_spanned! {span=> ::winnow::Parser::take(#inner) }
     }
 
@@ -1365,7 +1366,7 @@ impl<'a> Codegen<'a> {
             _ => None,
         };
         let taken = run.unwrap_or_else(|| {
-            let inner = self.generate_sequence_parser_with(&seq, is_lexical, true);
+            let inner = self.generate_sequence_parser(&seq, is_lexical, true);
             quote_spanned! {span=> ::winnow::Parser::take(#inner) }
         });
         match call_generics.first() {
@@ -1750,7 +1751,7 @@ impl<'a> Codegen<'a> {
             ModelPattern::Lit { lit, .. } => self.lit_parser(lit),
             ModelPattern::Group { alts, .. } => self.group_parser(alts, is_lexical, is_discarded),
             ModelPattern::Optional(inner, _) => {
-                let p = self.generate_parser_expr(inner, is_lexical, false);
+                let p = self.generate_parser_expr(inner, is_lexical, is_discarded);
                 quote_spanned! {span=> ::winnow_grammar::rt::opt_recording(#p) }
             }
             ModelPattern::Repeat(inner, _span) => {
@@ -1768,27 +1769,29 @@ impl<'a> Codegen<'a> {
                 pattern, min, max, ..
             } => self.generate_repetition(pattern, *min, *max, is_lexical, is_discarded),
             ModelPattern::Parenthesized(inner, _) => {
-                self.generate_delimited_expr(inner, "(", ")", is_lexical)
+                self.generate_delimited_expr(inner, "(", ")", is_lexical, is_discarded)
             }
             ModelPattern::Bracketed(inner, _) => {
-                self.generate_delimited_expr(inner, "[", "]", is_lexical)
+                self.generate_delimited_expr(inner, "[", "]", is_lexical, is_discarded)
             }
             ModelPattern::Braced(inner, _) => {
-                self.generate_delimited_expr(inner, "{", "}", is_lexical)
+                self.generate_delimited_expr(inner, "{", "}", is_lexical, is_discarded)
             }
             ModelPattern::Cut(_) => {
                 let input_ty = self.input_ty();
                 quote_spanned! {span=> (|i: &mut #input_ty| ::winnow_grammar::rt::commit(i)) }
             }
             ModelPattern::Recover { body, sync, .. } => self.recover_parser(body, sync, is_lexical),
+            // Unbound, what `peek` matched is never read either.
             ModelPattern::Peek(inner, _, _) => {
-                let p = self.generate_parser_expr(inner, is_lexical, false);
+                let p = self.generate_parser_expr(inner, is_lexical, is_discarded);
                 quote_spanned! {span=>
                     ::winnow_grammar::rt::lookahead(::winnow::combinator::peek(#p))
                 }
             }
+            // What `not` matched is never read: its alternatives may differ.
             ModelPattern::Not(inner, _) => {
-                let p = self.generate_parser_expr(inner, is_lexical, false);
+                let p = self.generate_parser_expr(inner, is_lexical, true);
                 quote_spanned! {span=>
                     ::winnow_grammar::rt::lookahead(::winnow::combinator::not(#p))
                 }
@@ -1838,12 +1841,12 @@ impl<'a> Codegen<'a> {
     ) -> TokenStream {
         let span = Span::mixed_site();
         if alts.len() == 1 {
-            self.generate_sequence_parser(&alts[0].0, is_lexical)
+            self.generate_sequence_parser(&alts[0].0, is_lexical, is_discarded)
         } else {
             let alts: Vec<TokenStream> = alts
                 .iter()
                 .map(|(seq, _, _)| {
-                    let p = self.generate_sequence_parser(seq, is_lexical);
+                    let p = self.generate_sequence_parser(seq, is_lexical, is_discarded);
                     if is_discarded {
                         quote_spanned! {span=> ::winnow::Parser::void(#p) }
                     } else {
@@ -1865,7 +1868,8 @@ impl<'a> Codegen<'a> {
     ) -> TokenStream {
         let span = Span::mixed_site();
         let body_parser = self.generate_parser_expr(body, is_lexical, false);
-        let sync_parser = self.generate_parser_expr(sync, is_lexical, false);
+        // What the synchronization point matched is never read.
+        let sync_parser = self.generate_parser_expr(sync, is_lexical, true);
         // Skipping to the synchronization point is the expensive half of
         // recovery: it is what runs over the broken region, and it is
         // reached exactly when a file has many errors.
@@ -1885,7 +1889,8 @@ impl<'a> Codegen<'a> {
         let ws = self.ws();
         let input_ty = self.input_ty();
         let span = Span::mixed_site();
-        let p = self.generate_parser_expr(pattern, is_lexical, false);
+        // Only the matches are counted; their values are never read.
+        let p = self.generate_parser_expr(pattern, is_lexical, true);
         if !is_lexical {
             quote_spanned! {span=> ::winnow_grammar::rt::repeat_counting(0, ::winnow::combinator::preceded(|i: &mut #input_ty| ::winnow_grammar::rt::skip_trivia(#ws, i), #p)) }
         } else {
@@ -2085,17 +2090,16 @@ impl<'a> Codegen<'a> {
         quote_spanned! {span=> #fold(0, #p, #init, #step) }
     }
 
-    pub fn generate_sequence_parser(&self, seq: &[ModelPattern], is_lexical: bool) -> TokenStream {
-        self.generate_sequence_parser_with(seq, is_lexical, false)
-    }
-
-    /// [`generate_sequence_parser`](Self::generate_sequence_parser), with
-    /// `discard` saying whether anyone will look at the values.
+    /// A sequence, with `discard` saying whether anyone will look at the
+    /// values.
     ///
     /// `text(p)` and `dec(p)` keep only the span, so their elements are
     /// generated as discarded - which is what stops a `text(digit{1,2})` from
-    /// collecting two `char`s into a `Vec` and then throwing it away.
-    pub fn generate_sequence_parser_with(
+    /// collecting two `char`s into a `Vec` and then throwing it away. So is
+    /// the sequence of a group nobody reads (an unbound one in `?`, `*`,
+    /// `peek`, `not`, `until`, `count`, a `recover` synchronization point):
+    /// a choice in it may then have alternatives of different shapes.
+    pub fn generate_sequence_parser(
         &self,
         seq: &[ModelPattern],
         is_lexical: bool,
@@ -2139,7 +2143,10 @@ impl<'a> Codegen<'a> {
                 }
             }
 
-            let p_expr = self.generate_parser_expr(p, is_lexical, discard);
+            // A labelled element is read by a guard after it (ADR 26 D4),
+            // even where nobody reads the sequence's value.
+            let discard_p = discard && get_inner_binding(p).is_none();
+            let p_expr = self.generate_parser_expr(p, is_lexical, discard_p);
             if in_cut {
                 parsers.push(quote_spanned! {span=> ::winnow::combinator::cut_err(#p_expr) });
             } else {
@@ -2172,11 +2179,12 @@ impl<'a> Codegen<'a> {
         open: &str,
         close: &str,
         is_lexical: bool,
+        is_discarded: bool,
     ) -> TokenStream {
         let ws = self.ws();
         let input_ty = self.input_ty();
         let span = Span::mixed_site();
-        let inner_parser = self.generate_sequence_parser(inner, is_lexical);
+        let inner_parser = self.generate_sequence_parser(inner, is_lexical, is_discarded);
 
         let open_p = self.edge(self.delimiter(open), None);
         let close_p = self.edge(self.delimiter(close), None);
