@@ -634,3 +634,71 @@ fn no_boundary(offset: usize, max_frame: usize) -> ParseError {
         format_args!("more than {max_frame} bytes without a frame boundary"),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Shelves;
+    use std::io::Cursor;
+
+    /// Texts, under Miri as well: fewer, which checks the same paths.
+    const TEXTS: usize = if cfg!(miri) { 40 } else { 1000 };
+
+    /// A text shelved in a step is viewed as long as the window is, while
+    /// the steps after it shelve more: the store grows, the texts stay
+    /// where they were put.
+    #[test]
+    fn a_shelved_text_stays_while_more_is_put() {
+        let mut buf = Shelved::with(&Reading::new(8, 64));
+        let input = b"abcdefgh";
+        let mut data = Cursor::new(&input[..]);
+        assert_eq!(buf.read_from(&mut data, 8, 0, 0, 0).unwrap(), 8);
+        let (window, _, mut shelf) = buf.split_window(0, 8);
+        let first = shelf.shelve(String::from("first")).unwrap();
+        let rest: Vec<&str> = (0..TEXTS)
+            .map(|i| shelf.shelve(format!("text {i}")).unwrap())
+            .collect();
+        assert_eq!(first, "first");
+        for (i, t) in rest.iter().enumerate() {
+            assert_eq!(*t, format!("text {i}"));
+        }
+        assert_eq!(window, input);
+        assert_eq!(buf.texts.len(), TEXTS + 1);
+    }
+
+    /// An empty text is no text: it views nothing and keeps nothing.
+    #[test]
+    fn an_empty_text_keeps_nothing() {
+        let mut buf = Shelved::with(&Reading::new(8, 64));
+        let mut shelf = buf.shelf(0);
+        assert_eq!(shelf.shelve(String::new()).unwrap(), "");
+        assert_eq!(shelf.shelve(String::from("x")).unwrap(), "x");
+        assert_eq!(shelf.shelve(String::new()).unwrap(), "");
+        assert_eq!(buf.texts.len(), 1);
+    }
+
+    /// The texts go at the next read (`reclaim`), whether bytes go with
+    /// them or not, and the store takes more after.
+    #[test]
+    fn the_texts_go_at_the_next_read() {
+        let mut buf = Shelved::with(&Reading::new(4, 64));
+        let input = b"abcdefghijkl";
+        let mut data = Cursor::new(&input[..]);
+        buf.read_from(&mut data, 4, 0, 0, 0).unwrap();
+        for i in 0..TEXTS {
+            buf.shelf(0).shelve(format!("t{i}")).unwrap();
+        }
+        // Nothing dropped, the texts all the same.
+        assert_eq!(buf.reclaim(0, 4), 0);
+        assert_eq!(buf.texts.len(), 0);
+        buf.read_from(&mut data, 4, 0, 4, 4).unwrap();
+        let t = buf.shelf(4).shelve(String::from("after")).unwrap();
+        assert_eq!(t, "after");
+        // A block dropped, with the texts.
+        assert_eq!(buf.reclaim(4, 4), 4);
+        assert_eq!(buf.texts.len(), 0);
+        assert_eq!(buf.window(0, 4).0, b"efgh");
+        buf.texts.clear();
+        assert_eq!(buf.texts.len(), 0);
+    }
+}

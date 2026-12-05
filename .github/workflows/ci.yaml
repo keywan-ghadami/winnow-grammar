@@ -8,6 +8,11 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # The nightly of the Miri and ThreadSanitizer jobs, pinned for the reason
+  # the stable one is: a moving nightly turns CI red without a line
+  # changing - a stricter Miri, a std that no longer builds with
+  # `-Zbuild-std`. Raised by hand, like the stable one.
+  NIGHTLY: nightly-2026-12-03
 
 jobs:
   test:
@@ -93,32 +98,45 @@ jobs:
         run: cargo build --lib --target wasm32-unknown-unknown --no-default-features
 
   miri:
-    name: Miri (rt::pool)
+    name: Miri (${{ matrix.borrows }} borrows)
     runs-on: ubuntu-latest
-    # The pool of buffers is the crate's unsafe code: items that view a
-    # buffer by lifetime, counted across threads. Miri runs its tests under
-    # the aliasing and data-race model; they shrink under `cfg(miri)`.
+    # The crate's unsafe code: the pool of buffers (`rt::pool`) - items that
+    # view a buffer by lifetime, counted across threads - and the store of
+    # shelved text (`rt::Texts`, `rt::Shelved` in `rt::reader`). Miri runs
+    # their tests under the aliasing and data-race model, under both of its
+    # aliasing models: Stacked Borrows, and Tree Borrows, which accepts some
+    # patterns Stacked Borrows rejects and rejects others. The tests shrink
+    # under `cfg(miri)`.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - borrows: stacked
+            flags: ""
+          - borrows: tree
+            flags: -Zmiri-tree-borrows
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
 
       - name: Install Rust Toolchain
-        uses: dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ env.NIGHTLY }}
           components: miri, rust-src
 
       - name: Cache Cargo Registry
         uses: Swatinem/rust-cache@v2
         with:
-          key: miri
+          key: miri-${{ matrix.borrows }}
 
       - name: Set up Miri
         run: cargo miri setup
 
-      - name: Run the pool's tests under Miri
+      - name: Run the pool's and the reader's tests under Miri
         env:
-          MIRIFLAGS: -Zmiri-strict-provenance
-        run: cargo miri test --lib rt::pool
+          MIRIFLAGS: -Zmiri-strict-provenance ${{ matrix.flags }}
+        run: cargo miri test --lib -- rt::pool rt::reader
 
   lint-preview:
     name: Lint preview (stable, non-blocking)
