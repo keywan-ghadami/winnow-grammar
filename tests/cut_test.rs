@@ -39,6 +39,13 @@ grammar! {
         // A cut before a call to a rule with alternatives: the call as a whole
         // is committed to, and the alternatives still choose between
         // themselves.
+        // A cut right after a call of a rule: the call is not taken for the
+        // start of a rule named like it (`sep = ...`).
+        pub sep_cut -> u32 =
+            "a" -> { 1 }
+          | sep => "b" -> { 2 }
+        rule sep = "-"+
+
         pub after -> u32 = "k" => v:num "!" -> { v }
         rule num -> u32 =
             v:u32 -> { v }
@@ -134,4 +141,14 @@ fn a_cut_reaches_past_the_rule_it_is_written_in() {
     // its cut fires after `k`, and the resulting error is fatal - so the
     // second alternative is never tried.
     Reach::parse_caller().parse_test("k?").assert_failure();
+}
+
+#[test]
+fn a_cut_right_after_a_rule_call_parses() {
+    Cut::parse_sep_cut().parse_test("-b").assert_success_is(2);
+    Cut::parse_sep_cut().parse_test("a").assert_success_is(1);
+    // Committed after the spaces: a missing `b` is an error.
+    Cut::parse_sep_cut()
+        .parse_test("--c")
+        .assert_failure_contains("b");
 }
