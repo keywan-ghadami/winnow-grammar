@@ -706,8 +706,10 @@ impl RuleVariant {
                 && !input.peek(kw::rule)
             {
                 // Lookahead to detect start of next rule:
-                // 1. Ident followed by `=` (e.g. `next_rule = ...`)
-                if input.peek(Ident) && input.peek2(Token![=]) {
+                // 1. Ident followed by `=` (e.g. `next_rule = ...`); a call
+                // followed by a cut (`sep => ...`) is not one: `peek2` of `=`
+                // also matches the first character of `=>`.
+                if input.peek(Ident) && input.peek2(Token![=]) && !input.peek2(Token![=>]) {
                     break;
                 }
                 // 2. Ident followed by `@` then `=`

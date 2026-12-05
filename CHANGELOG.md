@@ -326,6 +326,12 @@
 
 ### Fixed
 
+- **A call of a rule followed by a cut no longer ends the rule (#58).**
+  `rule Item = "a" -> { 1 } | sep => "b" -> { 2 }` failed to build with
+  "expected ident": the lookahead that detects the next rule (an identifier
+  and then `=`) also matched `sep =>`, since `=` matches the first
+  character of `=>`. It now leaves `=>` out. Found by Nikaia.
+
 - **`_reader_each_held` no longer fails while a buffer is on its way home
   (ADR 29 §4, #56).** The pool decided whether to wait or fail by looking
   for a buffer that can come back; one whose last item another thread had
