@@ -1,7 +1,7 @@
 # ADR 24: Frames — Parsing an Input in Pieces, and What a Bounded Format Buys the Parser
 
 **Status:** Accepted. Part I is in force as implemented; Part II §8, §8a,
-§8c, §8d, §12, §12a and §12b are implemented, §9 was measured and rejected, and
+§8c, §8d, §8e, §12, §12a and §12b are implemented, §9 was measured and rejected, and
 §8b's rejection is superseded by §8c. **Date:** 2026-10-18.
 **Supersedes:** ADR 16, now withdrawn. Everything of it that still holds is
 here, brought up to date (§2 and §3 had drifted from the code). Its sections 1
@@ -11,7 +11,9 @@ to 5 keep their numbers, so a reference to "ADR 16 §4" in the history reads as
 sequential parse, the driver), `tests/ui/frames.rs` (what the check rejects),
 `tests/fixed_run_test.rs` (§8: the indexed match against the element-by-element
 parse on every string up to six characters, `dec<T>` included; §8d: a run
-that takes in a called rule, against the same rule called),
+that takes in a called rule, against the same rule called; §8e: each string
+again with a tail no element matches, so that both copies of a run are
+taken),
 `tests/lit_byte_test.rs` (§8a: every rule run with and without the fast pass,
 on every string up to six characters), `tests/scan_cut_test.rs` (§12-§12b:
 the scans against the position-by-position path, over text and bytes, short
@@ -430,6 +432,36 @@ that may leave early is called (the generator's own tests).
 **Measured** (1 M rows, callgrind, the setup of §8c): 239.3 → **232.1**
 instructions per row, mispredictions 1.08 → **1.06**, the output byte for
 byte the same - what the hand-written variant of §8c came to (232.2).
+
+## 8e. A run reads its first bytes as an array
+
+**Decision.** A run whose elements match at most `W` bytes together - every
+element of §8 has a widest match, `W` at most 64 - is generated twice: where
+`W` bytes are left, it matches over the first `W` of them as a `&[u8; W]`;
+where fewer are, over the rest as a slice, as before. Each copy ends in the
+run's advance.
+
+**Why.** §8's indexed match tests the length before every byte it reads,
+`b.get(at)`: 1BRC's line, `;` to the line's end, tested it seven times a row.
+Over an array every index of the run is below `W`, which LLVM sees, so the
+copy for a long rest has one length test, `first_chunk::<W>()`, and none
+per byte. The advance inside the copy sees what the match compared - the byte
+before the cut is the `\n` it just matched - and drops its own test of it;
+after the two copies join, that is no longer known.
+
+**What it costs.** The run's code twice. Past 64 bytes that grows more than
+the tests it saves; such a run, or one with an element of no widest match,
+is generated once, as before. Nothing observable changes: both copies are the
+same match over the same bytes, and the short copy is the one §8 generated.
+
+**As built** (`codegen/fixed.rs`, `Fixed::width`, `indexed`). A literal is
+its length, a digit one, `digit{m,n}` and a bounded `dec` their `n`, a cut
+none, a rule taken in (§8d) the sum of its elements.
+
+**Measured** (1 M rows, callgrind, the setup of §8c, 16 units): optimized 199.9 →
+**193.1** instructions per row, safe 202.9 → **196.1**, six conditional
+branches a row fewer in each, the output byte for byte the same. The seven
+length tests of the line were one compare and one jump each; one is left.
 
 ## 9. One search per input instead of one per frame — measured, rejected
 

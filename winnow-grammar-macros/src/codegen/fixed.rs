@@ -96,6 +96,17 @@ enum Fixed<'p> {
 }
 
 impl Fixed<'_> {
+    /// The most bytes the element matches.
+    fn width(&self) -> Option<usize> {
+        match self {
+            Fixed::Lit(bytes, _) | Fixed::OptLit(bytes, _) => Some(bytes.len()),
+            Fixed::Digit(..) | Fixed::OptDigit(..) => Some(1),
+            Fixed::Digits(_, _, max, _) | Fixed::Dec(_, _, max, _) => Some(*max),
+            Fixed::Cut => Some(0),
+            Fixed::Call(elements, _, _) => elements.iter().map(Fixed::width).sum(),
+        }
+    }
+
     fn binding(&self) -> Option<&syn::Ident> {
         match self {
             Fixed::Lit(_, b)
@@ -128,6 +139,11 @@ fn action_inlines(action: &TokenStream, input: &syn::Ident) -> bool {
         TokenTree::Literal(_) => true,
     })
 }
+
+/// The widest run that reads its first bytes as an array (ADR 24 §8e):
+/// its match is generated twice, and past this the second copy costs more
+/// code than the length tests it saves.
+const MAX_HEAD: usize = 64;
 
 /// Longer runs of digits than this are left to the repetition: the point is
 /// a bounded field, not a number of any length.
@@ -671,6 +687,28 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    /// The indexed match `matches` ending in `ok`, as a block that breaks
+    /// out of `'fixed` with the failure. A run at most `head` bytes wide
+    /// (ADR 24 §8e) is matched twice over: over the first `head` bytes as an
+    /// array where that many are left, so that every index is below a
+    /// constant and LLVM drops its length test, and over the rest as a
+    /// slice, with the tests, where fewer are.
+    fn indexed(&self, head: Option<usize>, matches: &TokenStream, ok: &TokenStream) -> TokenStream {
+        let span = Span::mixed_site();
+        let block = quote_spanned! {span=> 'fixed: { #matches #ok } };
+        let Some(w) = head else { return block };
+        let b = format_ident!("__fixed_b", span = span);
+        quote_spanned! {span=>
+            match #b.first_chunk::<#w>() {
+                ::core::option::Option::Some(head) => {
+                    let #b: &[u8; #w] = head;
+                    #block
+                }
+                ::core::option::Option::None => #block,
+            }
+        }
+    }
+
     /// The run's elements generated as they always were, a `=>` among them
     /// included: what runs when the indexed match does not.
     fn fixed_fallback(&self, patterns: &[ModelPattern], in_cut: bool) -> Vec<TokenStream> {
@@ -696,6 +734,13 @@ impl<'a> Codegen<'a> {
         let at = format_ident!("__fixed_at", span = span);
 
         let slice_of_rest = self.slice_of_rest();
+        // The widest the run can match, where it reads its first bytes as an
+        // array (ADR 24 §8e).
+        let head = run
+            .iter()
+            .map(|f| f.width())
+            .sum::<Option<usize>>()
+            .filter(|w| (1..=MAX_HEAD).contains(w));
         // What a failed match breaks out with: the run either yields its
         // values or, with none, only whether it matched.
         let fail = if run.iter().any(|f| Self::yields_values(f)) {
@@ -730,17 +775,23 @@ impl<'a> Codegen<'a> {
         // match has no reason to know about.
         let fast_pass =
             quote_spanned! {span=> !<__WgEr as ::winnow_grammar::Diagnostics>::RECORDING };
+        // The advance is part of each copy of the match, where what the
+        // match compared is still known: LLVM then drops its test of the
+        // byte before the cut.
+        matches.extend(quote_spanned! {span=> #rts::advance(#input, #at); });
+        let indexed_bare = self.indexed(head, &matches, &quote_spanned! {span=> true });
+        let indexed_yields = self.indexed(
+            head,
+            &matches,
+            &quote_spanned! {span=> ::core::option::Option::Some((#(#yields,)*)) },
+        );
         if yields.is_empty() {
             // Nothing yielded: no tuple, so no `()` for Clippy to point at.
             return quote_spanned! {span=>
                 {
                     #prelude
-                    let found = #fast_pass && 'fixed: {
-                        #matches
-                        true
-                    };
+                    let found = #fast_pass && #indexed_bare;
                     if found {
-                        #rts::advance(#input, #at);
                         #after
                     } else {
                         #(#fallback)*
@@ -751,10 +802,7 @@ impl<'a> Codegen<'a> {
         let found = quote_spanned! {span=>
             #prelude
             let found = if #fast_pass {
-                'fixed: {
-                    #matches
-                    ::core::option::Option::Some((#(#yields,)*))
-                }
+                #indexed_yields
             } else {
                 ::core::option::Option::None
             };
@@ -765,7 +813,6 @@ impl<'a> Codegen<'a> {
                     #found
                     match found {
                         ::core::option::Option::Some((#(#yields,)*)) => {
-                            #rts::advance(#input, #at);
                             #after
                         }
                         ::core::option::Option::None => {
@@ -780,7 +827,6 @@ impl<'a> Codegen<'a> {
                 #found
                 match found {
                     ::core::option::Option::Some((#(#yields,)*)) => {
-                        #rts::advance(#input, #at);
                         #after
                         (#(#values,)*)
                     }
