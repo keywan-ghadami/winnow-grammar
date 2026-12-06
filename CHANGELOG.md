@@ -260,6 +260,22 @@
 
 ### Performance
 
+- **A fold loop keeps the parse position in registers.** The input reaches
+  a fold behind a pointer that the parse's cold paths (error constructors,
+  `record`) hand on, so LLVM took it as escaping, kept the input in memory
+  and wrote the position back after every token. Every fold loop - plain
+  and in place, bounded or not, and so every `fold` and `par_fold` - now
+  runs on a local copy of the input (`rt::on_local_copy`) and moves it back
+  once when the loop ends. If the loop unwinds, only the state is moved
+  back; the input keeps the position from before the fold (`Slice` is
+  `&str` or `&[u8]`, so that slice is still valid). `compare-perf.sh`
+  (16 codegen units / 1): `stream_profile` plain -14.6 % / -14.6 %,
+  frames_memory -14.5 % / -13.9 %, frames_reader -12.5 % / -12.0 %;
+  `span_profile` plain -17.5 % / -2.3 %; `cut_profile` stmts_cut -4.8 % /
+  -0.1 %; no case slower in both builds. An in-place `par_fold` over a
+  1BRC row with or without a cut: 20 to 27 instructions a row fewer in
+  both builds.
+
 - **A fixed-width run reads its first bytes as an array (ADR 24 §8e).** A
   run of §8's elements tested the length before every byte it read
   (`b.get(at)`), seven times a row on 1BRC's line. A run whose elements

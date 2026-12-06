@@ -1466,8 +1466,10 @@ where
     E: RtError<'a, Cx, B>,
 {
     move |input| {
-        fold_loop!(input, min, may_be_empty, p, init, tracked, |acc, v| acc =
-            step(acc, v))
+        on_local_copy(input, |input| {
+            fold_loop!(input, min, may_be_empty, p, init, tracked, |acc, v| acc =
+                step(acc, v))
+        })
     }
 }
 
@@ -1497,11 +1499,15 @@ where
 
 /// Runs `f` on a local copy of the input and moves it back afterwards.
 ///
-/// For the fold loop: the input arrives behind a pointer that the cold paths
+/// Around every fold loop (`fold_impl`, `fold_in_place_impl`,
+/// `fold_bounded`, `fold_in_place_bounded`, and so every entry of a fold and
+/// a `par_fold`): the input arrives behind a pointer that the cold paths
 /// of the whole parse hand on (error constructors, `record`), so LLVM keeps
 /// it in memory and writes the position back after every token. The copy is
 /// a fresh local whose address only the inlined loop sees; LLVM keeps the
-/// position in registers and writes it back once, when the loop ends.
+/// position in registers and writes it back once, when the loop ends. The
+/// copy itself costs nothing measurable: a fold of one to three items per
+/// row counts the same or fewer instructions than without it.
 ///
 /// If `f` unwinds, only the state is moved back and the input keeps the
 /// position from before the loop: the slice is a plain `&str` or `&[u8]`
@@ -1563,17 +1569,19 @@ where
     let cap = max.unwrap_or(usize::MAX);
     let tracked = false;
     move |input| {
-        fold_loop!(
-            input,
-            min,
-            may_be_empty,
-            cap,
-            sep,
-            p,
-            init,
-            tracked,
-            |acc, v| acc = step(acc, v)
-        )
+        on_local_copy(input, |input| {
+            fold_loop!(
+                input,
+                min,
+                may_be_empty,
+                cap,
+                sep,
+                p,
+                init,
+                tracked,
+                |acc, v| acc = step(acc, v)
+            )
+        })
     }
 }
 
@@ -1598,17 +1606,19 @@ where
     let cap = max.unwrap_or(usize::MAX);
     let tracked = false;
     move |input| {
-        fold_loop!(
-            input,
-            min,
-            may_be_empty,
-            cap,
-            sep,
-            p,
-            init,
-            tracked,
-            |acc, v| step(&mut acc, v)
-        )
+        on_local_copy(input, |input| {
+            fold_loop!(
+                input,
+                min,
+                may_be_empty,
+                cap,
+                sep,
+                p,
+                init,
+                tracked,
+                |acc, v| step(&mut acc, v)
+            )
+        })
     }
 }
 
