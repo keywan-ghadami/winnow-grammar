@@ -292,6 +292,12 @@
   instructions optimized (-2.6 a row), 202.87 M -> 200.25 M safe;
   `compare-perf.sh` cut_profile: no case slower in either build.
 
+- **Off x86-64 the scan for two or three bytes is inline again.** The
+  out-of-line `find_far` that keeps the SSE2 head small is out of line on
+  x86-64 only; elsewhere there is no head, and the extra call in front of
+  `memchr2` / `memchr3` cost Nikaia's 1BRC 2 % of its instructions on
+  aarch64 (perf stat, instructions:u).
+
 - **A scan for two or three single bytes searches its first 16 bytes
   inline.** `until(";" | "\n")` and its kin (`rt::FindBytes2`,
   `FindBytes3`) called memchr's AVX2 searcher for every scan: a call LLVM
