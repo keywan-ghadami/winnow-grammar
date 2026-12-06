@@ -937,8 +937,14 @@ pub fn cut_begin<B: Slice, Cx: crate::Ctx>(input: &mut InputOf<B, Cx>) -> usize 
 #[doc(hidden)]
 #[inline]
 pub fn commit<B: Slice, Cx: crate::Ctx, E>(input: &mut InputOf<B, Cx>) -> Result<(), ErrMode<E>> {
-    let f = input.state.cx_mut().furthest.take();
-    input.state.cx_mut().cut_stash.push(f);
+    // The push works on the stash moved out of the context: a growing push
+    // calls out, and given a pointer into the input that call would make
+    // every fold reload the parse position from memory.
+    let ctx = input.state.cx_mut();
+    let f = ctx.furthest.take();
+    let mut stash = core::mem::take(&mut ctx.cut_stash);
+    stash.push(f);
+    ctx.cut_stash = stash;
     Ok(())
 }
 
@@ -950,10 +956,31 @@ pub fn cut_end<B: Slice, Cx: crate::Ctx>(input: &mut InputOf<B, Cx>, depth: usiz
     // Under the fast pass, and wherever nothing was recorded before the cut,
     // the entries are `None`: popping them is all there is to do - usually
     // one, the scope's own cut.
-    while input.state.cx_mut().cut_stash.len() > depth {
-        if let Some(Some(f)) = input.state.cx_mut().cut_stash.pop() {
-            input.state.cx_mut().cut_stash.push(Some(f));
-            cut_end_merge(input.state.cx_mut(), depth);
+    // Inline only the length test; the rest works on the stash and the
+    // record moved out of the context, so no pointer into the input escapes
+    // to a call and the parse position stays in registers across the scope.
+    let ctx = input.state.cx_mut();
+    if ctx.cut_stash.len() > depth {
+        let mut stash = core::mem::take(&mut ctx.cut_stash);
+        let mut furthest = ctx.furthest.take();
+        cut_end_pop(&mut stash, &mut furthest, depth);
+        ctx.cut_stash = stash;
+        ctx.furthest = furthest;
+    }
+}
+
+/// [`cut_end`] with entries past `depth`: pops the `None`s, merges back the
+/// first recorded error found with the rest.
+#[inline]
+fn cut_end_pop(
+    stash: &mut Vec<Option<ParseError>>,
+    furthest: &mut Option<ParseError>,
+    depth: usize,
+) {
+    while stash.len() > depth {
+        if let Some(Some(f)) = stash.pop() {
+            stash.push(Some(f));
+            cut_end_merge(stash, furthest, depth);
             return;
         }
     }
@@ -962,15 +989,19 @@ pub fn cut_end<B: Slice, Cx: crate::Ctx>(input: &mut InputOf<B, Cx>, depth: usiz
 /// [`cut_end`] with something to merge back.
 #[cold]
 #[inline(never)]
-fn cut_end_merge<S>(ctx: &mut crate::ParseContext<S>, depth: usize) {
-    let mut back: Option<ParseError> = ctx.furthest.take();
-    for f in ctx.cut_stash.drain(depth..).flatten() {
+fn cut_end_merge(
+    stash: &mut Vec<Option<ParseError>>,
+    furthest: &mut Option<ParseError>,
+    depth: usize,
+) {
+    let mut back: Option<ParseError> = furthest.take();
+    for f in stash.drain(depth..).flatten() {
         back = Some(match back {
             Some(b) => f.merge(b),
             None => f,
         });
     }
-    ctx.furthest = back;
+    *furthest = back;
 }
 
 /// `p` as one cut scope - [`cut_begin`] before it, [`cut_end`] after it when
