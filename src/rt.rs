@@ -1466,8 +1466,10 @@ where
     E: RtError<'a, Cx, B>,
 {
     move |input| {
-        fold_loop!(input, min, may_be_empty, p, init, tracked, |acc, v| acc =
-            step(acc, v))
+        on_local_copy(input, |input| {
+            fold_loop!(input, min, may_be_empty, p, init, tracked, |acc, v| acc =
+                step(acc, v))
+        })
     }
 }
 
@@ -1487,10 +1489,60 @@ where
     E: RtError<'a, Cx, B>,
 {
     move |input| {
-        fold_loop!(input, min, may_be_empty, p, init, tracked, |acc, v| step(
-            &mut acc, v
-        ))
+        on_local_copy(input, |input| {
+            fold_loop!(input, min, may_be_empty, p, init, tracked, |acc, v| step(
+                &mut acc, v
+            ))
+        })
     }
+}
+
+/// Runs `f` on a local copy of the input and moves it back afterwards.
+///
+/// Around every fold loop (`fold_impl`, `fold_in_place_impl`,
+/// `fold_bounded`, `fold_in_place_bounded`, and so every entry of a fold and
+/// a `par_fold`): the input arrives behind a pointer that the cold paths
+/// of the whole parse hand on (error constructors, `record`), so LLVM keeps
+/// it in memory and writes the position back after every token. The copy is
+/// a fresh local whose address only the inlined loop sees; LLVM keeps the
+/// position in registers and writes it back once, when the loop ends. The
+/// copy itself costs nothing measurable: a fold of one to three items per
+/// row counts the same or fewer instructions than without it.
+///
+/// If `f` unwinds, only the state is moved back and the input keeps the
+/// position from before the loop: the slice is a plain `&str` or `&[u8]`
+/// (`Slice` is sealed), so the old one is still valid, and an unwind needs
+/// nothing but the state kept alive, not the position.
+#[inline(always)]
+fn on_local_copy<B: Slice, Cx, R>(
+    outer: &mut InputOf<B, Cx>,
+    f: impl FnOnce(&mut InputOf<B, Cx>) -> R,
+) -> R {
+    struct MoveBack<'o, B: Slice, Cx> {
+        outer: &'o mut InputOf<B, Cx>,
+        local: core::mem::ManuallyDrop<InputOf<B, Cx>>,
+    }
+    impl<B: Slice, Cx> Drop for MoveBack<'_, B, Cx> {
+        #[inline(always)]
+        fn drop(&mut self) {
+            // SAFETY: the state's bits were moved out of `outer` into
+            // `local` without being dropped; they go back exactly once,
+            // here, over the stale copy, which is not dropped either. The
+            // rest of `local` is a slice without drop glue.
+            unsafe { core::ptr::write(&mut self.outer.state, core::ptr::read(&self.local.state)) }
+        }
+    }
+    // SAFETY: from here on `local` owns the bits read out of `*outer`;
+    // `*outer` is only written again: whole by the write after `f`, or, if
+    // `f` unwinds, its state by `MoveBack::drop`.
+    let local = core::mem::ManuallyDrop::new(unsafe { core::ptr::read(outer) });
+    let mut guard = MoveBack { outer, local };
+    let r = f(&mut guard.local);
+    let mut guard = core::mem::ManuallyDrop::new(guard);
+    // SAFETY: as in `MoveBack::drop`, now for the whole input; `guard` is
+    // not dropped, so this is the only move back.
+    unsafe { core::ptr::write(&mut *guard.outer, core::ptr::read(&*guard.local)) };
+    r
 }
 
 /// `fold(item, init, step, sep = …, min = …, max = …)`: [`fold_recording`]
@@ -1517,17 +1569,19 @@ where
     let cap = max.unwrap_or(usize::MAX);
     let tracked = false;
     move |input| {
-        fold_loop!(
-            input,
-            min,
-            may_be_empty,
-            cap,
-            sep,
-            p,
-            init,
-            tracked,
-            |acc, v| acc = step(acc, v)
-        )
+        on_local_copy(input, |input| {
+            fold_loop!(
+                input,
+                min,
+                may_be_empty,
+                cap,
+                sep,
+                p,
+                init,
+                tracked,
+                |acc, v| acc = step(acc, v)
+            )
+        })
     }
 }
 
@@ -1552,17 +1606,19 @@ where
     let cap = max.unwrap_or(usize::MAX);
     let tracked = false;
     move |input| {
-        fold_loop!(
-            input,
-            min,
-            may_be_empty,
-            cap,
-            sep,
-            p,
-            init,
-            tracked,
-            |acc, v| step(&mut acc, v)
-        )
+        on_local_copy(input, |input| {
+            fold_loop!(
+                input,
+                min,
+                may_be_empty,
+                cap,
+                sep,
+                p,
+                init,
+                tracked,
+                |acc, v| step(&mut acc, v)
+            )
+        })
     }
 }
 
