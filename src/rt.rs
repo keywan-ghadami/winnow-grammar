@@ -952,7 +952,10 @@ pub fn cut_end<B: Slice, Cx: crate::Ctx>(input: &mut InputOf<B, Cx>, depth: usiz
     // one, the scope's own cut.
     // Inline only the length test and the usual case, the scope's own `None`
     // on top: a pop loop written here had LLVM compute an element's address
-    // before the test, which a scope that set nothing aside paid for.
+    // before the test, which a scope that set nothing aside paid for. A
+    // sequence with two cuts of its own leaves two entries and so takes the
+    // call to `cut_end_pop`, as does the diagnosing pass with an error set
+    // aside; neither is the common case.
     let stash = &mut input.state.cx_mut().cut_stash;
     if stash.len() > depth {
         if stash.len() == depth + 1 && matches!(stash.last(), Some(None)) {
