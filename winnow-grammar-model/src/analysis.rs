@@ -456,6 +456,96 @@ pub fn get_peek_token_string(patterns: &[ModelPattern]) -> Option<String> {
     }
 }
 
+/// The rules of `grammar` that consume at least one byte whenever they
+/// match: the least fixpoint of [`always_consumes`] over every variant, so a
+/// rule is in it only once a proof that does not lean on itself was found.
+/// What a fold reads to leave out its zero-progress guard
+/// (`rt::fold_recording`'s `may_be_empty`), so it errs the safe way: a rule
+/// it is unsure of is left out.
+pub fn consuming_rules(grammar: &GrammarDefinition) -> HashSet<String> {
+    let mut consuming = HashSet::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for rule in &grammar.rules {
+            let name = rule.name.to_string();
+            if consuming.contains(&name) {
+                continue;
+            }
+            if rule
+                .variants
+                .iter()
+                .all(|v| sequence_always_consumes(&v.pattern, &consuming))
+            {
+                consuming.insert(name);
+                changed = true;
+            }
+        }
+    }
+    consuming
+}
+
+fn sequence_always_consumes(seq: &[ModelPattern], consuming: &HashSet<String>) -> bool {
+    seq.iter().any(|p| always_consumes(p, consuming))
+}
+
+/// Whether every match of `pattern` consumes input, given the rules
+/// `consuming` already shows to (see [`consuming_rules`]). Conservative: a
+/// rule outside `consuming` (a built-in such as `eof`, a rule of another
+/// grammar, one written with a path) may match empty, and so may every
+/// repetition that can stop at none, `until`, `peek`, `not`, a cut, a guard
+/// and `recover`. A pattern that never matches (`fail`) consumes vacuously.
+pub fn always_consumes(pattern: &ModelPattern, consuming: &HashSet<String>) -> bool {
+    match pattern {
+        ModelPattern::Lit { lit, .. } => match lit {
+            Lit::Str(s) => !s.value().is_empty(),
+            Lit::ByteStr(s) => !s.value().is_empty(),
+            Lit::Char(_) | Lit::Byte(_) => true,
+            _ => false,
+        },
+        ModelPattern::RuleCall { rule_path, .. } => {
+            rule_path.leading_colon.is_none()
+                && rule_path.segments.len() == 1
+                && consuming.contains(&rule_path.segments[0].ident.to_string())
+        }
+        ModelPattern::Group { alts, .. } => {
+            !alts.is_empty()
+                && alts
+                    .iter()
+                    .all(|(seq, _, _)| sequence_always_consumes(seq, consuming))
+        }
+        ModelPattern::Bracketed(..)
+        | ModelPattern::Braced(..)
+        | ModelPattern::Parenthesized(..) => true,
+        ModelPattern::Fail { .. } => true,
+        ModelPattern::Plus(inner, _)
+        | ModelPattern::SpanBinding(inner, _, _)
+        | ModelPattern::LexicalScope(inner, _)
+        | ModelPattern::SpacedScope(inner, _) => always_consumes(inner, consuming),
+        ModelPattern::Bounded {
+            pattern,
+            min,
+            dynamic,
+            ..
+        } => *min > 0 && dynamic.is_none() && always_consumes(pattern, consuming),
+        ModelPattern::Fold {
+            pattern,
+            min,
+            computed,
+            ..
+        } => *min > 0 && computed.is_none() && always_consumes(pattern, consuming),
+        ModelPattern::Cut(_)
+        | ModelPattern::Guard { .. }
+        | ModelPattern::Optional(..)
+        | ModelPattern::Repeat(..)
+        | ModelPattern::Recover { .. }
+        | ModelPattern::Peek(..)
+        | ModelPattern::Not(..)
+        | ModelPattern::Until { .. }
+        | ModelPattern::Count { .. } => false,
+    }
+}
+
 pub fn is_nullable(pattern: &ModelPattern) -> bool {
     match pattern {
         ModelPattern::Cut(_) | ModelPattern::Guard { .. } => true,
@@ -1352,5 +1442,36 @@ mod tests {
         let lit: syn::LitStr = parse_quote!("fn");
         let types = resolve_token_types(&lit, &kws).unwrap();
         assert_eq!(types.len(), 1);
+    }
+
+    fn grammar(input: proc_macro2::TokenStream) -> GrammarDefinition {
+        let parsed: crate::parser::GrammarDefinition = syn::parse2(input).unwrap();
+        parsed.into()
+    }
+
+    /// What a fold's `may_be_empty` reads: only a rule every match of which
+    /// consumes input is in the set, and an unsure one is left out.
+    #[test]
+    fn consuming_rules_leave_out_every_rule_that_may_match_empty() {
+        let g = grammar(quote::quote! {
+            grammar test {
+                #[frame(boundary = "\n")]
+                rule ROW = name:until(";" | frame_end) ";" d:digit frame_end -> { (name, d) }
+                rule WORD = "a" WORD | "b"
+                rule SELF = SELF "a"?
+                rule MAYBE = "a"?
+                rule EMPTY = ""
+                rule BUILTIN = digit
+                rule TWO = ("a" | "b"){2}
+                rule NONE = ("a" | "b"){0,2}
+                rule THEN = MAYBE WORD
+                rule OR_EMPTY = "a" | MAYBE
+                rule LOOK = peek("a")
+            }
+        });
+        let consuming = consuming_rules(&g);
+        let mut names: Vec<&str> = consuming.iter().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["ROW", "THEN", "TWO", "WORD"]);
     }
 }
