@@ -57,8 +57,11 @@ impl FindBytes2 {
     }
 
     /// [`FindBytes::find`] where [`head`] did not decide: out of line, so
-    /// that the scan around the inline head stays small.
-    #[inline(never)]
+    /// that the scan around the inline head stays small. Elsewhere there is
+    /// no head, and this is the whole search: inline, as `memchr2` was before
+    /// (a call more here cost the 1BRC on aarch64 2 % of its instructions).
+    #[cfg_attr(target_arch = "x86_64", inline(never))]
+    #[cfg_attr(not(target_arch = "x86_64"), inline)]
     fn find_far(&self, hay: &[u8]) -> Option<usize> {
         #[cfg(target_arch = "x86_64")]
         if let Some(two) = self.avx2.get_or_init(|| Two::new(self.a, self.b)) {
@@ -107,7 +110,8 @@ impl FindBytes3 {
     }
 
     /// As [`FindBytes2::find_far`].
-    #[inline(never)]
+    #[cfg_attr(target_arch = "x86_64", inline(never))]
+    #[cfg_attr(not(target_arch = "x86_64"), inline)]
     fn find_far(&self, hay: &[u8]) -> Option<usize> {
         #[cfg(target_arch = "x86_64")]
         if let Some(three) = self.avx2.get_or_init(|| Three::new(self.a, self.b, self.c)) {
