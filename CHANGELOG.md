@@ -311,17 +311,20 @@
   the stream and slice fold cases 4.0 to 4.6 % fewer, no case more in both
   builds.
 
-- **`cut_end` inlines only the length test and the scope's own `None`.**
-  The end of every cut scope ran a pop loop inlined into the rule, and LLVM
-  computed an element's address above the loop's test even where nothing
-  was set aside. Now only the usual case - exactly one entry past the
-  scope's depth, the scope's own `None` - is popped inline; every other
-  (an error set aside in the diagnosing pass, a sequence with more than one
-  cut of its own) goes to a `#[cold] #[inline(never)]` `cut_end_pop`, one
-  call more for those. Behaviour is unchanged. Nikaia's 1BRC
-  (`examples/1brc.nika`, callgrind, 1 000 000 rows): 199.89 M -> 197.27 M
-  instructions optimized (-2.6 a row), 202.87 M -> 200.25 M safe;
-  `compare-perf.sh` cut_profile: no case slower in either build.
+- **`cut_end` and `commit` keep the stash work off the input's pointer.**
+  The end of every cut scope tests the stash's length first and pops the
+  scope's own `None`s inline; only an error set aside (the diagnosing pass)
+  goes to a `#[cold] #[inline(never)]` `cut_end_merge`, which gets the
+  stash and the furthest error moved out of the context with `mem::take`
+  instead of `&mut` to the whole context. `commit` writes its entry
+  without `push` and grows the stash in a cold `commit_grow`. The cold
+  `cut_end_pop` of the previous entry took the context, and the 1BRC
+  counted more with it than with the pin before it (169.7 against 166.4
+  instructions a row); this change brings that back and keeps #68's local
+  copy. Behaviour is unchanged. Nikaia's 1BRC
+  (`examples/1brc.nika`, callgrind, 1 000 000 rows, instructions a row):
+  169.7 -> 166.3 optimized and 173.7 -> 166.2 safe at one codegen unit,
+  174.9 -> 167.1 and 177.8 -> 169.9 at 16.
 
 - **Off x86-64 the scan for two or three bytes is inline again.** The
   out-of-line `find_far` that keeps the SSE2 head small is out of line on
