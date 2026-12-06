@@ -1260,6 +1260,7 @@ where
 /// millions of records is summarised in constant space.
 pub fn fold_recording<'a, B: Slice, Cx, O, Acc, P, I, F, E>(
     min: usize,
+    may_be_empty: bool,
     p: P,
     init: I,
     step: F,
@@ -1271,7 +1272,7 @@ where
     F: FnMut(Acc, O) -> Acc,
     E: RtError<'a, Cx, B>,
 {
-    fold_impl(min, p, init, step, false)
+    fold_impl(min, may_be_empty, p, init, step, false)
 }
 
 /// The fold in the body of a `par_fold` rule: [`fold_recording`] that also
@@ -1281,6 +1282,7 @@ where
 /// of an input (see [`entry_framed`]) reports `in item 4711`, not `item 1`.
 pub fn par_fold_recording<'a, B: Slice, Cx, O, Acc, P, I, F, E>(
     min: usize,
+    may_be_empty: bool,
     p: P,
     init: I,
     step: F,
@@ -1292,7 +1294,7 @@ where
     F: FnMut(Acc, O) -> Acc,
     E: RtError<'a, Cx, B>,
 {
-    fold_impl(min, p, init, step, true)
+    fold_impl(min, may_be_empty, p, init, step, true)
 }
 
 /// [`fold_recording`] whose step changes the accumulator in place,
@@ -1303,6 +1305,7 @@ where
 /// remove; this one never moves it.
 pub fn fold_in_place_recording<'a, B: Slice, Cx, O, Acc, P, I, F, E>(
     min: usize,
+    may_be_empty: bool,
     p: P,
     init: I,
     step: F,
@@ -1314,12 +1317,13 @@ where
     F: FnMut(&mut Acc, O),
     E: RtError<'a, Cx, B>,
 {
-    fold_in_place_impl(min, p, init, step, false)
+    fold_in_place_impl(min, may_be_empty, p, init, step, false)
 }
 
 /// [`par_fold_recording`] with an in-place step, as [`fold_in_place_recording`].
 pub fn par_fold_in_place_recording<'a, B: Slice, Cx, O, Acc, P, I, F, E>(
     min: usize,
+    may_be_empty: bool,
     p: P,
     init: I,
     step: F,
@@ -1331,7 +1335,19 @@ where
     F: FnMut(&mut Acc, O),
     E: RtError<'a, Cx, B>,
 {
-    fold_in_place_impl(min, p, init, step, true)
+    fold_in_place_impl(min, may_be_empty, p, init, step, true)
+}
+
+/// Where the item that `cp` was taken before began: the input is put back
+/// at `cp` for the reading and then where it was.
+macro_rules! fold_start {
+    ($input:ident, $cp:ident) => {{
+        let now = $input.checkpoint();
+        $input.reset(&$cp);
+        let at = $input.current_token_start();
+        $input.reset(&now);
+        at
+    }};
 }
 
 /// The loop of every fold, around one line that differs: how an accepted item
@@ -1347,16 +1363,22 @@ where
 /// is left to whatever follows. The fold stops after `$cap` items. Fewer
 /// than `$min` items is the failure of item `seen + 1`.
 ///
+/// `$guard` (each entry's `may_be_empty`) is whether the item can match the
+/// empty input; the macro crate passes `false` only where its analysis
+/// (`analysis::consuming_rules`) shows every match consumes. Only then is the
+/// zero-progress guard left out, which saves the `par_fold` of
+/// `examples/1brc.nika` about 5 instructions an item.
+///
 /// Two arms and not one with [`no_sep`] and `usize::MAX` for the plain fold:
 /// the separator's branch, even folded away, costs the plain fold 2
 /// instructions per item and the fold of a `par_fold` 6 (callgrind,
 /// `examples/stream_profile.rs`).
 macro_rules! fold_loop {
-    ($input:ident, $min:ident, $p:ident, $init:ident, $tracked:ident, |$acc:ident, $v:ident| $step:expr) => {
-        fold_loop!(@body $input, $min, $init, $tracked, |$acc, $v| $step, seen, [loop], $p.parse_next($input))
+    ($input:ident, $min:ident, $guard:ident, $p:ident, $init:ident, $tracked:ident, |$acc:ident, $v:ident| $step:expr) => {
+        fold_loop!(@body $input, $min, $guard, $init, $tracked, |$acc, $v| $step, seen, [loop], $p.parse_next($input))
     };
-    ($input:ident, $min:ident, $cap:ident, $sep:ident, $p:ident, $init:ident, $tracked:ident, |$acc:ident, $v:ident| $step:expr) => {
-        fold_loop!(@body $input, $min, $init, $tracked, |$acc, $v| $step, seen, [while seen < $cap], {
+    ($input:ident, $min:ident, $guard:ident, $cap:ident, $sep:ident, $p:ident, $init:ident, $tracked:ident, |$acc:ident, $v:ident| $step:expr) => {
+        fold_loop!(@body $input, $min, $guard, $init, $tracked, |$acc, $v| $step, seen, [while seen < $cap], {
             let sep = if seen == 0 {
                 Ok(())
             } else {
@@ -1368,7 +1390,7 @@ macro_rules! fold_loop {
             }
         })
     };
-    (@body $input:ident, $min:ident, $init:ident, $tracked:ident, |$acc:ident, $v:ident| $step:expr, $seen:ident, [$($head:tt)*], $item:expr) => {{
+    (@body $input:ident, $min:ident, $guard:ident, $init:ident, $tracked:ident, |$acc:ident, $v:ident| $step:expr, $seen:ident, [$($head:tt)*], $item:expr) => {{
         let mut $acc = $init();
         let mut $seen = 0usize;
         let base = if $tracked { $input.state.cx_mut().fold.base } else { 0 };
@@ -1381,13 +1403,17 @@ macro_rules! fold_loop {
         };
         $($head)* {
             let cp = $input.checkpoint();
-            let start = $input.current_token_start();
+            // An item that can never match the empty input (`$guard` false)
+            // needs no zero-progress guard, and then not even the position
+            // the guard compares with: the failure paths, which run once per
+            // fold, take it from the checkpoint instead.
+            let start = if $guard { $input.current_token_start() } else { 0 };
             let item = $item;
             match item {
                 Ok($v) => {
                     // Zero-progress guard: otherwise the loop spins forever
                     // when the element matches without consuming anything.
-                    if $input.current_token_start() == start {
+                    if $guard && $input.current_token_start() == start {
                         $input.reset(&cp);
                         stopped($input, $seen, start);
                         break;
@@ -1396,6 +1422,7 @@ macro_rules! fold_loop {
                     $seen += 1;
                 }
                 Err(ErrMode::Backtrack(e)) => {
+                    let start = if $guard { start } else { fold_start!($input, cp) };
                     let e = e.item(base + $seen + 1);
                     stopped($input, $seen, start);
                     if $seen < $min {
@@ -1406,6 +1433,7 @@ macro_rules! fold_loop {
                     break;
                 }
                 Err(e) => {
+                    let start = if $guard { start } else { fold_start!($input, cp) };
                     stopped($input, $seen, start);
                     return Err(e);
                 }
@@ -1424,6 +1452,7 @@ pub fn no_sep<B: Slice, Cx, E>(_: &mut InputOf<B, Cx>) -> Result<(), ErrMode<E>>
 
 fn fold_impl<'a, B: Slice, Cx, O, Acc, P, I, F, E>(
     min: usize,
+    may_be_empty: bool,
     mut p: P,
     mut init: I,
     mut step: F,
@@ -1436,11 +1465,15 @@ where
     F: FnMut(Acc, O) -> Acc,
     E: RtError<'a, Cx, B>,
 {
-    move |input| fold_loop!(input, min, p, init, tracked, |acc, v| acc = step(acc, v))
+    move |input| {
+        fold_loop!(input, min, may_be_empty, p, init, tracked, |acc, v| acc =
+            step(acc, v))
+    }
 }
 
 fn fold_in_place_impl<'a, B: Slice, Cx, O, Acc, P, I, F, E>(
     min: usize,
+    may_be_empty: bool,
     mut p: P,
     mut init: I,
     mut step: F,
@@ -1453,7 +1486,11 @@ where
     F: FnMut(&mut Acc, O),
     E: RtError<'a, Cx, B>,
 {
-    move |input| fold_loop!(input, min, p, init, tracked, |acc, v| step(&mut acc, v))
+    move |input| {
+        fold_loop!(input, min, may_be_empty, p, init, tracked, |acc, v| step(
+            &mut acc, v
+        ))
+    }
 }
 
 /// `fold(item, init, step, sep = …, min = …, max = …)`: [`fold_recording`]
@@ -1462,6 +1499,7 @@ where
 /// the item after it.
 pub fn fold_bounded<'a, B: Slice, Cx, O, SO, Acc, Q, P, I, F, E>(
     min: usize,
+    may_be_empty: bool,
     max: Option<usize>,
     mut sep: Q,
     mut p: P,
@@ -1479,14 +1517,24 @@ where
     let cap = max.unwrap_or(usize::MAX);
     let tracked = false;
     move |input| {
-        fold_loop!(input, min, cap, sep, p, init, tracked, |acc, v| acc =
-            step(acc, v))
+        fold_loop!(
+            input,
+            min,
+            may_be_empty,
+            cap,
+            sep,
+            p,
+            init,
+            tracked,
+            |acc, v| acc = step(acc, v)
+        )
     }
 }
 
 /// [`fold_bounded`] with an in-place step, as [`fold_in_place_recording`].
 pub fn fold_in_place_bounded<'a, B: Slice, Cx, O, SO, Acc, Q, P, I, F, E>(
     min: usize,
+    may_be_empty: bool,
     max: Option<usize>,
     mut sep: Q,
     mut p: P,
@@ -1504,9 +1552,17 @@ where
     let cap = max.unwrap_or(usize::MAX);
     let tracked = false;
     move |input| {
-        fold_loop!(input, min, cap, sep, p, init, tracked, |acc, v| step(
-            &mut acc, v
-        ))
+        fold_loop!(
+            input,
+            min,
+            may_be_empty,
+            cap,
+            sep,
+            p,
+            init,
+            tracked,
+            |acc, v| step(&mut acc, v)
+        )
     }
 }
 

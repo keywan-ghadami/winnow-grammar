@@ -260,6 +260,26 @@
 
 ### Performance
 
+- **A fold whose item always consumes leaves out the zero-progress guard.**
+  Every fold kept the position before each item and compared it after one,
+  so that an item matching the empty input could not spin it for ever. The
+  macro crate now proves, conservatively, which items cannot match empty
+  (`analysis::consuming_rules`, a least fixpoint, and `always_consumes`):
+  a non-empty literal, a delimited group, a sequence with one such element,
+  a group whose every alternative is one, `+`, a fixed repetition with a
+  minimum above 0, and a call of a rule of the same grammar with that
+  proof. Built-ins, rules named by a path, `until`, `peek`, `not`, a cut, a
+  guard, `recover`, `count`, `?`, `*`, a computed bound and a parameter of
+  the rule (which shadows a rule of the same name) all count as maybe
+  empty, and a fold over them keeps its guard as before. The `rt::fold_*`
+  entries take the answer as a new argument `may_be_empty` after `min`;
+  where it is `false` the loop neither reads nor compares the position, and
+  the failure paths, once per fold, read it from the checkpoint. Nikaia's
+  1BRC (`examples/1brc.nika`, callgrind, 1 000 000 rows): 199.9 -> 192.1
+  instructions a row optimized, 202.9 -> 195.0 safe; `compare-perf.sh`:
+  the stream and slice fold cases 4.0 to 4.6 % fewer, no case more in both
+  builds.
+
 - **`cut_end` inlines only the length test and the scope's own `None`.**
   The end of every cut scope ran a pop loop inlined into the rule, and LLVM
   computed an element's address above the loop's test even where nothing
