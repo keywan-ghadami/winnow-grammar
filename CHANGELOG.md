@@ -280,6 +280,18 @@
   the stream and slice fold cases 4.0 to 4.6 % fewer, no case more in both
   builds.
 
+- **`cut_end` inlines only the length test and the scope's own `None`.**
+  The end of every cut scope ran a pop loop inlined into the rule, and LLVM
+  computed an element's address above the loop's test even where nothing
+  was set aside. Now only the usual case - exactly one entry past the
+  scope's depth, the scope's own `None` - is popped inline; every other
+  (an error set aside in the diagnosing pass, a sequence with more than one
+  cut of its own) goes to a `#[cold] #[inline(never)]` `cut_end_pop`, one
+  call more for those. Behaviour is unchanged. Nikaia's 1BRC
+  (`examples/1brc.nika`, callgrind, 1 000 000 rows): 199.89 M -> 197.27 M
+  instructions optimized (-2.6 a row), 202.87 M -> 200.25 M safe;
+  `compare-perf.sh` cut_profile: no case slower in either build.
+
 - **A scan for two or three single bytes searches its first 16 bytes
   inline.** `until(";" | "\n")` and its kin (`rt::FindBytes2`,
   `FindBytes3`) called memchr's AVX2 searcher for every scan: a call LLVM
