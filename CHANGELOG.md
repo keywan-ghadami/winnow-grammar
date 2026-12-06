@@ -292,6 +292,28 @@
   instructions optimized (-2.6 a row), 202.87 M -> 200.25 M safe;
   `compare-perf.sh` cut_profile: no case slower in either build.
 
+- **A cut no longer makes a fold reload the parse position for every
+  item.** `cut_end`'s cold path and `commit`'s growth borrowed the cut
+  stash through the parse state, so LLVM had to assume the position could
+  change and reloaded it from memory around every item of a `par_fold`
+  over a rule with a cut. Both now move the stash (and the furthest error)
+  out with `mem::take`, work on locals in a `#[cold] #[inline(never)]`
+  function (`cut_end_pop`, `cut_end_merge`, `commit_grow`) and put them
+  back; `commit` writes its slot inline when there is room. Behaviour is
+  unchanged. Nikaia's 1BRC (`examples/1brc.nika`, callgrind, 1 000 000
+  rows, against main before this change): 185.0 -> 181.0 instructions a
+  row optimized, 187.9 -> 185.0 safe at 16 codegen units; at 1 unit
+  178.8 -> 180.3 optimized, 182.7 -> 183.3 safe. `compare-perf.sh`:
+  cut_profile `grouped_cut` +0.05 % (+0.62 % at 1 unit) and `stream_cut`
+  +0.28 % (+0.23 %), about 1 to 7 instructions an item; every other case
+  the same or within the layout tolerance.
+
+- **Off x86-64 the scan for two or three bytes is inline again.** The
+  out-of-line `find_far` that keeps the SSE2 head small is out of line on
+  x86-64 only; elsewhere there is no head, and the extra call in front of
+  `memchr2` / `memchr3` cost Nikaia's 1BRC 2 % of its instructions on
+  aarch64 (perf stat, instructions:u).
+
 - **A scan for two or three single bytes searches its first 16 bytes
   inline.** `until(";" | "\n")` and its kin (`rt::FindBytes2`,
   `FindBytes3`) called memchr's AVX2 searcher for every scan: a call LLVM
