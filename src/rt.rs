@@ -973,38 +973,20 @@ fn commit_grow(stash: &mut Vec<Option<ParseError>>) {
 pub fn cut_end<B: Slice, Cx: crate::Ctx>(input: &mut InputOf<B, Cx>, depth: usize) {
     // Under the fast pass, and wherever nothing was recorded before the cut,
     // the entries are `None`: popping them is all there is to do - usually
-    // one, the scope's own cut, which is inlined. The rest is cold and works
-    // on the stash and the record moved out of the context: given a pointer
-    // into the input, that call made every item of a fold reload the parse
+    // one, the scope's own cut. A recorded entry is merged back cold, on the
+    // stash and the record moved out of the context: given a pointer into
+    // the input, that call made every item of a fold reload the parse
     // position from memory (Nikaia #3349).
     let ctx = input.state.cx_mut();
-    let len = ctx.cut_stash.len();
-    if len > depth {
-        if len == depth + 1 && matches!(ctx.cut_stash.last(), Some(None)) {
+    while ctx.cut_stash.len() > depth {
+        if matches!(ctx.cut_stash.last(), Some(None)) {
             ctx.cut_stash.pop();
         } else {
             let mut stash = core::mem::take(&mut ctx.cut_stash);
             let mut furthest = ctx.furthest.take();
-            cut_end_pop(&mut stash, &mut furthest, depth);
+            cut_end_merge(&mut stash, &mut furthest, depth);
             ctx.cut_stash = stash;
             ctx.furthest = furthest;
-        }
-    }
-}
-
-/// [`cut_end`] past its usual case: pops the `None`s, merges back the first
-/// recorded error found with the rest.
-#[cold]
-#[inline(never)]
-fn cut_end_pop(
-    stash: &mut Vec<Option<ParseError>>,
-    furthest: &mut Option<ParseError>,
-    depth: usize,
-) {
-    while stash.len() > depth {
-        if let Some(Some(f)) = stash.pop() {
-            stash.push(Some(f));
-            cut_end_merge(stash, furthest, depth);
             return;
         }
     }
