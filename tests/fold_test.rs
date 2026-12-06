@@ -67,3 +67,47 @@ fn folds_a_large_input_in_constant_space() {
             assert_eq!(total, expected);
         });
 }
+
+grammar! {
+    grammar EmptyItems {
+        // Items that may match the empty input: the fold keeps its
+        // zero-progress guard for them and stops where they stop consuming,
+        // instead of spinning on the empty match for ever.
+        pub MAYBES -> usize = n:fold(MAYBE, || 0usize, |acc: usize, _m: ()| acc + 1) -> { n }
+        pub OPTIONALS -> usize = n:fold("a"?, || 0usize, |acc: usize, _m: Option<&'a str>| acc + 1) -> { n }
+        pub SEPARATED -> usize = n:fold(MAYBE, || 0usize, |acc: usize, _m: ()| acc + 1, sep = ",") -> { n }
+        rule MAYBE -> () = "a"? -> { () }
+    }
+}
+
+#[test]
+fn a_fold_over_items_that_may_match_empty_ends() {
+    EmptyItems::parse_MAYBES()
+        .parse_test("aa")
+        .assert_success_with(|n, _| assert_eq!(*n, 2));
+    EmptyItems::parse_OPTIONALS()
+        .parse_test("aaa")
+        .assert_success_with(|n, _| assert_eq!(*n, 3));
+    EmptyItems::parse_SEPARATED()
+        .parse_test("a,a")
+        .assert_success_with(|n, _| assert_eq!(*n, 2));
+}
+
+grammar! {
+    grammar TemplateItems {
+        // A parser parameter named like a rule that always consumes: in the
+        // template's body `item` stands for the argument, here `"a"?`, not
+        // for the rule `item`, so the fold keeps its guard. Without it the
+        // fold spins on the empty match after the second "a".
+        pub WRAPPED -> usize = n:fold(wrap<Option<&'a str>>(item = "a"?), || 0usize, |acc: usize, _m: Option<&'a str>| acc + 1) -> { n }
+        rule wrap<T>(item) -> T = v:item -> { v }
+        rule item -> &'a str = s:"x" -> { s }
+    }
+}
+
+#[test]
+fn a_fold_over_a_template_whose_parameter_is_named_like_a_rule_ends() {
+    TemplateItems::parse_WRAPPED()
+        .parse_test("aa")
+        .assert_success_with(|n, _| assert_eq!(*n, 2));
+}

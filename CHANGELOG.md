@@ -260,6 +260,38 @@
 
 ### Performance
 
+- **A fold whose item always consumes leaves out the zero-progress guard.**
+  Every fold kept the position before each item and compared it after one,
+  so that an item matching the empty input could not spin it for ever. The
+  macro crate now proves, conservatively, which items cannot match empty
+  (`analysis::consuming_rules`, a least fixpoint, and `always_consumes`):
+  a non-empty literal, a delimited group, a sequence with one such element,
+  a group whose every alternative is one, `+`, a fixed repetition with a
+  minimum above 0, and a call of a rule of the same grammar with that
+  proof. Built-ins, rules named by a path, `until`, `peek`, `not`, a cut, a
+  guard, `recover`, `count`, `?`, `*`, a computed bound and a parameter of
+  the rule (which shadows a rule of the same name) all count as maybe
+  empty, and a fold over them keeps its guard as before. The `rt::fold_*`
+  entries take the answer as a new argument `may_be_empty` after `min`;
+  where it is `false` the loop neither reads nor compares the position, and
+  the failure paths, once per fold, read it from the checkpoint. Nikaia's
+  1BRC (`examples/1brc.nika`, callgrind, 1 000 000 rows): 199.9 -> 192.1
+  instructions a row optimized, 202.9 -> 195.0 safe; `compare-perf.sh`:
+  the stream and slice fold cases 4.0 to 4.6 % fewer, no case more in both
+  builds.
+
+- **`cut_end` inlines only the length test and the scope's own `None`.**
+  The end of every cut scope ran a pop loop inlined into the rule, and LLVM
+  computed an element's address above the loop's test even where nothing
+  was set aside. Now only the usual case - exactly one entry past the
+  scope's depth, the scope's own `None` - is popped inline; every other
+  (an error set aside in the diagnosing pass, a sequence with more than one
+  cut of its own) goes to a `#[cold] #[inline(never)]` `cut_end_pop`, one
+  call more for those. Behaviour is unchanged. Nikaia's 1BRC
+  (`examples/1brc.nika`, callgrind, 1 000 000 rows): 199.89 M -> 197.27 M
+  instructions optimized (-2.6 a row), 202.87 M -> 200.25 M safe;
+  `compare-perf.sh` cut_profile: no case slower in either build.
+
 - **Off x86-64 the scan for two or three bytes is inline again.** The
   out-of-line `find_far` that keeps the SSE2 head small is out of line on
   x86-64 only; elsewhere there is no head, and the extra call in front of

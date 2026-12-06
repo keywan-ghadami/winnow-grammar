@@ -2009,6 +2009,10 @@ impl<'a> Codegen<'a> {
             unreachable!("fold_parser on a non-fold pattern")
         };
         let p = self.generate_parser_expr(pattern, is_lexical, false);
+        // Whether an item can match the empty input: only where none can is
+        // the fold's zero-progress guard left out (`rt::fold_recording`).
+        let may_be_empty =
+            !winnow_grammar_model::analysis::always_consumes(pattern, &self.consuming_rules);
         let p = if is_lexical {
             p
         } else {
@@ -2064,7 +2068,7 @@ impl<'a> Codegen<'a> {
                 return quote_spanned! {span=>
                     (|i: &mut #input_ty| match ::winnow_grammar::rt::bounds(#lo, #hi) {
                         ::core::option::Option::Some((__lo, __hi)) => ::winnow::Parser::parse_next(
-                            &mut #fold(__lo, __hi, #sep, #p, #init, #step),
+                            &mut #fold(__lo, #may_be_empty, __hi, #sep, #p, #init, #step),
                             i,
                         ),
                         ::core::option::Option::None => ::core::result::Result::Err(
@@ -2073,7 +2077,7 @@ impl<'a> Codegen<'a> {
                     })
                 };
             }
-            return quote_spanned! {span=> #fold(#min, #max, #sep, #p, #init, #step) };
+            return quote_spanned! {span=> #fold(#min, #may_be_empty, #max, #sep, #p, #init, #step) };
         }
         let fold = match (merge.is_some(), in_place) {
             (true, false) => {
@@ -2087,7 +2091,7 @@ impl<'a> Codegen<'a> {
                 quote_spanned! {span=> ::winnow_grammar::rt::fold_in_place_recording }
             }
         };
-        quote_spanned! {span=> #fold(0, #p, #init, #step) }
+        quote_spanned! {span=> #fold(0, #may_be_empty, #p, #init, #step) }
     }
 
     /// A sequence, with `discard` saying whether anyone will look at the
