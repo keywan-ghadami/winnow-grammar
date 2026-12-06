@@ -8,6 +8,16 @@
 //! machine without AVX2 (or a target other than x86-64) gets `memchr2` /
 //! `memchr3` as before. memchr's portable searcher and a plain byte loop were
 //! measured as well, and both cost more than either.
+//!
+//! On x86-64 the first 16 bytes are searched inline first, with SSE2, which
+//! every x86-64 has: a field of a dozen bytes ends there, and the AVX2
+//! searcher is a call that LLVM cannot inline (its code is compiled for a
+//! CPU feature the caller is not), behind a check of the `OnceLock`, with a
+//! `vzeroupper` on its way out. The bytes compared against are kept sixteen
+//! times over in the `static`, so the compare loads them rather than
+//! building them. Nikaia's 1BRC (`until(";" | frame_end)` over the station
+//! names): 212.4 -> 202.9 instructions a row at 16 codegen units, 215.9 ->
+//! 200.0 at one.
 
 #[cfg(target_arch = "x86_64")]
 use memchr::arch::x86_64::avx2::memchr::{Three, Two};
@@ -26,6 +36,9 @@ pub trait FindBytes: Sync {
 pub struct FindBytes2 {
     a: u8,
     b: u8,
+    /// `a` and `b`, each sixteen times, for [`head`].
+    #[cfg(target_arch = "x86_64")]
+    splat: [[u8; 16]; 2],
     #[cfg(target_arch = "x86_64")]
     avx2: OnceLock<Option<Two>>,
 }
@@ -37,8 +50,21 @@ impl FindBytes2 {
             a,
             b,
             #[cfg(target_arch = "x86_64")]
+            splat: [[a; 16], [b; 16]],
+            #[cfg(target_arch = "x86_64")]
             avx2: OnceLock::new(),
         }
+    }
+
+    /// [`FindBytes::find`] where [`head`] did not decide: out of line, so
+    /// that the scan around the inline head stays small.
+    #[inline(never)]
+    fn find_far(&self, hay: &[u8]) -> Option<usize> {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(two) = self.avx2.get_or_init(|| Two::new(self.a, self.b)) {
+            return two.find(hay);
+        }
+        memchr::memchr2(self.a, self.b, hay)
     }
 }
 
@@ -46,10 +72,10 @@ impl FindBytes for FindBytes2 {
     #[inline]
     fn find(&self, hay: &[u8]) -> Option<usize> {
         #[cfg(target_arch = "x86_64")]
-        if let Some(two) = self.avx2.get_or_init(|| Two::new(self.a, self.b)) {
-            return two.find(hay);
+        if let Some(found) = head(&self.splat, hay) {
+            return Some(found);
         }
-        memchr::memchr2(self.a, self.b, hay)
+        self.find_far(hay)
     }
 }
 
@@ -59,6 +85,9 @@ pub struct FindBytes3 {
     a: u8,
     b: u8,
     c: u8,
+    /// `a`, `b` and `c`, each sixteen times, for [`head`].
+    #[cfg(target_arch = "x86_64")]
+    splat: [[u8; 16]; 3],
     #[cfg(target_arch = "x86_64")]
     avx2: OnceLock<Option<Three>>,
 }
@@ -71,8 +100,20 @@ impl FindBytes3 {
             b,
             c,
             #[cfg(target_arch = "x86_64")]
+            splat: [[a; 16], [b; 16], [c; 16]],
+            #[cfg(target_arch = "x86_64")]
             avx2: OnceLock::new(),
         }
+    }
+
+    /// As [`FindBytes2::find_far`].
+    #[inline(never)]
+    fn find_far(&self, hay: &[u8]) -> Option<usize> {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(three) = self.avx2.get_or_init(|| Three::new(self.a, self.b, self.c)) {
+            return three.find(hay);
+        }
+        memchr::memchr3(self.a, self.b, self.c, hay)
     }
 }
 
@@ -80,10 +121,40 @@ impl FindBytes for FindBytes3 {
     #[inline]
     fn find(&self, hay: &[u8]) -> Option<usize> {
         #[cfg(target_arch = "x86_64")]
-        if let Some(three) = self.avx2.get_or_init(|| Three::new(self.a, self.b, self.c)) {
-            return three.find(hay);
+        if let Some(found) = head(&self.splat, hay) {
+            return Some(found);
         }
-        memchr::memchr3(self.a, self.b, self.c, hay)
+        self.find_far(hay)
+    }
+}
+
+/// The first position among `hay`'s first 16 bytes that holds one of the
+/// bytes `splat` repeats, searched inline with SSE2. `None` when none of
+/// them does, and when `hay` is shorter than 16 bytes: the caller searches
+/// the whole of `hay` then.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn head<const N: usize>(splat: &[[u8; 16]; N], hay: &[u8]) -> Option<usize> {
+    use std::arch::x86_64::{
+        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
+        _mm_setzero_si128,
+    };
+    let head: &[u8; 16] = hay.first_chunk()?;
+    // SAFETY: SSE2 is part of every x86-64 target. `head` and each row of
+    // `splat` are 16 readable bytes, which `loadu` reads unaligned.
+    let mask = unsafe {
+        let v = _mm_loadu_si128(head.as_ptr().cast::<__m128i>());
+        let mut hit = _mm_setzero_si128();
+        for bytes in splat {
+            let b = _mm_loadu_si128(bytes.as_ptr().cast::<__m128i>());
+            hit = _mm_or_si128(hit, _mm_cmpeq_epi8(v, b));
+        }
+        _mm_movemask_epi8(hit) as u32
+    };
+    if mask == 0 {
+        None
+    } else {
+        Some(mask.trailing_zeros() as usize)
     }
 }
 

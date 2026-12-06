@@ -260,6 +260,20 @@
 
 ### Performance
 
+- **A scan for two or three single bytes searches its first 16 bytes
+  inline.** `until(";" | "\n")` and its kin (`rt::FindBytes2`,
+  `FindBytes3`) called memchr's AVX2 searcher for every scan: a call LLVM
+  cannot inline (compiled for a CPU feature the caller is not), behind a
+  check of its `OnceLock`, with a `vzeroupper` on the way out - most of
+  the cost of a field of a dozen bytes. On x86-64 the first 16 bytes are
+  now compared inline with SSE2, which every x86-64 has, against the bytes
+  the `static` keeps sixteen times over; only a field that does not end
+  there goes on to the AVX2 searcher, out of line. Nikaia's 1BRC
+  (`until(";" | frame_end)` over the station names, callgrind, 1 000 000
+  rows): 212.4 -> 202.9 instructions a row at 16 codegen units and
+  215.9 -> 200.0 at one in its safe build, 209.4 -> 199.9 and
+  213.9 -> 193.8 optimized.
+
 - **The first-byte guard sees through values, parameters and `empty`.** An
   alternative that began with a call with arguments, a call of a rule with
   parameters, or `empty` / a rule that consumes nothing (Nikaia's `here`,
