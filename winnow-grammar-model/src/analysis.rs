@@ -472,10 +472,24 @@ pub fn consuming_rules(grammar: &GrammarDefinition) -> HashSet<String> {
             if consuming.contains(&name) {
                 continue;
             }
+            // A parameter shadows a rule of the same name in the body: a
+            // template's `item` stands for whatever a call passes, which may
+            // match empty, not for the grammar's rule `item`.
+            let unshadowed;
+            let known = if rule.params.is_empty() {
+                &consuming
+            } else {
+                unshadowed = consuming
+                    .iter()
+                    .filter(|n: &&String| !rule.params.iter().any(|p| p.name == n.as_str()))
+                    .cloned()
+                    .collect::<HashSet<_>>();
+                &unshadowed
+            };
             if rule
                 .variants
                 .iter()
-                .all(|v| sequence_always_consumes(&v.pattern, &consuming))
+                .all(|v| sequence_always_consumes(&v.pattern, known))
             {
                 consuming.insert(name);
                 changed = true;
@@ -1467,11 +1481,14 @@ mod tests {
                 rule THEN = MAYBE WORD
                 rule OR_EMPTY = "a" | MAYBE
                 rule LOOK = peek("a")
+                rule item = "x"
+                rule WRAP(item) = item
+                rule WRAP_LIT(item) = item "x"
             }
         });
         let consuming = consuming_rules(&g);
         let mut names: Vec<&str> = consuming.iter().map(String::as_str).collect();
         names.sort_unstable();
-        assert_eq!(names, ["ROW", "THEN", "TWO", "WORD"]);
+        assert_eq!(names, ["ROW", "THEN", "TWO", "WORD", "WRAP_LIT", "item"]);
     }
 }

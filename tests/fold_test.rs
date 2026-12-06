@@ -92,3 +92,22 @@ fn a_fold_over_items_that_may_match_empty_ends() {
         .parse_test("a,a")
         .assert_success_with(|n, _| assert_eq!(*n, 2));
 }
+
+grammar! {
+    grammar TemplateItems {
+        // A parser parameter named like a rule that always consumes: in the
+        // template's body `item` stands for the argument, here `"a"?`, not
+        // for the rule `item`, so the fold keeps its guard. Without it the
+        // fold spins on the empty match after the second "a".
+        pub WRAPPED -> usize = n:fold(wrap<Option<&'a str>>(item = "a"?), || 0usize, |acc: usize, _m: Option<&'a str>| acc + 1) -> { n }
+        rule wrap<T>(item) -> T = v:item -> { v }
+        rule item -> &'a str = s:"x" -> { s }
+    }
+}
+
+#[test]
+fn a_fold_over_a_template_whose_parameter_is_named_like_a_rule_ends() {
+    TemplateItems::parse_WRAPPED()
+        .parse_test("aa")
+        .assert_success_with(|n, _| assert_eq!(*n, 2));
+}
