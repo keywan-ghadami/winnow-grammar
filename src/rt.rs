@@ -973,30 +973,38 @@ fn commit_grow(stash: &mut Vec<Option<ParseError>>) {
 pub fn cut_end<B: Slice, Cx: crate::Ctx>(input: &mut InputOf<B, Cx>, depth: usize) {
     // Under the fast pass, and wherever nothing was recorded before the cut,
     // the entries are `None`: popping them is all there is to do - usually
-    // one, the scope's own cut. The length is tested first: a pop loop
-    // entered without it had LLVM compute an element's address before the
-    // test, which a scope that set nothing aside paid for (Nikaia #3344).
-    // Leading `None`s are popped inline (grouped_cut pops more than its
-    // own); a recorded entry is merged back cold, on the stash and the
-    // record moved out of the context: given a pointer into the input, that
-    // call made every item of a fold reload the parse position from memory
-    // (Nikaia #3349).
-    let ctx = input.state.cx_mut();
-    if ctx.cut_stash.len() <= depth {
-        return;
-    }
-    loop {
-        if matches!(ctx.cut_stash.last(), Some(None)) {
-            ctx.cut_stash.pop();
-            if ctx.cut_stash.len() <= depth {
-                return;
-            }
+    // one, the scope's own cut.
+    // Inline only the length test and the usual case, the scope's own `None`
+    // on top: a pop loop written here had LLVM compute an element's address
+    // before the test, which a scope that set nothing aside paid for. A
+    // sequence with two cuts of its own leaves two entries and so takes the
+    // call to `cut_end_pop`, as does the diagnosing pass with an error set
+    // aside; neither is the common case.
+    let stash = &mut input.state.cx_mut().cut_stash;
+    let len = stash.len();
+    if len > depth {
+        // Tested as `len - 1 == depth`, so only `depth` stays live; and the
+        // `None` is dropped by shortening the length, without the call `pop`
+        // makes to drop what it took.
+        if len - 1 == depth && matches!(stash.get(depth), Some(None)) {
+            // SAFETY: slot `depth` is the last and holds `None`, which owns
+            // nothing; forgetting it is dropping it.
+            unsafe { stash.set_len(depth) };
         } else {
-            let mut stash = core::mem::take(&mut ctx.cut_stash);
-            let mut furthest = ctx.furthest.take();
-            cut_end_merge(&mut stash, &mut furthest, depth);
-            ctx.cut_stash = stash;
-            ctx.furthest = furthest;
+            cut_end_pop(input.state.cx_mut(), depth);
+        }
+    }
+}
+
+/// [`cut_end`] with entries past `depth`: pops the `None`s, merges back the
+/// first recorded error found with the rest.
+#[cold]
+#[inline(never)]
+fn cut_end_pop<S>(ctx: &mut crate::ParseContext<S>, depth: usize) {
+    while ctx.cut_stash.len() > depth {
+        if let Some(Some(f)) = ctx.cut_stash.pop() {
+            ctx.cut_stash.push(Some(f));
+            cut_end_merge(ctx, depth);
             return;
         }
     }
@@ -1005,19 +1013,15 @@ pub fn cut_end<B: Slice, Cx: crate::Ctx>(input: &mut InputOf<B, Cx>, depth: usiz
 /// [`cut_end`] with something to merge back.
 #[cold]
 #[inline(never)]
-fn cut_end_merge(
-    stash: &mut Vec<Option<ParseError>>,
-    furthest: &mut Option<ParseError>,
-    depth: usize,
-) {
-    let mut back: Option<ParseError> = furthest.take();
-    for f in stash.drain(depth..).flatten() {
+fn cut_end_merge<S>(ctx: &mut crate::ParseContext<S>, depth: usize) {
+    let mut back: Option<ParseError> = ctx.furthest.take();
+    for f in ctx.cut_stash.drain(depth..).flatten() {
         back = Some(match back {
             Some(b) => f.merge(b),
             None => f,
         });
     }
-    *furthest = back;
+    ctx.furthest = back;
 }
 
 /// `p` as one cut scope - [`cut_begin`] before it, [`cut_end`] after it when
