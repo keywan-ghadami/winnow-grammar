@@ -937,15 +937,33 @@ pub fn cut_begin<B: Slice, Cx: crate::Ctx>(input: &mut InputOf<B, Cx>) -> usize 
 #[doc(hidden)]
 #[inline]
 pub fn commit<B: Slice, Cx: crate::Ctx, E>(input: &mut InputOf<B, Cx>) -> Result<(), ErrMode<E>> {
-    // The push works on the stash moved out of the context: a growing push
-    // calls out, and given a pointer into the input that call would make
-    // every fold reload the parse position from memory.
+    // Only a full stash calls out to grow, and on the stash moved out of the
+    // context: given a pointer into the input, that call made every item of
+    // a fold reload the parse position from memory (Nikaia #3349).
     let ctx = input.state.cx_mut();
     let f = ctx.furthest.take();
-    let mut stash = core::mem::take(&mut ctx.cut_stash);
-    stash.push(f);
-    ctx.cut_stash = stash;
+    if ctx.cut_stash.len() == ctx.cut_stash.capacity() {
+        let mut stash = core::mem::take(&mut ctx.cut_stash);
+        commit_grow(&mut stash);
+        ctx.cut_stash = stash;
+    }
+    // Not `push`: its own growing branch would call out with the pointer.
+    let stash = &mut ctx.cut_stash;
+    let len = stash.len();
+    // SAFETY: `len < capacity` after the test above, so slot `len` is
+    // allocated and uninitialised; writing it and counting it is `push`.
+    unsafe {
+        stash.as_mut_ptr().add(len).write(f);
+        stash.set_len(len + 1);
+    }
     Ok(())
+}
+
+/// [`commit`] on a full stash.
+#[cold]
+#[inline(never)]
+fn commit_grow(stash: &mut Vec<Option<ParseError>>) {
+    stash.reserve(1);
 }
 
 /// The end of a cut scope: what [`commit`] set aside since `depth` competes
@@ -955,23 +973,29 @@ pub fn commit<B: Slice, Cx: crate::Ctx, E>(input: &mut InputOf<B, Cx>) -> Result
 pub fn cut_end<B: Slice, Cx: crate::Ctx>(input: &mut InputOf<B, Cx>, depth: usize) {
     // Under the fast pass, and wherever nothing was recorded before the cut,
     // the entries are `None`: popping them is all there is to do - usually
-    // one, the scope's own cut.
-    // Inline only the length test; the rest works on the stash and the
-    // record moved out of the context, so no pointer into the input escapes
-    // to a call and the parse position stays in registers across the scope.
+    // one, the scope's own cut, which is inlined. The rest is cold and works
+    // on the stash and the record moved out of the context: given a pointer
+    // into the input, that call made every item of a fold reload the parse
+    // position from memory (Nikaia #3349).
     let ctx = input.state.cx_mut();
-    if ctx.cut_stash.len() > depth {
-        let mut stash = core::mem::take(&mut ctx.cut_stash);
-        let mut furthest = ctx.furthest.take();
-        cut_end_pop(&mut stash, &mut furthest, depth);
-        ctx.cut_stash = stash;
-        ctx.furthest = furthest;
+    let len = ctx.cut_stash.len();
+    if len > depth {
+        if len == depth + 1 && matches!(ctx.cut_stash.last(), Some(None)) {
+            ctx.cut_stash.pop();
+        } else {
+            let mut stash = core::mem::take(&mut ctx.cut_stash);
+            let mut furthest = ctx.furthest.take();
+            cut_end_pop(&mut stash, &mut furthest, depth);
+            ctx.cut_stash = stash;
+            ctx.furthest = furthest;
+        }
     }
 }
 
-/// [`cut_end`] with entries past `depth`: pops the `None`s, merges back the
-/// first recorded error found with the rest.
-#[inline]
+/// [`cut_end`] past its usual case: pops the `None`s, merges back the first
+/// recorded error found with the rest.
+#[cold]
+#[inline(never)]
 fn cut_end_pop(
     stash: &mut Vec<Option<ParseError>>,
     furthest: &mut Option<ParseError>,
