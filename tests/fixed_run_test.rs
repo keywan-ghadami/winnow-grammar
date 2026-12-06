@@ -5,7 +5,9 @@
 //! second is generated the way the first was before. Both are run on every
 //! string up to six characters over an alphabet that hits each element's
 //! edge, and must agree on the value, on how much was consumed, and on the
-//! rendered error.
+//! rendered error. Each string is run once more with a tail of bytes that no
+//! element matches, so that a run reading its head as an array (§8e) takes
+//! that path as well as the one near the input's end.
 
 use winnow::stream::{LocatingSlice, Stream};
 use winnow::Parser;
@@ -211,7 +213,7 @@ macro_rules! agree {
         agree!($fast, $reference, ALPHABET)
     };
     ($fast:ident, $reference:ident, $alphabet:expr) => {
-        for s in strings(&$alphabet, 6) {
+        for s in with_tails(strings(&$alphabet, 6)) {
             let fast = run(Fixed::$fast(), &s);
             let reference = run(Fixed::$reference(), &s);
             assert_eq!(
@@ -346,7 +348,7 @@ fn the_values_are_the_elements_own() {
 
 #[test]
 fn the_1brc_tail_over_bytes_agrees_with_text() {
-    for s in strings(&ALPHABET, 6) {
+    for s in with_tails(strings(&ALPHABET, 6)) {
         let text = run(Fixed::parse_TAIL(), &s);
         let bytes = run_bytes(FixedB::parse_TAIL(), s.as_bytes());
         assert_eq!(bytes.1, text.1, "{s:?}");
@@ -359,12 +361,20 @@ fn the_1brc_tail_over_bytes_agrees_with_text() {
 }
 
 /// Every string of up to six characters, and each with the frame's end
-/// after it.
+/// after it, each also with a tail (`with_tails`).
 fn rows() -> Vec<String> {
     let mut out = strings(&ALPHABET, 6);
     let ended: Vec<String> = out.iter().map(|s| format!("{s}\n")).collect();
     out.extend(ended);
-    out
+    with_tails(out)
+}
+
+/// The strings, and each again followed by more bytes than the widest run
+/// that reads its head as an array (§8e), none of which an element matches.
+fn with_tails(strings: Vec<String>) -> Vec<String> {
+    let tail = "~".repeat(64);
+    let tailed: Vec<String> = strings.iter().map(|s| format!("{s}{tail}")).collect();
+    strings.into_iter().chain(tailed).collect()
 }
 
 #[test]

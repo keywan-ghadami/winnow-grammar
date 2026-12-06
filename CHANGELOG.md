@@ -260,6 +260,21 @@
 
 ### Performance
 
+- **A fixed-width run reads its first bytes as an array (ADR 24 §8e).** A
+  run of §8's elements tested the length before every byte it read
+  (`b.get(at)`), seven times a row on 1BRC's line. A run whose elements
+  match at most 64 bytes together is now generated twice: where that many
+  bytes are left it matches over a `&[u8; W]` (`first_chunk`), so LLVM
+  drops every per-byte length test, and the advance inside that copy no
+  longer tests the byte before the cut; where fewer are left it matches
+  over the slice, as before. A wider run, or one with an element of no
+  widest match, is generated once. Nothing observable changes; the run's
+  code is there twice. Nikaia's 1BRC (`examples/1brc.nika`, callgrind,
+  1 000 000 rows, one thread): 180.1 -> 172.9 instructions a row
+  optimized, 183.1 -> 175.9 safe at 16 codegen units, 175.0 -> 168.9 and
+  180.9 -> 172.2 at one. New compare-perf case `examples/fixed_profile.rs`
+  (`tenths`, `dates`); every other example builds to the identical binary.
+
 - **A fold whose item always consumes leaves out the zero-progress guard.**
   Every fold kept the position before each item and compared it after one,
   so that an item matching the empty input could not spin it for ever. The
