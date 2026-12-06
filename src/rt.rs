@@ -950,10 +950,28 @@ pub fn cut_end<B: Slice, Cx: crate::Ctx>(input: &mut InputOf<B, Cx>, depth: usiz
     // Under the fast pass, and wherever nothing was recorded before the cut,
     // the entries are `None`: popping them is all there is to do - usually
     // one, the scope's own cut.
-    while input.state.cx_mut().cut_stash.len() > depth {
-        if let Some(Some(f)) = input.state.cx_mut().cut_stash.pop() {
-            input.state.cx_mut().cut_stash.push(Some(f));
-            cut_end_merge(input.state.cx_mut(), depth);
+    // Inline only the length test and the usual case, the scope's own `None`
+    // on top: a pop loop written here had LLVM compute an element's address
+    // before the test, which a scope that set nothing aside paid for.
+    let stash = &mut input.state.cx_mut().cut_stash;
+    if stash.len() > depth {
+        if stash.len() == depth + 1 && matches!(stash.last(), Some(None)) {
+            stash.pop();
+        } else {
+            cut_end_pop(input.state.cx_mut(), depth);
+        }
+    }
+}
+
+/// [`cut_end`] with entries past `depth`: pops the `None`s, merges back the
+/// first recorded error found with the rest.
+#[cold]
+#[inline(never)]
+fn cut_end_pop<S>(ctx: &mut crate::ParseContext<S>, depth: usize) {
+    while ctx.cut_stash.len() > depth {
+        if let Some(Some(f)) = ctx.cut_stash.pop() {
+            ctx.cut_stash.push(Some(f));
+            cut_end_merge(ctx, depth);
             return;
         }
     }
