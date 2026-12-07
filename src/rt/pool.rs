@@ -934,6 +934,22 @@ impl Buffer for Pool {
         Ok(got)
     }
 
+    fn room(
+        &mut self,
+        n: usize,
+        keep: usize,
+        pos: usize,
+        visible: usize,
+    ) -> std::io::Result<&mut [u8]> {
+        let n = n.max(1);
+        self.make_room(n, keep, pos, visible)?;
+        let filled = self.cur.filled;
+        let m = n.min(self.cur.buf.cap - filled);
+        // SAFETY: past what has been read, which is all anyone views; the
+        // room borrows the pool, so nothing reads into it but the caller.
+        Ok(unsafe { self.cur.buf.room(filled, m) })
+    }
+
     fn reserve(
         &mut self,
         n: usize,
