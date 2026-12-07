@@ -492,11 +492,13 @@ impl Shared {
         self.init.load(Ordering::Relaxed)
     }
 
-    /// `[..len]`.
+    /// `[..len]`, of what has been read into it: initialised, since a read
+    /// is handed only room that is ([`Pool::zeroed`]).
     fn bytes(&self, len: usize) -> &[u8] {
-        assert!(len <= self.init());
-        // SAFETY: within the allocation, and initialised; no one writes
-        // into what has been read.
+        assert!(len <= self.cap);
+        debug_assert!(len <= self.init());
+        // SAFETY: within the allocation, and initialised: `len` is no more
+        // than has been read; no one writes into what has been read.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), len) }
     }
 
@@ -524,12 +526,14 @@ impl Shared {
     ///
     /// No one may view these bytes while the slice lives: they lie past what
     /// the stream has read into the buffer, which is all that steps and kept
-    /// items view.
+    /// items view. They are initialised: the caller zeroed them
+    /// ([`Pool::zeroed`]).
     #[allow(clippy::mut_from_ref)]
     unsafe fn room(&self, from: usize, len: usize) -> &mut [u8] {
-        assert!(from + len <= self.init());
-        // SAFETY: within the allocation, and initialised; the caller rules
-        // out any other view.
+        assert!(from + len <= self.cap);
+        debug_assert!(from + len <= self.init());
+        // SAFETY: within the allocation; the caller rules out any other
+        // view, and has initialised it.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr().add(from), len) }
     }
 
@@ -998,6 +1002,9 @@ impl Buffer for Pool {
         shift
     }
 
+    // Inline: a read is a few lines past `make_room`, and the stream
+    // calls it once per read.
+    #[inline]
     fn read_from(
         &mut self,
         reader: &mut impl Read,
@@ -1013,6 +1020,9 @@ impl Buffer for Pool {
         // SAFETY: past what has been read, which is all anyone views.
         let room = unsafe { self.cur.buf.room(filled, m) };
         let got = reader.read(room)?;
+        // A reader that claims more than its room would have the stream
+        // view bytes never read into, past what is initialised.
+        assert!(got <= m, "a read of {m} bytes returned {got}");
         self.short = got < m;
         self.cur.filled += got;
         Ok(got)
@@ -1059,6 +1069,10 @@ impl Buffer for Pool {
 
     fn extend_read(&mut self, got: usize, asked: usize) {
         self.short = got < asked;
+        assert!(
+            self.cur.filled + got <= self.cur.buf.init(),
+            "read past the room"
+        );
         self.cur.filled += got;
     }
 
