@@ -771,6 +771,11 @@ impl Spare {
         self.align = std::mem::align_of::<T>();
     }
 
+    /// The bytes of the room.
+    fn bytes(&self) -> usize {
+        self.cap * self.size
+    }
+
     fn free(&mut self) {
         if self.cap == 0 {
             return;
@@ -789,6 +794,64 @@ impl Spare {
 impl Default for Spare {
     fn default() -> Self {
         Spare::new()
+    }
+}
+
+std::thread_local! {
+    /// The room the last parse on this thread left in its [`Spare`], for
+    /// the next parse.
+    static KEPT: std::cell::Cell<Spare> = const { std::cell::Cell::new(Spare::new()) };
+}
+
+impl Spare {
+    /// The room the last parse on this thread kept, for a parse to start
+    /// with; it goes back when the parse ends ([`KeptSpare`]). So a sink of
+    /// two or more items allocates once per thread, not once per parse.
+    #[inline]
+    pub fn kept() -> KeptSpare {
+        KeptSpare(KEPT.try_with(std::cell::Cell::take).unwrap_or_default())
+    }
+}
+
+/// **A [`Spare`] on loan from the thread's keep for one parse**: it
+/// dereferences to the `Spare`, and dropped it puts the room back, keeping
+/// the larger room where a parse inside another put one back first. An
+/// implementation detail, public because the generated code reaches it.
+#[doc(hidden)]
+pub struct KeptSpare(Spare);
+
+impl std::ops::Deref for KeptSpare {
+    type Target = Spare;
+    #[inline(always)]
+    fn deref(&self) -> &Spare {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for KeptSpare {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Spare {
+        &mut self.0
+    }
+}
+
+impl Drop for KeptSpare {
+    #[inline]
+    fn drop(&mut self) {
+        if self.0.cap == 0 {
+            return;
+        }
+        let room = std::mem::take(&mut self.0);
+        // At a thread's end the keep may be gone; the room is freed then.
+        let _ = KEPT.try_with(|kept| {
+            let other = kept.take();
+            // The smaller room is freed here.
+            kept.set(if other.bytes() > room.bytes() {
+                other
+            } else {
+                room
+            });
+        });
     }
 }
 
