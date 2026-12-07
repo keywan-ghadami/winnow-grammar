@@ -265,7 +265,9 @@
   stash's address escaped, and its length, capacity and pointer were
   reloaded from memory around every commit in a hot loop. The grow is now
   a cold function that takes the vector by value, and the fast path
-  writes the slot and sets the length. Behaviour is unchanged. 1BRC
+  writes the slot and sets the length. Behaviour is unchanged. A `fold`
+  or `par_fold` over a row with a cut: -1 instruction a row in both
+  builds. 1BRC
   (instructions a row, 1 codegen unit): opt 169.7 -> 163.9, safe
   173.7 -> 165.8. `compare-perf.sh` (16 codegen units / 1): `cut_profile`
   stream_cut -0.047 % / -0.046 %, `fixed_profile` tenths 0 / -0.09 %,
@@ -340,9 +342,11 @@
   `cut_profile` stmts_cut -3 / -4, grouped_cut -4 / -3, stream_cut
   -1 / -13, `slice_profile` doc_cut -0.6 / -14; a `fold` or `par_fold`
   over a row with a cut -2 a row in both builds. (`commit` growing its
-  stash cold, measured with it, cost 2 to 7 an item at 16 codegen units,
-  a register-allocation shift; it came later, see *`commit` keeps the cut
-  stash in registers*.)
+  stash cold, in the form proposed with it - the stash moved out and grown
+  through `&mut` - cost 2 to 7 an item, in both builds for a fold over a
+  row with a cut, +2 / +2, and `stream_cut`, +4 / +4, and was left out;
+  the cold grow by value came later, see *`commit` keeps the cut stash in
+  registers*.)
 
 - **`cut_end` inlines only the length test and the scope's own `None`.**
   The end of every cut scope ran a pop loop inlined into the rule, and LLVM
