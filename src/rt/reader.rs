@@ -69,6 +69,22 @@ impl Buf {
         Ok(got)
     }
 
+    /// The room [`Buf::read_from`] reads up to `n` bytes into, made as it
+    /// makes it, for a read made elsewhere ([`Buffer::room`]); what went
+    /// there is counted with [`Buf::extend_read`].
+    pub(crate) fn room(&mut self, n: usize) -> &mut [u8] {
+        let n = n.max(1);
+        let free = self.data.len() - self.filled;
+        if free < n && !(self.short && free > 0) {
+            let need = self.filled + n;
+            #[cfg(test)]
+            copied::add(self.filled);
+            self.data.resize(need.max(self.data.len() * 2), 0);
+        }
+        let end = (self.filled + n).min(self.data.len());
+        &mut self.data[self.filled..end]
+    }
+
     /// Room for a read past what has been read, made as [`Buf::read_from`]
     /// makes it for `n` bytes, where there is none.
     pub(crate) fn reserve(&mut self, n: usize) {
@@ -195,6 +211,17 @@ pub trait Buffer {
         pos: usize,
         visible: usize,
     ) -> std::io::Result<usize>;
+    /// The room [`Buffer::read_from`] would read into, for a read the
+    /// stream's caller makes ([`Stream::refill`](super::stream::Stream::refill)):
+    /// made as it makes it, failing where it fails. What went there is
+    /// counted with [`Buffer::extend_read`], `asked` the room's length.
+    fn room(
+        &mut self,
+        n: usize,
+        keep: usize,
+        pos: usize,
+        visible: usize,
+    ) -> std::io::Result<&mut [u8]>;
     /// Room for a read past what has been read where there is none, as
     /// [`Buffer::read_from`] would make it, and fails where it would.
     fn reserve(&mut self, n: usize, keep: usize, pos: usize, visible: usize)
@@ -255,6 +282,10 @@ impl Buffer for Buf {
         _: usize,
     ) -> std::io::Result<usize> {
         Buf::read_from(self, reader, n)
+    }
+
+    fn room(&mut self, n: usize, _: usize, _: usize, _: usize) -> std::io::Result<&mut [u8]> {
+        Ok(Buf::room(self, n))
     }
 
     fn reserve(&mut self, n: usize, _: usize, _: usize, _: usize) -> std::io::Result<()> {
@@ -338,6 +369,16 @@ impl Buffer for Shelved {
         visible: usize,
     ) -> std::io::Result<usize> {
         Buffer::read_from(&mut self.buf, reader, n, keep, pos, visible)
+    }
+
+    fn room(
+        &mut self,
+        n: usize,
+        keep: usize,
+        pos: usize,
+        visible: usize,
+    ) -> std::io::Result<&mut [u8]> {
+        Buffer::room(&mut self.buf, n, keep, pos, visible)
     }
 
     fn reserve(

@@ -189,6 +189,14 @@ impl ParseError {
         }
     }
 
+    /// What a step of a deferring stream returns where it needs a read its
+    /// caller makes (`rt::stream::Stream::pending`): no failure, and no
+    /// allocation - it reads as an undiagnosed error, which nothing on the
+    /// way out looks into.
+    pub(crate) fn waiting() -> Self {
+        ParseError(None)
+    }
+
     /// The content, owned: an error without any reads as [`NOTHING`].
     fn into_core(self) -> ErrorCore {
         match self.0 {
