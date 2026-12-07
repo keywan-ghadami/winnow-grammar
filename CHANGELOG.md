@@ -25,9 +25,13 @@
   an `each` document, whole and in 1460-byte chunks: remainder 0 after the
   start-up). The async entry costs about 100 instructions a read over the
   blocking reader in chunks (0.03 to 0.06 % on rows and documents, 1.9 % on
-  8000-byte rows; 1350 a parse of a 185-byte message). Its future is not
-  `Send` (a rolled-back step's rerun is a `Box<dyn ..>`): it runs on a local
-  executor.
+  8000-byte rows; 1350 a parse of a 185-byte message). Its future is `Send`
+  where the source, the user state, the closure and its item buffer are: a
+  task of a multi-threaded executor may await it. The deferring stream keeps
+  a step it may parse again in a `Box<dyn Rerun + Send>`
+  (`Source::Replayer`, `rt::stream::replayer_send`), the blocking stream in
+  the `Box<dyn Rerun>` it had, so the arguments of a streamed rule and of
+  its fold items must be `Send` for the async entries to compile.
 
 - **`_state.shelve(text)`: items that view text an action made (ADR 30).**
   An action of a step of an `_each` entry keeps text of its own - a value
