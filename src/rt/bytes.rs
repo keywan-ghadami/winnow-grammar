@@ -279,6 +279,23 @@ pub fn class<'a, Cx: crate::Ctx, E: RtError<'a, Cx, &'a [u8]>>(
     }
 }
 
+/// [`super::class_not`] over bytes: what lay before the first byte of the
+/// class, unchecked - as a character loop's scan yields it in a byte grammar
+/// (D3); `text(…)` checks it where it becomes text.
+pub fn class_not<'a, Cx: crate::Ctx, E: RtError<'a, Cx, &'a [u8]>>(
+    class: AsciiClass,
+    min: usize,
+) -> impl FnMut(&mut ParseBytesOf<'a, Cx>) -> Result<&'a [u8], ErrMode<E>> {
+    move |input| {
+        let n = class.run_not(input.as_bstr());
+        if n < min {
+            return Err(ErrMode::Backtrack(E::from_input(input)));
+        }
+        // SAFETY: `run_not` counts bytes of the input.
+        Ok(unsafe { take_in_bounds(input, n) })
+    }
+}
+
 /// [`super::digit`] over bytes.
 pub fn digit<'a, Cx: crate::Ctx, E: RtError<'a, Cx, &'a [u8]>>(
 ) -> impl FnMut(&mut ParseBytesOf<'a, Cx>) -> Result<char, ErrMode<E>> {
