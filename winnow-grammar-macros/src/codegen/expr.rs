@@ -207,6 +207,10 @@ struct ScanSet {
     lits: Vec<String>,
     /// The built-in `line_ending`: `\n`, with one look back for `\r`.
     line_ending: bool,
+    /// An ASCII class built-in (`digit`, `hex_digit`, `alpha1`, ...), as the
+    /// constant of `ascii::AsciiClass`: the scan stops at its first byte.
+    /// Only alone - a class with a literal beside it is no scan set.
+    class: Option<&'static str>,
 }
 
 impl ScanSet {
@@ -214,7 +218,7 @@ impl ScanSet {
     /// scan handles up to three (`memchr3` over the first bytes, then a
     /// check); more than that takes the position-by-position path.
     fn needles(&self) -> usize {
-        self.lits.len() + usize::from(self.line_ending)
+        self.lits.len() + usize::from(self.line_ending) + usize::from(self.class.is_some())
     }
 }
 
@@ -243,6 +247,30 @@ fn builtin_expectation(name: &str) -> Option<&'static str> {
         "bool" => "`true` or `false`",
         _ => return None,
     })
+}
+
+/// The built-ins a terminator can stop at as one ASCII class: the single
+/// characters `digit` and `hex_digit`, and the runs of at least one, which
+/// begin where their class does. A run of at least zero matches everywhere
+/// and is no terminator.
+fn terminator_class(name: &str) -> Option<&'static str> {
+    match name {
+        "digit" => Some("DIGIT"),
+        "hex_digit" => Some("HEX_DIGIT"),
+        _ => ascii_class(name)
+            .filter(|&(_, min)| min == 1)
+            .map(|(class, _)| class),
+    }
+}
+
+/// The built-ins of one character that a run of is a run of one ASCII class:
+/// `digit+` is `digit1`.
+fn char_run_class(name: &str) -> Option<&'static str> {
+    match name {
+        "digit" => Some("DIGIT"),
+        "hex_digit" => Some("HEX_DIGIT"),
+        _ => None,
+    }
 }
 
 /// The built-ins that are a run of one ASCII class: the class, an associated
@@ -727,6 +755,7 @@ impl<'a> Codegen<'a> {
         let mut set = ScanSet {
             lits: Vec::new(),
             line_ending: false,
+            class: None,
         };
         for pattern in alternatives {
             if !self.collect_scan_set(pattern, &mut set) {
@@ -735,6 +764,9 @@ impl<'a> Codegen<'a> {
         }
         if set.line_ending {
             set.lits.retain(|l| l != "\n");
+        }
+        if set.class.is_some() && (set.line_ending || !set.lits.is_empty()) {
+            return None;
         }
         Some(set)
     }
@@ -783,6 +815,16 @@ impl<'a> Codegen<'a> {
                         true
                     }
                     "eof" => true,
+                    // An ASCII class: found a word at a time. Two different
+                    // classes are no one scan.
+                    name if terminator_class(name).is_some() => {
+                        let class = terminator_class(name);
+                        if set.class.is_some() && set.class != class {
+                            return false;
+                        }
+                        set.class = class;
+                        true
+                    }
                     winnow_grammar_model::frame::FRAME_END => {
                         // Resolved for this rule by the frame check.
                         let Some(b) = self.current_boundary.borrow().clone() else {
@@ -841,6 +883,12 @@ impl<'a> Codegen<'a> {
     fn generate_scan(&self, set: &ScanSet) -> TokenStream {
         let rts = self.rts();
         let span = Span::mixed_site();
+        if let Some(class) = set.class {
+            let class = quote::format_ident!("{}", class, span = span);
+            return quote_spanned! {span=>
+                #rts::class_not(::winnow_grammar::ascii::AsciiClass::#class, 0)
+            };
+        }
         match set.needles() {
             0 => quote_spanned! {span=> ::winnow::token::rest },
             1 if set.line_ending => {
@@ -907,7 +955,8 @@ impl<'a> Codegen<'a> {
         };
         // `is_char_class` also settles that `any` is the built-in and not a
         // rule of the grammar's own; `digit` is a class too, but only `any`
-        // is "everything else".
+        // is "everything else". A class as the terminator is scanned for
+        // (`AsciiClass::run_not`).
         let (last, lookaheads) = seq.split_last()?;
         let is_any = matches!(last, ModelPattern::RuleCall { rule_path, binding: None, .. }
             if rule_path.is_ident("any") || (self.is_bytes() && rule_path.is_ident("byte")));
@@ -1554,6 +1603,30 @@ impl<'a> Codegen<'a> {
         CHAR_CLASSES.contains(&name.as_str())
     }
 
+    /// The ASCII class of a one-character built-in a run of which is that
+    /// class's run (`digit`, `hex_digit`), and what it expects - or `None`
+    /// for anything else, a grammar's own `digit` included.
+    fn class_run_of(&self, p: &ModelPattern) -> Option<(&'static str, &'static str)> {
+        let ModelPattern::RuleCall {
+            rule_path,
+            generics,
+            args,
+            binding: None,
+            ..
+        } = p
+        else {
+            return None;
+        };
+        if !args.is_empty() || !generics.is_empty() {
+            return None;
+        }
+        let name = rule_path.get_ident()?.to_string();
+        if self.user_rules.contains(&name) {
+            return None;
+        }
+        Some((char_run_class(&name)?, builtin_expectation(&name)?))
+    }
+
     /// The built-in `any`, as opposed to a class of ASCII characters.
     fn is_any(p: &ModelPattern) -> bool {
         matches!(p, ModelPattern::RuleCall { rule_path, .. } if rule_path.is_ident("any"))
@@ -1680,6 +1753,25 @@ impl<'a> Codegen<'a> {
                 return quote_spanned! {span=> ::winnow::Parser::void(::winnow_grammar::rt::bytes::text(#run)) };
             }
             return quote_spanned! {span=> ::winnow::Parser::void(#run) };
+        }
+        if is_lexical
+            && let Some((fmin @ (0 | 1), None)) = fixed
+            && let Some((class, what)) = self.class_run_of(inner)
+        {
+            // `digit+` is `digit1`: one word scan, not a call per digit.
+            let rts = self.rts();
+            let class = quote::format_ident!("{}", class, span = span);
+            let mut run = quote_spanned! {span=>
+                #rts::class(::winnow_grammar::ascii::AsciiClass::#class, #fmin)
+            };
+            if fmin == 1 {
+                // The expectation the first element's failure gave.
+                run = quote_spanned! {span=> ::winnow_grammar::rt::expected(#what, #run) };
+            }
+            if is_discarded {
+                return quote_spanned! {span=> ::winnow::Parser::void(#run) };
+            }
+            return run;
         }
         let p = self.generate_parser_expr(inner, is_lexical, is_discarded);
         let elem = if is_lexical {
