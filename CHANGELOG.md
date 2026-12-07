@@ -260,6 +260,24 @@
 
 ### Performance
 
+- **`commit` keeps the cut stash in registers.** `commit` pushed onto the
+  cut stash with `Vec::push`, whose grow path takes `&mut Vec`; the
+  stash's address escaped, and its length, capacity and pointer were
+  reloaded from memory around every commit in a hot loop. The grow is now
+  a cold function that takes the vector by value, and the fast path
+  writes the slot and sets the length. Behaviour is unchanged. 1BRC
+  (instructions a row, 1 codegen unit): opt 169.7 -> 163.9, safe
+  173.7 -> 165.8. `compare-perf.sh` (16 codegen units / 1): `cut_profile`
+  stream_cut -0.047 % / -0.046 %, `fixed_profile` tenths 0 / -0.09 %,
+  `slice_profile` doc_cut -0.048 % / 0; `cut_profile` stmts_cut and
+  grouped_cut are slower at 16 units only (+0.32 % / +0.05 %, a register
+  shift in the row loop). Every `slice_profile` case, `none` included,
+  reads about +4 740 in both builds: `none` parses nothing, and the
+  difference is in glibc's start-up (`vfscanf`, `strtoul` reading the
+  process maps), not in the parser - the instrument, not the change.
+  Measured with rustc 1.97.0 (2d8144b78, LLVM 22.1.6), valgrind-3.22.0;
+  release profile: codegen-units 16 (default), lto false (default).
+
 - **A fold loop keeps the parse position in registers.** The input reaches
   a fold behind a pointer that the parse's cold paths (error constructors,
   `record`) hand on, so LLVM took it as escaping, kept the input in memory
@@ -322,7 +340,9 @@
   `cut_profile` stmts_cut -3 / -4, grouped_cut -4 / -3, stream_cut
   -1 / -13, `slice_profile` doc_cut -0.6 / -14; a `fold` or `par_fold`
   over a row with a cut -2 a row in both builds. (`commit` growing its
-  stash cold, measured with it, cost 2 to 7 an item and was left out.)
+  stash cold, measured with it, cost 2 to 7 an item at 16 codegen units,
+  a register-allocation shift; it came later, see *`commit` keeps the cut
+  stash in registers*.)
 
 - **`cut_end` inlines only the length test and the scope's own `None`.**
   The end of every cut scope ran a pop loop inlined into the rule, and LLVM

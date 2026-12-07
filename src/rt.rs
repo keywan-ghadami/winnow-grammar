@@ -937,9 +937,32 @@ pub fn cut_begin<B: Slice, Cx: crate::Ctx>(input: &mut InputOf<B, Cx>) -> usize 
 #[doc(hidden)]
 #[inline]
 pub fn commit<B: Slice, Cx: crate::Ctx, E>(input: &mut InputOf<B, Cx>) -> Result<(), ErrMode<E>> {
-    let f = input.state.cx_mut().furthest.take();
-    input.state.cx_mut().cut_stash.push(f);
+    // Not `Vec::push`: its grow path takes `&mut Vec`, the stash's address
+    // escapes, and len, capacity and pointer are reloaded from memory around
+    // every commit in a hot loop. The cold grow takes the vector by value, so
+    // the fast path keeps them in registers.
+    let ctx = input.state.cx_mut();
+    if ctx.cut_stash.len() == ctx.cut_stash.capacity() {
+        ctx.cut_stash = commit_grow(core::mem::take(&mut ctx.cut_stash));
+    }
+    let f = ctx.furthest.take();
+    let stash = &mut ctx.cut_stash;
+    let len = stash.len();
+    // SAFETY: `len < capacity` holds here, the check above grew the stash
+    // otherwise, so slot `len` is allocated and unused.
+    unsafe {
+        stash.as_mut_ptr().add(len).write(f);
+        stash.set_len(len + 1);
+    }
     Ok(())
+}
+
+/// The grow path of [`commit`], out of line and by value.
+#[cold]
+#[inline(never)]
+fn commit_grow(mut stash: Vec<Option<ParseError>>) -> Vec<Option<ParseError>> {
+    stash.reserve(1);
+    stash
 }
 
 /// The end of a cut scope: what [`commit`] set aside since `depth` competes
