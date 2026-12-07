@@ -378,7 +378,6 @@ impl<'w> crate::Shelves<'w> for &'w Texts {
 
 /// Where a pool's buffers go when no one holds them, and where the stream
 /// waits for one.
-#[derive(Default)]
 struct Home {
     /// Each with its capacity, the size it was made at, and its length the
     /// bytes of it that were ever written: zeroed or read into.
@@ -387,6 +386,17 @@ struct Home {
 }
 
 impl Home {
+    /// The home of a pool of up to `buffers` buffers. Its list has room, made
+    /// with the pool, for as many as a pool holds by default
+    /// ([`Reading::default`]), so that giving one back during the parse does
+    /// not allocate; a pool allowed more grows it only when it has more.
+    fn new(buffers: usize) -> Self {
+        Home {
+            free: Mutex::new(Vec::with_capacity(buffers.min(Reading::default().buffers))),
+            ready: Condvar::new(),
+        }
+    }
+
     fn give(&self, buf: Vec<u8>) {
         self.free
             .lock()
@@ -863,7 +873,8 @@ impl Pool {
 
 impl Buffer for Pool {
     fn with(reading: &Reading) -> Self {
-        let home = Arc::new(Home::default());
+        let buffers = reading.buffers.max(1);
+        let home = Arc::new(Home::new(buffers));
         Pool {
             cur: Seg {
                 buf: Arc::new(Shared::new(Vec::new(), Arc::clone(&home))),
@@ -875,7 +886,7 @@ impl Buffer for Pool {
             home,
             out: Vec::new(),
             allocated: 0,
-            buffers: reading.buffers.max(1),
+            buffers,
             dropped: 0,
             lines: 0,
             line_start: 0,
