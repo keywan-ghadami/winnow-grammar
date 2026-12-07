@@ -12,8 +12,9 @@ use std::io::Read;
 use winnow::stream::{LocatingSlice, Stream};
 
 /// A read buffer: `data[..filled]` is what has been read. The rest of
-/// `data` is zeroed once, when it grows, so that a read of a few bytes does
-/// not clear a block's worth first.
+/// `data` is zeroed once, when it grows, and it grows only by the room the
+/// next read is handed ([`room_for`]): a parse of a few bytes zeroes a few
+/// KiB, not a block.
 ///
 /// It also keeps count of the lines it has dropped, so that an error can say
 /// where it is when its input is gone ([`Buf::excerpt`]).
@@ -56,11 +57,7 @@ impl Buf {
         let n = n.max(1);
         let free = self.data.len() - self.filled;
         if free < n && !(self.short && free > 0) {
-            let need = self.filled + n;
-            // A move, at most, of what has been read.
-            #[cfg(test)]
-            copied::add(self.filled);
-            self.data.resize(need.max(self.data.len() * 2), 0);
+            self.grow(n);
         }
         let end = (self.filled + n).min(self.data.len());
         let got = reader.read(&mut self.data[self.filled..end])?;
@@ -76,10 +73,7 @@ impl Buf {
         let n = n.max(1);
         let free = self.data.len() - self.filled;
         if free < n && !(self.short && free > 0) {
-            let need = self.filled + n;
-            #[cfg(test)]
-            copied::add(self.filled);
-            self.data.resize(need.max(self.data.len() * 2), 0);
+            self.grow(n);
         }
         let end = (self.filled + n).min(self.data.len());
         &mut self.data[self.filled..end]
@@ -89,10 +83,24 @@ impl Buf {
     /// makes it for `n` bytes, where there is none.
     pub(crate) fn reserve(&mut self, n: usize) {
         if self.data.len() == self.filled {
-            let need = self.filled + n.max(1);
+            self.grow(n.max(1));
+        }
+    }
+
+    /// Zeroed room past what has been read for a read of `n` bytes, as
+    /// much of it as [`room_for`] gives where there is less: at least
+    /// double what there was, so that the moves of a growing buffer stay
+    /// within what it holds.
+    fn grow(&mut self, n: usize) {
+        let want = room_for(n, self.dropped + self.filled);
+        if self.data.len() - self.filled < want {
+            let need = (self.filled + want).max(self.data.len() * 2);
+            // A move, at most, of what has been read.
             #[cfg(test)]
-            copied::add(self.filled);
-            self.data.resize(need.max(self.data.len() * 2), 0);
+            if need > self.data.capacity() {
+                copied::add(self.filled);
+            }
+            self.data.resize(need, 0);
         }
     }
 
@@ -503,6 +511,21 @@ pub(crate) fn count_lines(b: &[u8]) -> usize {
         .sum()
 }
 
+/// The room a read is handed when there is not enough zeroed room past what
+/// has been read: none below a page.
+pub(crate) const FIRST_ROOM: usize = 4096;
+
+/// **How much room to zero for a read of `n` bytes** after `read` bytes of
+/// the stream: all of `n` once the input has turned out as long as that,
+/// else as much as has been read, and [`FIRST_ROOM`] at first. A
+/// `std::io::Read` may only be handed initialised bytes, so a buffer zeroes
+/// the room it hands; grown like this, a parse of `m` bytes zeroes `O(m)`,
+/// not a block (`Reading::block`, 1 MiB by default) per parse.
+#[inline]
+pub(crate) fn room_for(n: usize, read: usize) -> usize {
+    n.min(read.max(FIRST_ROOM))
+}
+
 /// How `parse_<rule>_reader` reads: the size of a read, and the bound on what
 /// may follow the last boundary.
 ///
@@ -515,7 +538,10 @@ pub(crate) fn count_lines(b: &[u8]) -> usize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Reading {
-    /// Bytes asked of the reader per step; `0` is read as `1`.
+    /// Bytes asked of the reader per step; `0` is read as `1`. The first
+    /// reads of a stream are asked less where the buffer has no zeroed room
+    /// for a block yet: as much as has been read so far, and 4 KiB at first,
+    /// so that a short input does not zero a block of room.
     pub block: usize,
     /// The longest stretch without a boundary that is waited out.
     pub max_frame: usize,
