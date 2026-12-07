@@ -632,3 +632,65 @@ fn shelved_and_emitted_values_are_the_blocking_readers() {
         }
     }
 }
+
+/// A source a multi-threaded executor can move: it owns its bytes.
+struct Owned {
+    pieces: Vec<Vec<u8>>,
+}
+
+impl AsyncRefill for Owned {
+    async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        YieldOnce(false).await;
+        let Some(piece) = self.pieces.first_mut() else {
+            return Ok(0);
+        };
+        let n = piece.len().min(buf.len());
+        buf[..n].copy_from_slice(&piece[..n]);
+        piece.drain(..n);
+        if piece.is_empty() {
+            self.pieces.remove(0);
+        }
+        Ok(n)
+    }
+}
+
+fn assert_send<F: Future + Send>(f: F) -> F {
+    f
+}
+
+/// The futures of the async entries are `Send` where the source, the
+/// state, the parameters and `each` are: a task of a multi-threaded
+/// executor may await them.
+#[test]
+fn an_async_parse_is_send_with_a_send_source() {
+    let owned = |s: &str| Owned {
+        pieces: s.as_bytes().chunks(3).map(<[u8]>::to_vec).collect(),
+    };
+    let mut c = ctx(Diagnose::Replay);
+    let v = block_on(assert_send(Leaves::parse_file_reader_async(
+        owned("<abc 1 \"x\">"),
+        &mut c,
+        Reading::default(),
+    )));
+    assert!(v.is_ok(), "{v:?}");
+    let mut c = ctx(Diagnose::Replay);
+    let mut seen = 0usize;
+    let v = block_on(assert_send(Docs::parse_doc_reader_each_async(
+        owned("[t; a=1, b=2]"),
+        &mut c,
+        Reading::default(),
+        |_: &(&str, i64)| {
+            seen += 1;
+            ControlFlow::<()>::Continue(())
+        },
+    )));
+    assert_eq!(v.unwrap(), ControlFlow::Continue(("t".to_string(), 2)));
+    assert_eq!(seen, 2);
+    let mut c = ctx(Diagnose::Replay);
+    let v = block_on(assert_send(Cuts::parse_far_reader_async(
+        owned("x"),
+        &mut c,
+        Reading::default(),
+    )));
+    assert!(v.is_err());
+}
