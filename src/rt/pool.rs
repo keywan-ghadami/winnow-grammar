@@ -742,7 +742,7 @@ impl Pool {
             return m;
         }
         let read = self.dropped + self.cur.start + filled;
-        let m = room_for(m, read).max(init);
+        let m = room_for(m, filled, read).max(init);
         // SAFETY: past what has been read, which is all anyone views; only
         // the stream reads into the buffer.
         unsafe { self.cur.buf.zero_to(filled + m) };
