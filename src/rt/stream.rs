@@ -615,6 +615,13 @@ where
     }
 }
 
+impl<K: Kind, S, X: Rerun<K, S> + ?Sized> Rerun<K, S> for Box<X> {
+    #[inline(always)]
+    fn rerun(&mut self, input: &mut Step<'_, '_, K, S>, pass: &Pass, n: usize) -> Result<(), Fail> {
+        (**self).rerun(input, pass, n)
+    }
+}
+
 /// A [`Replayer`] of `f`.
 #[doc(hidden)]
 pub fn replayer<'c, K: Kind + 'c, S: Clone + std::fmt::Debug + 'c, T: 'c, F>(
@@ -626,13 +633,29 @@ where
     Box::new(Keep(f, PhantomData))
 }
 
+/// A [`Replayer`] of `f` that a thread may take with it: the replayer of a
+/// deferring stream ([`Deferred`]), so that the future of an async parse is
+/// `Send` where its source, state and arguments are.
+#[doc(hidden)]
+pub fn replayer_send<'c, K: Kind + 'c, S: Clone + std::fmt::Debug + 'c, T: 'c, F>(
+    f: F,
+) -> SendReplayer<'c, K, S>
+where
+    F: for<'w, 'x> FnMut(&mut Step<'w, 'x, K, S>, &Pass, usize) -> Result<T, Fail> + Send + 'c,
+{
+    Box::new(Keep(f, PhantomData))
+}
+
+/// The [`Replayer`] of a deferring stream: `Send`, see [`replayer_send`].
+pub type SendReplayer<'c, K, S> = Box<dyn Rerun<K, S> + Send + 'c>;
+
 /// What a matched step would have recorded, not yet recorded. The parse in
 /// memory records it only on its way to an error, once its fast pass has
 /// failed; so the stream parses the step again for it only once a failure
 /// comes (or a cut sets the records aside), and forgets it once the stream
 /// is past where its failures reached.
-struct Pending<'c, K: Kind, S> {
-    run: Replayer<'c, K, S>,
+struct Pending<X, S> {
+    run: X,
     rules: &'static [&'static str],
     /// The user state the replay starts from.
     state: S,
@@ -683,7 +706,7 @@ impl Ended {
     }
 }
 
-impl<K: Kind, S> Pending<'_, K, S> {
+impl<X, S> Pending<X, S> {
     /// The first byte of `buf` it parses again.
     fn start(&self) -> usize {
         match &self.what {
@@ -798,6 +821,9 @@ pub trait Source {
     const DEFER: bool;
     /// What the [`Probe`] of an `_each` step reads from.
     type Reader: Read;
+    /// How the stream keeps a step to parse again: [`Replayer`] for a
+    /// reader, [`SendReplayer`] for [`Deferred`].
+    type Replayer<'c, K: Kind, S>: Rerun<K, S>;
     /// The reader.
     fn reader(&mut self) -> &mut Self::Reader;
     /// What a deferring stream waits for; `None` for a reader.
@@ -807,6 +833,7 @@ pub trait Source {
 impl<R: Read> Source for R {
     const DEFER: bool = false;
     type Reader = R;
+    type Replayer<'c, K: Kind, S> = Replayer<'c, K, S>;
 
     #[inline(always)]
     fn reader(&mut self) -> &mut R {
@@ -831,6 +858,7 @@ pub struct Deferred {
 impl Source for Deferred {
     const DEFER: bool = true;
     type Reader = Blocked;
+    type Replayer<'c, K: Kind, S> = SendReplayer<'c, K, S>;
 
     fn reader(&mut self) -> &mut Blocked {
         &mut self.blocked
@@ -911,7 +939,7 @@ pub struct Stream<
     reaching: Vec<Reaching>,
     /// Matched steps whose records the diagnosing pass has not taken yet,
     /// oldest first: see [`Pending`].
-    pending: Vec<Pending<'c, K, S>>,
+    pending: Vec<Pending<R::Replayer<'c, K, S>, S>>,
     /// The input all in memory, under `WHOLE` ([`Stream::whole`]): the
     /// steps read it, not `buf`, and nothing is copied. Empty otherwise.
     src: &'c [u8],
@@ -1036,7 +1064,7 @@ impl<
     ) -> Result<T, ParseError>
     where
         F: for<'w, 'x> FnMut(&mut Step<'w, 'x, K, S>, &Pass, usize) -> Result<T, Fail>,
-        G: FnOnce() -> Replayer<'c, K, S>,
+        G: FnOnce() -> R::Replayer<'c, K, S>,
     {
         let mut f = |input: &mut Step<'_, '_, K, S>,
                      pass: &Pass,
@@ -1066,7 +1094,7 @@ impl<
             B::Shelf<'w>,
             Option<&mut Probe<'_>>,
         ) -> Result<T, Fail>,
-        G: FnOnce() -> Replayer<'c, K, S>,
+        G: FnOnce() -> R::Replayer<'c, K, S>,
     {
         let r = self.run::<T, F, G, true>(rules, &mut f, keep);
         self.finished(r)
@@ -1107,7 +1135,7 @@ impl<
     ) -> Result<bool, ParseError>
     where
         F: for<'w> FnMut(&mut Held<'w, K, S>, &Pass, usize, B::Shelf<'w>) -> Result<bool, Fail>,
-        G: FnOnce() -> Replayer<'c, K, S>,
+        G: FnOnce() -> R::Replayer<'c, K, S>,
     {
         let r = self.items_once(rules, n, &mut f, keep);
         self.finished(r)
@@ -1122,7 +1150,7 @@ impl<
     ) -> Result<bool, ParseError>
     where
         F: for<'w> FnMut(&mut Held<'w, K, S>, &Pass, usize, B::Shelf<'w>) -> Result<bool, Fail>,
-        G: FnOnce() -> Replayer<'c, K, S>,
+        G: FnOnce() -> R::Replayer<'c, K, S>,
     {
         let mode = self.context().diagnose;
         let zst = std::mem::size_of::<S>() == 0;
@@ -1320,7 +1348,7 @@ impl<
     ) -> Result<bool, ParseError>
     where
         F: for<'w> FnMut(&mut Held<'w, K, S>, &Pass, usize, B::Shelf<'w>) -> Result<bool, Fail>,
-        G: FnOnce() -> Replayer<'c, K, S>,
+        G: FnOnce() -> R::Replayer<'c, K, S>,
     {
         let last = pass.last;
         let diagnose = Pass {
@@ -1418,7 +1446,7 @@ impl<
     pub fn finish<F, G>(&mut self, f: F, keep: G) -> Result<(), ParseError>
     where
         F: for<'w, 'x> FnMut(&mut Step<'w, 'x, K, S>, &Pass, usize) -> Result<(), Fail>,
-        G: FnOnce() -> Replayer<'c, K, S>,
+        G: FnOnce() -> R::Replayer<'c, K, S>,
     {
         self.chunk(&[], f, keep)?;
         self.end_of_input()
@@ -1544,7 +1572,7 @@ impl<
             B::Shelf<'w>,
             Option<&mut Probe<'_>>,
         ) -> Result<T, Fail>,
-        G: FnOnce() -> Replayer<'c, K, S>,
+        G: FnOnce() -> R::Replayer<'c, K, S>,
     {
         let mut keep = Some(keep);
         let mode = self.context().diagnose;
@@ -1729,7 +1757,7 @@ impl<
         consumed: usize,
         reach: usize,
     ) where
-        G: FnOnce() -> Replayer<'c, K, S>,
+        G: FnOnce() -> R::Replayer<'c, K, S>,
     {
         let end = self.pos + consumed;
         let reach = if !TRACK {
@@ -1771,7 +1799,7 @@ impl<
         keep: G,
         reach: Option<usize>,
     ) where
-        G: FnOnce() -> Replayer<'c, K, S>,
+        G: FnOnce() -> R::Replayer<'c, K, S>,
     {
         let mut items = Ended {
             earlier: Vec::new(),

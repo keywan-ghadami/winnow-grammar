@@ -83,12 +83,13 @@ impl Codegen<'_> {
             self.streaming.set(true);
             self.plain_steps.set(false);
         }
-        let finish = |plain: bool| {
+        let finish = |plain: bool, send: bool| {
             let call = step_call(&view, &end_fn, &[], plain, (false, false, false));
-            let keep = step_keep(&kind, &view, &end_fn, &[]);
+            let keep = step_keep(&kind, &view, &end_fn, &[], send);
             quote! { #call, #keep }
         };
-        let (finish, slice_finish) = (finish(self.dual), finish(self.dual));
+        let async_finish = finish(self.dual, true);
+        let (finish, slice_finish) = (finish(self.dual, false), finish(self.dual, false));
         let slice_entry = self.stream_slice_fn(rule, &slice_body, &slice_finish, (&params, &names));
         let each_fn = if path.each {
             self.stream_each_fn(
@@ -102,7 +103,7 @@ impl Codegen<'_> {
         } else {
             quote! {}
         };
-        let async_fns = self.stream_async_fns(rule, path, (&view, &kind), &finish, &params);
+        let async_fns = self.stream_async_fns(rule, path, (&view, &kind), &async_finish, &params);
         quote_spanned! {span=>
             #helpers
             #each_fn
@@ -755,7 +756,13 @@ impl Codegen<'_> {
                 self.shelf_body.get(),
             ),
         );
-        let prefix_keep = step_keep(&self.stream_kind(), view, &prefix_fn, &clones(&params));
+        let prefix_keep = step_keep(
+            &self.stream_kind(),
+            view,
+            &prefix_fn,
+            &clones(&params),
+            self.async_body.get(),
+        );
         let stopped = chunk_stopped(self.each_body.get());
         let chunk = chunk_fn(self.each_body.get());
         let step = awaited(
@@ -837,7 +844,13 @@ impl Codegen<'_> {
                 self.shelf_body.get(),
             ),
         );
-        let suffix_keep = step_keep(&self.stream_kind(), view, &suffix_fn, &clones(&s_in));
+        let suffix_keep = step_keep(
+            &self.stream_kind(),
+            view,
+            &suffix_fn,
+            &clones(&s_in),
+            self.async_body.get(),
+        );
         let stopped = chunk_stopped(self.each_body.get());
         let chunk = chunk_fn(self.each_body.get());
         let step = awaited(
@@ -1040,6 +1053,7 @@ impl Codegen<'_> {
             &sep_arg,
             &args,
             &at_max_check(computed.as_deref(), *max, quote! { () }),
+            self.async_body.get(),
         );
         // The step is always taken into the reader's loop: called, it was a
         // frame of its own around the item rule every item, once that rule's
@@ -1319,6 +1333,14 @@ fn step_call(
     }
 }
 
+/// The runtime function that boxes a replay: `replayer_send` in the body of
+/// an async entry, whose `Deferred` stream keeps it in a `Send` box so that
+/// the entry's future is `Send` where its source, state and arguments are.
+fn replayer_fn(send: bool) -> syn::Ident {
+    let name = if send { "replayer_send" } else { "replayer" };
+    syn::Ident::new(name, Span::mixed_site())
+}
+
 /// The item of a streamed fold as the diagnosing pass parses it again
 /// (`rt::stream::Replayer`): its arguments as they are when the fold ends,
 /// nothing taken.
@@ -1329,15 +1351,17 @@ fn item_keep(
     sep_arg: &TokenStream,
     args: &[TokenStream],
     at_max: &TokenStream,
+    send: bool,
 ) -> TokenStream {
     let span = Span::mixed_site();
     let names: Vec<syn::Ident> = (0..args.len())
         .map(|i| format_ident!("__wg_keep{}", i, span = span))
         .collect();
+    let replayer = replayer_fn(send);
     quote_spanned! {span=>
         || {
             #(let #names = #args;)*
-            ::winnow_grammar::rt::stream::replayer::<#kind, __WgS, _, _>(
+            ::winnow_grammar::rt::stream::#replayer::<#kind, __WgS, _, _>(
                 move |input: &mut #view, _: &::winnow_grammar::rt::stream::Pass, __item: usize| {
                     #at_max
                     #item_fn::<_, ::winnow_grammar::ParseError>(
@@ -1359,15 +1383,17 @@ fn step_keep(
     view: &TokenStream,
     f: &syn::Ident,
     args: &[TokenStream],
+    send: bool,
 ) -> TokenStream {
     let span = Span::mixed_site();
     let names: Vec<syn::Ident> = (0..args.len())
         .map(|i| format_ident!("__wg_keep{}", i, span = span))
         .collect();
+    let replayer = replayer_fn(send);
     quote_spanned! {span=>
         || {
             #(let #names = #args;)*
-            ::winnow_grammar::rt::stream::replayer::<#kind, __WgS, _, _>(
+            ::winnow_grammar::rt::stream::#replayer::<#kind, __WgS, _, _>(
                 move |input: &mut #view, _: &::winnow_grammar::rt::stream::Pass, _: usize| {
                     #f::<_, ::winnow_grammar::ParseError>(
                         input, #(::core::clone::Clone::clone(&#names)),*
