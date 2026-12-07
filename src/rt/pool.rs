@@ -560,10 +560,16 @@ impl Shared {
 }
 
 /// Room for `cap` bytes that begins with `rest`: written once. The room
-/// after it is zeroed only as reads are handed it ([`Pool::zeroed`]).
-fn fresh(rest: &[u8], cap: usize) -> Vec<u8> {
+/// after it is zeroed only as reads are handed it ([`Pool::zeroed`]) -
+/// unless `read`, what the stream has read, is so much already that the
+/// room a read is given is the whole buffer ([`room_for`]): then it is
+/// zeroed here, at once, and no read has to ask for it.
+fn fresh(rest: &[u8], cap: usize, read: usize) -> Vec<u8> {
     let mut v = Vec::with_capacity(cap);
     v.extend_from_slice(rest);
+    if read.saturating_mul(super::reader::ROOM_GROWTH) >= cap {
+        v.resize(cap, 0);
+    }
     v
 }
 
@@ -812,7 +818,7 @@ impl Pool {
                 if old_cap == 0 {
                     self.allocated += 1;
                 }
-                let next = fresh(&buf.bytes(filled)[from..], cap);
+                let next = fresh(&buf.bytes(filled)[from..], cap, self.dropped + pos);
                 buf.replace(next);
             }
             self.cur.start = pos;
@@ -833,7 +839,7 @@ impl Pool {
             }
             got
         } else {
-            fresh(from_old, cap)
+            fresh(from_old, cap, self.dropped + pos)
         };
         let next = Seg {
             buf: Arc::new(Shared::new(next, Arc::clone(&self.home))),
