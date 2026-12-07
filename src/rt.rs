@@ -35,7 +35,9 @@ pub use pool::{Pool, Texts};
 pub use reader::{fold_reader, text_block, Reading};
 #[doc(hidden)]
 pub use reader::{Buf, Buffer, Shelved};
-pub use stream::{edge, edge_quoted, edge_reach, span_at, touch, AsyncRefill};
+pub use stream::{
+    edge, edge_exact, edge_quoted, edge_reach, edge_reach_exact, span_at, touch, AsyncRefill,
+};
 
 /// What a grammar reads: `&'a str` ([`ParseInput`](crate::ParseInput)) or, with `input bytes;`,
 /// `&'a [u8]` ([`ParseBytes`](crate::ParseBytes)) - ADR 25. Sealed: the two

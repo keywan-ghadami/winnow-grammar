@@ -13,7 +13,7 @@
 use super::Codegen;
 use proc_macro2::{Span, TokenStream};
 use quote::quote_spanned;
-use winnow_grammar_model::model::{Argument, GrammarDefinition, ModelPattern};
+use winnow_grammar_model::model::{Argument, GrammarDefinition, ModelPattern, Rule};
 
 /// The `k` of a grammar: the longest literal, and the furthest a built-in it
 /// uses looks.
@@ -292,6 +292,48 @@ fn swallows_far(
     }
 }
 
+/// Whether `p`, when it succeeds, looked at nothing past where it stopped: a
+/// literal, or a group, or a call of a rule of this grammar, whose every
+/// alternative ends with such a pattern. What it parsed before its last part
+/// is wrapped in `rt::edge` itself, so a success of `p` that ends at the end
+/// of its input does not depend on it, and `rt::edge_exact` notes only its
+/// failures: an item of a stream that ends where the input read so far ends
+/// is taken before the next read.
+pub fn ends_exact(p: &ModelPattern, rules: &[Rule], seen: &mut Vec<String>) -> bool {
+    let seq_ends_exact = |seq: &[ModelPattern], seen: &mut Vec<String>| {
+        seq.last().is_some_and(|q| ends_exact(q, rules, seen))
+    };
+    match p {
+        ModelPattern::Lit { .. } => true,
+        ModelPattern::Group { alts, .. } => {
+            !alts.is_empty() && alts.iter().all(|(seq, _, _)| seq_ends_exact(seq, seen))
+        }
+        ModelPattern::SpanBinding(q, _, _) => ends_exact(q, rules, seen),
+        ModelPattern::RuleCall {
+            rule_path, args, ..
+        } => {
+            let Some(name) = rule_path.get_ident().map(|i| i.to_string()) else {
+                return false;
+            };
+            if !args.is_empty() || seen.contains(&name) {
+                return false;
+            }
+            let Some(rule) = rules.iter().find(|r| r.name == name) else {
+                return false;
+            };
+            seen.push(name);
+            let exact = !rule.variants.is_empty()
+                && rule
+                    .variants
+                    .iter()
+                    .all(|v| seq_ends_exact(&v.pattern, seen));
+            seen.pop();
+            exact
+        }
+        _ => false,
+    }
+}
+
 impl Codegen<'_> {
     /// `p` wrapped in `rt::edge`, in a grammar that tracks edges; `p` as it
     /// is otherwise. `pattern` is what it parses, where that is known.
@@ -310,6 +352,13 @@ impl Codegen<'_> {
         };
         if quoted {
             quote_spanned! {span=> ::winnow_grammar::rt::edge_quoted(#k, b'"', #edge(#k, #p)) }
+        } else if pattern.is_some_and(|q| ends_exact(q, &self.grammar.rules, &mut Vec::new())) {
+            let edge = if self.reach {
+                quote_spanned! {span=> ::winnow_grammar::rt::edge_reach_exact }
+            } else {
+                quote_spanned! {span=> ::winnow_grammar::rt::edge_exact }
+            };
+            quote_spanned! {span=> #edge(#k, #p) }
         } else {
             quote_spanned! {span=> #edge(#k, #p) }
         }
