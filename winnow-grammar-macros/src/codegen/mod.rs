@@ -114,6 +114,10 @@ pub struct Codegen<'a> {
     /// stream that shelves is generated (ADR 30): its steps hand their
     /// shelf to the context their actions shelve through.
     pub shelf_body: std::cell::Cell<bool>,
+    /// Set while the body of a `parse_<rule>_reader_async` or
+    /// `parse_<rule>_reader_each_async` is generated: every step is called
+    /// again after the read it stopped for is awaited (`Stream::refill`).
+    pub async_body: std::cell::Cell<bool>,
     /// The rule whose code is being generated, for the items its context
     /// takes ([`Self::emits_bound`]): set by `generate_rule`, and to `WS`
     /// for the grammar's whitespace parser.
@@ -468,6 +472,7 @@ impl<'a> Codegen<'a> {
             each_body: std::cell::Cell::new(false),
             held_body: std::cell::Cell::new(false),
             shelf_body: std::cell::Cell::new(false),
+            async_body: std::cell::Cell::new(false),
             current_rule: RefCell::new(String::new()),
             emit_bounds: std::cell::OnceCell::new(),
             shelve_rules: std::cell::OnceCell::new(),
