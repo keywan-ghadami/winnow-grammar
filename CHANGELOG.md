@@ -5,6 +5,30 @@
 
 ### Added
 
+- **`parse_<rule>_reader_async`: a stream parsed inside a task, with no
+  thread (Nikaia: async stream entry, #3431).** Beside every
+  `parse_<rule>_reader` the grammar generates
+  `async fn parse_<rule>_reader_async(source: impl rt::AsyncRefill,
+  context, reading, ..)`, and beside `_reader_each` an
+  `async fn parse_<rule>_reader_each_async(.., each)`; a caller awaits it in
+  its task (`G::parse_x_reader_async(conn, &mut ctx, reading).await`). Only
+  the refill is awaited. `AsyncRefill` is one method,
+  `read(&mut self, &mut [u8]) -> impl Future<Output = io::Result<usize>>`;
+  no new dependency, any executor. The stream runs over a
+  `rt::stream::Deferred` source: where the end probe cannot answer without
+  a read, the step counts as touched and returns waiting; the entry rolls it
+  back, awaits the refill and parses the step again, so the results and
+  errors are the `&str` parse's at every cut of the input. The switch is the
+  source's type (`Source::DEFER`, a constant): the blocking entries and the
+  `&str` parsers expand token for token as before and count exactly the
+  instructions they did (callgrind, `--branch-sim=yes`, rows, long rows and
+  an `each` document, whole and in 1460-byte chunks: remainder 0 after the
+  start-up). The async entry costs about 100 instructions a read over the
+  blocking reader in chunks (0.03 to 0.06 % on rows and documents, 1.9 % on
+  8000-byte rows; 1350 a parse of a 185-byte message). Its future is not
+  `Send` (a rolled-back step's rerun is a `Box<dyn ..>`): it runs on a local
+  executor.
+
 - **`_state.shelve(text)`: items that view text an action made (ADR 30).**
   An action of a step of an `_each` entry keeps text of its own - a value
   with its escapes decoded - beside the input the step reads, and gets back
