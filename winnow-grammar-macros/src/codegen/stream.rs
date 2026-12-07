@@ -88,7 +88,7 @@ impl Codegen<'_> {
             let keep = step_keep(&kind, &view, &end_fn, &[], send);
             quote! { #call, #keep }
         };
-        let async_finish = finish(self.dual, true);
+        let async_finish = path.asynch.then(|| finish(self.dual, true));
         let (finish, slice_finish) = (finish(self.dual, false), finish(self.dual, false));
         let slice_entry = self.stream_slice_fn(rule, &slice_body, &slice_finish, (&params, &names));
         let each_fn = if path.each {
@@ -103,7 +103,10 @@ impl Codegen<'_> {
         } else {
             quote! {}
         };
-        let async_fns = self.stream_async_fns(rule, path, (&view, &kind), &async_finish, &params);
+        let async_fns = match &async_finish {
+            Some(f) => self.stream_async_fns(rule, path, (&view, &kind), f, &params),
+            None => quote! {},
+        };
         quote_spanned! {span=>
             #helpers
             #each_fn
@@ -135,8 +138,8 @@ impl Codegen<'_> {
         }
     }
 
-    /// `parse_<rule>_reader_async`, and `parse_<rule>_reader_each_async`
-    /// where the rule has `_each` entries: the reader functions over an
+    /// `#[stream(async)]`: `parse_<rule>_reader_async`, and
+    /// `parse_<rule>_reader_each_async` where the rule has `_each` entries: the reader functions over an
     /// [`AsyncRefill`](::winnow_grammar::rt::AsyncRefill), for a task. Their
     /// stream is `Deferred`: a step that needs bytes it does not have stops
     /// and is called again after the read is awaited (`awaited`), so that

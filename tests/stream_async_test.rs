@@ -174,7 +174,7 @@ fn agree<T: PartialEq + std::fmt::Debug>(
 
 grammar! {
     grammar Leaves {
-        #[stream]
+        #[stream(async)]
         pub file -> Vec<String> =
             "<" items:fold(item, Vec::new, |mut v: Vec<String>, i: String| { v.push(i); v }) ">"
             -> { items }
@@ -255,7 +255,7 @@ fn errors_cut_anywhere_agree_with_the_str_parse() {
 
 grammar! {
     grammar Docs {
-        #[stream(each)]
+        #[stream(each, async)]
         pub doc -> (String, usize) =
             "[" t:title ";" n:fold(entry, || 0usize, |n: usize, _e: (&str, i64)| n + 1) "]"
             -> { (t, n) }
@@ -374,7 +374,7 @@ fn a_break_ends_the_parse_and_reads_no_further() {
 
 grammar! {
     grammar Bounds {
-        #[stream]
+        #[stream(async)]
         pub bounded -> Vec<i64> =
             v:fold(item, Vec::new, |mut v: Vec<i64>, i: i64| { v.push(i); v },
                    sep = ",", min = 2, max = 3) ";"
@@ -478,22 +478,22 @@ fn a_task_that_reads_a_byte_at_a_time_parses_a_long_input() {
 
 grammar! {
     grammar Cuts {
-        #[stream]
+        #[stream(async)]
         pub far -> usize = _p:far_prefix n:fold(item, || 0usize, |n: usize, _i: ()| n + 1) eof -> { n }
         far_prefix -> () = ("!" "q" ";" "zz")? -> { () }
         item -> () = "!" => "q" "w" ";" -> { () }
 
-        #[stream]
+        #[stream(async)]
         pub open -> usize = "%" _o:abc => n:fold(hash, || 0usize, |n: usize, _h: ()| n + 1) -> { n }
         abc -> () = ("#" "y" "c" | "@" "b" "c")? -> { () }
         hash -> () = "#" => "y" ";" -> { () }
 
-        #[stream]
+        #[stream(async)]
         pub nest -> usize = "%" => n:lvl ";" -> { n }
         lvl -> usize = "(" _o:reach => n:fold(hash, || 0usize, |n: usize, _h: ()| n + 1) ")" -> { n }
         reach -> () = ("#" "y" ";" ")" "c")? -> { () }
 
-        #[stream]
+        #[stream(async)]
         pub retry -> usize = n:fold(hash, || 0usize, |n: usize, _h: ()| n + 1) _s:bang -> { n }
         bang -> () = "!" => "a" "b" "c" "d" "e" "f" "g" "h" "i" "j" -> { () }
     }
@@ -569,7 +569,7 @@ grammar! {
 
         // Each entry shelves its value made upper case and emits its words,
         // views of the shelved text; the rule's action emits `end`.
-        #[stream(each)]
+        #[stream(each, async)]
         pub doc -> usize =
             "%" n:fold(entry, || 0usize, |n: usize, _e: &str| n + 1) "."
             -> {
