@@ -1,11 +1,29 @@
 //! The room of a parse's sinks outlives the parse: `Spare::kept` hands out
 //! what the last parse on the thread put back, so a sink of two or more
-//! items allocates once per thread, not once per parse.
+//! items allocates once per thread, not once per parse. The first parse on a
+//! thread keeps nothing, so a program that parses once registers no
+//! destructor for the keep.
 
 use winnow_grammar::Spare;
 
+/// A parse whose sink grew to `n` items of `u64`, ended.
+fn parse(n: usize) {
+    let mut spare = Spare::kept();
+    let mut v: Vec<u64> = spare.take();
+    v.reserve(n);
+    spare.put(v);
+}
+
+#[test]
+fn the_first_parse_on_a_thread_keeps_nothing() {
+    parse(100);
+    let v: Vec<u64> = Spare::kept().take();
+    assert_eq!(v.capacity(), 0);
+}
+
 #[test]
 fn a_parse_starts_with_the_room_the_last_one_kept() {
+    parse(1);
     {
         let mut spare = Spare::kept();
         let mut v: Vec<u64> = spare.take();
@@ -31,16 +49,12 @@ fn a_parse_starts_with_the_room_the_last_one_kept() {
 
 #[test]
 fn a_parse_inside_another_leaves_the_larger_room() {
+    parse(1);
     let mut outer = Spare::kept();
     let mut big: Vec<u64> = outer.take();
     big.reserve(1000);
     outer.put(big);
-    {
-        let mut inner = Spare::kept();
-        let mut small: Vec<u64> = inner.take();
-        small.reserve(10);
-        inner.put(small);
-    }
+    parse(10);
     drop(outer);
     let v: Vec<u64> = Spare::kept().take();
     assert!(v.capacity() >= 1000);
@@ -48,11 +62,8 @@ fn a_parse_inside_another_leaves_the_larger_room() {
 
 #[test]
 fn a_room_of_another_size_is_not_handed_out() {
-    let mut spare = Spare::kept();
-    let mut v: Vec<u64> = spare.take();
-    v.reserve(50);
-    spare.put(v);
-    drop(spare);
+    parse(1);
+    parse(50);
     let mut spare = Spare::kept();
     let w: Vec<u8> = spare.take();
     assert_eq!(w.capacity(), 0);
