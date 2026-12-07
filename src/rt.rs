@@ -937,33 +937,9 @@ pub fn cut_begin<B: Slice, Cx: crate::Ctx>(input: &mut InputOf<B, Cx>) -> usize 
 #[doc(hidden)]
 #[inline]
 pub fn commit<B: Slice, Cx: crate::Ctx, E>(input: &mut InputOf<B, Cx>) -> Result<(), ErrMode<E>> {
-    // Only a full stash calls out to grow, and on the stash moved out of the
-    // context: given a pointer into the input, that call made every item of
-    // a fold reload the parse position from memory (Nikaia #3349).
-    let ctx = input.state.cx_mut();
-    let f = ctx.furthest.take();
-    if ctx.cut_stash.len() == ctx.cut_stash.capacity() {
-        let mut stash = core::mem::take(&mut ctx.cut_stash);
-        commit_grow(&mut stash);
-        ctx.cut_stash = stash;
-    }
-    // Not `push`: its own growing branch would call out with the pointer.
-    let stash = &mut ctx.cut_stash;
-    let len = stash.len();
-    // SAFETY: `len < capacity` after the test above, so slot `len` is
-    // allocated and uninitialised; writing it and counting it is `push`.
-    unsafe {
-        stash.as_mut_ptr().add(len).write(f);
-        stash.set_len(len + 1);
-    }
+    let f = input.state.cx_mut().furthest.take();
+    input.state.cx_mut().cut_stash.push(f);
     Ok(())
-}
-
-/// [`commit`] on a full stash.
-#[cold]
-#[inline(never)]
-fn commit_grow(stash: &mut Vec<Option<ParseError>>) {
-    stash.reserve(1);
 }
 
 /// The end of a cut scope: what [`commit`] set aside since `depth` competes
@@ -985,7 +961,8 @@ pub fn cut_end<B: Slice, Cx: crate::Ctx>(input: &mut InputOf<B, Cx>, depth: usiz
     if len > depth {
         // Tested as `len - 1 == depth`, so only `depth` stays live; and the
         // `None` is dropped by shortening the length, without the call `pop`
-        // makes to drop what it took.
+        // makes to drop what it took (`truncate`, which loops over what it
+        // drops, costs 4 to 24 instructions an item more).
         if len - 1 == depth && matches!(stash.get(depth), Some(None)) {
             // SAFETY: slot `depth` is the last and holds `None`, which owns
             // nothing; forgetting it is dropping it.

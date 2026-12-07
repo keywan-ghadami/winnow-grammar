@@ -311,19 +311,18 @@
   the stream and slice fold cases 4.0 to 4.6 % fewer, no case more in both
   builds.
 
-- **`commit` grows the stash cold, and `cut_end` drops the scope's `None`
-  without a call.** `commit` took the furthest error and pushed it; `push`'s
-  growing branch is a call given a pointer into the context, and with it
-  into the input, so every item of a fold reloaded the parse position from
-  memory. Now only a full stash calls out, to a `#[cold] #[inline(never)]`
-  `commit_grow` on the stash moved out with `mem::take`, and the entry is
-  written in place. `cut_end` tests `len - 1 == depth`, so only `depth`
-  stays live across the scope, and drops the scope's own `None` by
-  shortening the length instead of `pop`, which called the drop of what
-  it took. Behaviour is unchanged. Nikaia's 1BRC (`examples/1brc.nika`,
-  callgrind, 1 000 000 rows, instructions a row): 169.7 -> 162.8 optimized
-  and 173.7 -> 165.8 safe at one codegen unit, 174.9 -> 173.0 and
-  177.8 -> 175.9 at 16; `compare-perf.sh`: no case slower in both builds.
+- **`cut_end` drops the scope's `None` without a call.** The usual end of
+  a cut scope - one entry past `depth`, the scope's own `None` - is now
+  tested as `len - 1 == depth`, so only `depth` stays live across the
+  scope, and the `None` is dropped by shortening the length (`set_len`)
+  instead of `pop`, which called the drop of what it took; `truncate`
+  costs 4 to 24 instructions an item more than either. Every other case
+  goes to the cold `cut_end_pop` as before. Behaviour is unchanged.
+  `compare-perf.sh` (instructions an item, 16 codegen units / 1):
+  `cut_profile` stmts_cut -3 / -4, grouped_cut -4 / -3, stream_cut
+  -1 / -13, `slice_profile` doc_cut -0.6 / -14; a `fold` or `par_fold`
+  over a row with a cut -2 a row in both builds. (`commit` growing its
+  stash cold, measured with it, cost 2 to 7 an item and was left out.)
 
 - **`cut_end` inlines only the length test and the scope's own `None`.**
   The end of every cut scope ran a pop loop inlined into the rule, and LLVM
