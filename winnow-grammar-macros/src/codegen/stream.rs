@@ -198,7 +198,7 @@ impl Codegen<'_> {
                 ) -> ::core::result::Result<::core::ops::ControlFlow<__WgB, #ret>, ::winnow_grammar::ParseError> {
                     let mut __broken: ::core::option::Option<__WgB> = ::core::option::Option::None;
                     let __again = false;
-                    let mut __wg_spare = ::winnow_grammar::Spare::new();
+                    let mut __wg_spare = ::winnow_grammar::Spare::kept();
                     let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, ::winnow_grammar::rt::stream::Deferred, __WgS, #reach #buf_ty>::new(
                         ::core::default::Default::default(), context, reading, #k,
                     );
@@ -416,7 +416,7 @@ impl Codegen<'_> {
                 let mut __broken: ::core::option::Option<__WgB> = ::core::option::Option::None;
                 let __again = false;
                 // The room of the steps' sinks, from one attempt to the next.
-                let mut __wg_spare = ::winnow_grammar::Spare::new();
+                let mut __wg_spare = ::winnow_grammar::Spare::kept();
                 let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, _, __WgS, #reach #buf_ty>::new(
                     reader, context, reading, #k,
                 );
@@ -441,7 +441,7 @@ impl Codegen<'_> {
                     -> ::core::result::Result<::core::ops::ControlFlow<__WgB, #ret>, ::winnow_grammar::ParseError>
                 {
                     let mut __broken: ::core::option::Option<__WgB> = ::core::option::Option::None;
-                    let mut __wg_spare = ::winnow_grammar::Spare::new();
+                    let mut __wg_spare = ::winnow_grammar::Spare::kept();
                     let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, _, __WgS, #reach, true #whole_ty>::whole(
                         input, checked, context, #k,
                     );
@@ -540,7 +540,7 @@ impl Codegen<'_> {
                 mut each: impl for<'a> FnMut(&#item, ::winnow_grammar::rt::Hold<'a, #family>) -> ::core::ops::ControlFlow<__WgB>,
             ) -> ::core::result::Result<::core::ops::ControlFlow<__WgB, #ret>, ::winnow_grammar::ParseError> {
                 let mut __broken: ::core::option::Option<__WgB> = ::core::option::Option::None;
-                let mut __wg_spare = ::winnow_grammar::Spare::new();
+                let mut __wg_spare = ::winnow_grammar::Spare::kept();
                 let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, _, __WgS, #reach, false, ::winnow_grammar::rt::Pool>::new(
                     reader, context, reading, #k,
                 );
