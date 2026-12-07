@@ -11,8 +11,8 @@
 //! * a short input is never handed more than the first room;
 //! * an input many times the first room, read in pieces of 1460 bytes that
 //!   cross each growth of the room, parses to what the `&str` parse gives,
-//!   and the room handed grows past the first room but stays within twice
-//!   what has been read.
+//!   and the room handed grows past the first room but stays within
+//!   sixteen times what has been read.
 
 use std::cell::Cell;
 use std::future::Future;
@@ -34,9 +34,10 @@ grammar! {
 
 /// The room the first reads are handed, as `rt::reader` sets it.
 const FIRST_ROOM: usize = 4096;
+const GROWTH: usize = 16;
 
 /// At most `step` bytes a read; records the largest room handed, and the
-/// largest handed past twice what had been read (0 if none was).
+/// largest handed past sixteen times what had been read (0 if none was).
 struct Recorded<'d> {
     rest: &'d [u8],
     step: usize,
@@ -58,7 +59,7 @@ impl<'d> Recorded<'d> {
 
     fn take(&mut self, buf: &mut [u8]) -> usize {
         self.largest.set(self.largest.get().max(buf.len()));
-        if buf.len() > (2 * self.read).max(FIRST_ROOM) {
+        if buf.len() > (GROWTH * self.read).max(FIRST_ROOM) {
             self.past.set(self.past.get().max(buf.len()));
         }
         let n = self.step.min(buf.len()).min(self.rest.len());
@@ -109,7 +110,7 @@ enum Path {
 
 /// The parse of `input` along `path`, read `step` bytes at a time: its
 /// answer, the pairs seen, the largest room handed and the largest handed
-/// past twice what had been read.
+/// past sixteen times what had been read.
 fn parse(path: Path, input: &str, step: usize) -> (Answer, Seen, usize, usize) {
     let (largest, past) = (Cell::new(0), Cell::new(0));
     let src = Recorded::new(input, step, &largest, &past);
@@ -192,7 +193,10 @@ fn a_long_input_read_across_each_growth_of_the_room_agrees_with_the_str_parse() 
             assert_eq!(r.unwrap(), ControlFlow::Continue(n), "{path:?} {step}");
             assert_eq!(seen, want, "{path:?} {step}");
             assert!(largest > FIRST_ROOM, "{path:?} {step}: the room never grew");
-            assert_eq!(past, 0, "{path:?} {step}: a room past twice what was read");
+            assert_eq!(
+                past, 0,
+                "{path:?} {step}: a room past sixteen times what was read"
+            );
         }
     }
 }

@@ -293,6 +293,23 @@
 
 ### Performance
 
+- **A stream parse zeroes only the room it hands the next read.** A
+  `std::io::Read` may only be handed initialised bytes, so the reader's
+  buffer (`Buf`, the blocking, held and `AsyncRefill` paths alike) and each
+  pool buffer zeroed a whole block - 1 MiB by default - before the first
+  read: a message of 185 bytes paid for 1 MiB of `memset`, 98 % of its
+  parse. The room handed is now 4 KiB at first and sixteen times what has
+  been read after that, up to the block, so a parse of `n` bytes zeroes
+  `O(n)`; a pool buffer keeps how much of it is initialised and zeroes past
+  that only as the room grows, and `Buf` allocates the block at once and
+  zeroes it piece by piece, so the room grows in place. Output is
+  unchanged. Callgrind, 10 000 messages of 185 bytes in chunks of 1460:
+  10 670 M -> 225 M instructions (-97.9 %), 10 683 M -> 238 M through
+  `AsyncRefill`; large inputs, net of start-up: 5.8 MB of rows whole
+  -0.27 %, in chunks -0.15 %, 6 MB of long lines whole -6.4 %, the `&str`
+  parse unchanged (Nikaia: a stream parse zeroes a 1 MiB buffer before
+  reading, #3456).
+
 - **Off x86-64 the scan for two or three bytes is inline again.** The
   out-of-line `find_far` that keeps the SSE2 head small is out of line on
   x86-64 only; elsewhere there is no head, and the extra call in front of
