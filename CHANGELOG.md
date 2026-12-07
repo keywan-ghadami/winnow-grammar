@@ -311,6 +311,19 @@
   the stream and slice fold cases 4.0 to 4.6 % fewer, no case more in both
   builds.
 
+- **`cut_end` drops the scope's `None` without a call.** The usual end of
+  a cut scope - one entry past `depth`, the scope's own `None` - is now
+  tested as `len - 1 == depth`, so only `depth` stays live across the
+  scope, and the `None` is dropped by shortening the length (`set_len`)
+  instead of `pop`, which called the drop of what it took; `truncate`
+  costs 4 to 24 instructions an item more than either. Every other case
+  goes to the cold `cut_end_pop` as before. Behaviour is unchanged.
+  `compare-perf.sh` (instructions an item, 16 codegen units / 1):
+  `cut_profile` stmts_cut -3 / -4, grouped_cut -4 / -3, stream_cut
+  -1 / -13, `slice_profile` doc_cut -0.6 / -14; a `fold` or `par_fold`
+  over a row with a cut -2 a row in both builds. (`commit` growing its
+  stash cold, measured with it, cost 2 to 7 an item and was left out.)
+
 - **`cut_end` inlines only the length test and the scope's own `None`.**
   The end of every cut scope ran a pop loop inlined into the rule, and LLVM
   computed an element's address above the loop's test even where nothing
