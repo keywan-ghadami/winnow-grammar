@@ -172,6 +172,36 @@ impl AsciiClass {
         n
     }
 
+    /// How many leading bytes of `b` are **not** in the class: the
+    /// complement of [`run`](Self::run), with the same word test.
+    ///
+    /// This is a character loop `(not(digit) any)*` as a scan: it stops at
+    /// the first byte of the class, or at the end. A byte with its high bit
+    /// set is in no ASCII class, so the run goes through a multi-byte
+    /// character whole, and where it stops - before an ASCII byte, or at the
+    /// end - is a character boundary of a `&str`.
+    #[inline]
+    pub fn run_not(self, b: &[u8]) -> usize {
+        // The class right at the start is answered by one byte test, as in
+        // `run`.
+        if b.is_empty() || self.contains(b[0]) {
+            return 0;
+        }
+        let mut n = 0;
+        while n + 8 <= b.len() {
+            let w = u64::from_le_bytes(b[n..n + 8].try_into().expect("eight bytes"));
+            let inside = !self.out_mask(w) & HIGH;
+            if inside != 0 {
+                return n + (inside.trailing_zeros() as usize / 8);
+            }
+            n += 8;
+        }
+        while n < b.len() && !self.contains(b[n]) {
+            n += 1;
+        }
+        n
+    }
+
     /// [`run`](Self::run), continuing through characters that are not ASCII
     /// when `wide` accepts them - which is where the decoding that was
     /// deferred actually happens, and only there.

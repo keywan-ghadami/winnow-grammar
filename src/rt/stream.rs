@@ -95,6 +95,57 @@ where
     }
 }
 
+/// [`edge`] for a parser that looks at nothing past where it stops when it
+/// succeeds - a literal, or a group or rule whose every alternative ends with
+/// one: its success holds whatever follows, so only a failure where it began,
+/// within `k` bytes of the end, is noted. An item that ends exactly where the
+/// input read so far ends is then taken before the next read, not parsed
+/// again after it.
+#[inline(always)]
+pub fn edge_exact<B: Slice, Cx: crate::Ctx, O, P, E>(
+    k: usize,
+    mut p: P,
+) -> impl FnMut(&mut InputOf<B, Cx>) -> Result<O, ErrMode<E>>
+where
+    P: Parser<InputOf<B, Cx>, O, ErrMode<E>>,
+{
+    #[inline(always)]
+    move |input| {
+        let before = input.eof_offset();
+        let r = p.parse_next(input);
+        if r.is_err() && before < k {
+            input.state.cx_mut().touched = true;
+        }
+        r
+    }
+}
+
+/// [`edge_exact`] that also notes how far a failure got, as [`edge_reach`].
+#[inline(always)]
+pub fn edge_reach_exact<B: Slice, Cx: crate::Ctx, O, P, E>(
+    k: usize,
+    mut p: P,
+) -> impl FnMut(&mut InputOf<B, Cx>) -> Result<O, ErrMode<E>>
+where
+    P: Parser<InputOf<B, Cx>, O, ErrMode<E>>,
+{
+    #[inline(always)]
+    move |input| {
+        let before = input.eof_offset();
+        let r = p.parse_next(input);
+        if r.is_err() {
+            let at = before.min(input.eof_offset());
+            if at < input.state.cx_mut().reach {
+                input.state.cx_mut().reach = at;
+            }
+            if before < k {
+                input.state.cx_mut().touched = true;
+            }
+        }
+        r
+    }
+}
+
 /// [`edge`] for a quoted literal - `string`, whose scan for its closing
 /// quote has no bound: a failure is the end's doing when no closing `quote`
 /// follows the opening one in what the parser was given.

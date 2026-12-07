@@ -5,6 +5,19 @@
 
 ### Added
 
+- **A run that stops at an ASCII class is one word scan (Nikaia #3468).** A
+  character loop whose only terminator is a class built-in - `(not(digit)
+  any)*`, `(not(hex_digit) any)+`, `not(alpha1)`, and `until(digit)` - is
+  scanned with `rt::class_not` (`AsciiClass::run_not`, the complement of
+  `run`, eight bytes at a time) instead of three parser calls per character;
+  `digit*`, `digit+`, `hex_digit*` and `hex_digit+` in a lexical rule are
+  `rt::class`, as `digit0`/`digit1` already were, with the `expected a
+  digit` of the first element kept. A class beside a literal, or two
+  classes, stay a loop. Over bytes the scanned run is checked as text where
+  `text(…)` makes it so, as for a literal terminator. Results unchanged;
+  an IP scrubber's item step (`(not(digit) any)+ | digit+`) went from 323.6M
+  to the figure in Nikaia #3468's report.
+
 - **`parse_<rule>_reader_async`: a stream parsed inside a task, with no
   thread (Nikaia: async stream entry, #3431).** A stream rule marked
   `#[stream(async)]` (or `#[stream(each, async)]`) gets, beside its
@@ -495,6 +508,19 @@
   +0.48 % / +0.38 % on 200 000 spans (#43).
 
 ### Fixed
+
+- **A stream item that ends where the input read so far ends is taken
+  before the next read (Nikaia #3436).** `rt::edge` noted a parser that
+  succeeded within `k` bytes of the window's end as touching it, so an item
+  whose last part is a literal (`"[" w:until("]") "]" ";"`) and that ended
+  exactly at the end of a read was thrown away and parsed again after the
+  next read returned: a line-at-a-time `_reader_each` caller saw each item
+  one read late. A literal, or a group or a rule of the grammar whose every
+  alternative ends with one, looks at nothing past where it stops, so the
+  generator now wraps it in `rt::edge_exact` (`rt::edge_reach_exact`),
+  which notes only a failure where it began within `k` bytes of the end.
+  An item that ends with a parser that could take more (`i64`, a run)
+  still waits for the read. `tests/stream_item_at_end_test.rs`.
 
 - **A choice whose value nobody reads may have alternatives of different
   shapes (#59).** `("," | ":" not("x"))? "a"` failed to build with E0271:

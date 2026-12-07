@@ -35,7 +35,9 @@ pub use pool::{Pool, Texts};
 pub use reader::{fold_reader, text_block, Reading};
 #[doc(hidden)]
 pub use reader::{Buf, Buffer, Shelved};
-pub use stream::{edge, edge_quoted, edge_reach, span_at, touch, AsyncRefill};
+pub use stream::{
+    edge, edge_exact, edge_quoted, edge_reach, edge_reach_exact, span_at, touch, AsyncRefill,
+};
 
 /// What a grammar reads: `&'a str` ([`ParseInput`](crate::ParseInput)) or, with `input bytes;`,
 /// `&'a [u8]` ([`ParseBytes`](crate::ParseBytes)) - ADR 25. Sealed: the two
@@ -1789,6 +1791,27 @@ pub fn class<'a, Cx: crate::Ctx, E: RtError<'a, Cx>>(
             return Err(ErrMode::Backtrack(E::from_input(input)));
         }
         Ok(input.next_slice(n))
+    }
+}
+
+/// `(not(digit) any)*` and the like - a run of everything *but* a fixed
+/// ASCII class, scanned eight bytes at a time ([`AsciiClass::run_not`]).
+/// The character loop whose only terminator is a class built-in becomes this.
+///
+/// `min` is `0` or `1`, as in [`class`]. The run stops before an ASCII byte
+/// or at the end, both character boundaries, so the cut is unchecked.
+pub fn class_not<'a, Cx: crate::Ctx, E: RtError<'a, Cx>>(
+    class: AsciiClass,
+    min: usize,
+) -> impl FnMut(&mut ParseInputOf<'a, Cx>) -> Result<&'a str, ErrMode<E>> {
+    move |input| {
+        let n = class.run_not(input.as_bstr());
+        if n < min {
+            return Err(ErrMode::Backtrack(E::from_input(input)));
+        }
+        // SAFETY: `n` stops before an ASCII byte or at the end of the input,
+        // see `AsciiClass::run_not`.
+        Ok(unsafe { take_on_boundary(input, n) })
     }
 }
 
