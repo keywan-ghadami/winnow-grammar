@@ -36,6 +36,11 @@ pub struct StreamPath {
     /// `#[stream(each)]`: the rule also gets `parse_<rule>_reader_each`,
     /// which shows the caller every item as it is taken.
     pub each: bool,
+    /// `#[stream(async)]`: the rule also gets `parse_<rule>_reader_async`
+    /// (and `parse_<rule>_reader_each_async` with `each`), whose futures are
+    /// `Send` when what they hold is; the rule's stream path then needs its
+    /// arguments, and the fold's, to be `Send`.
+    pub asynch: bool,
 }
 
 /// One rule of a path.
@@ -58,21 +63,44 @@ impl Streams {
     }
 }
 
-/// `None` for a rule that is not a stream rule; `Some(each)` for one, `each`
-/// being whether `#[stream(each)]` asks for the reader that shows every item.
-fn is_stream(rule: &Rule) -> syn::Result<Option<bool>> {
+/// `None` for a rule that is not a stream rule; `Some((each, asynch))` for
+/// one: `each` being whether `#[stream(each)]` asks for the reader that shows
+/// every item, `asynch` whether `#[stream(async)]` asks for the readers over
+/// an `AsyncRefill`. The two may be given together, `#[stream(each, async)]`.
+fn is_stream(rule: &Rule) -> syn::Result<Option<(bool, bool)>> {
     for a in &rule.attrs {
         if a.path().is_ident(ATTR) {
-            return match &a.meta {
-                syn::Meta::Path(_) => Ok(Some(false)),
-                syn::Meta::List(l) if l.parse_args::<syn::Ident>().is_ok_and(|i| i == "each") => {
-                    Ok(Some(true))
-                }
-                _ => Err(syn::Error::new_spanned(
+            let wrong = || {
+                syn::Error::new_spanned(
                     a,
-                    "`#[stream]` takes no arguments but `each`: the path to the fold is found, \
-                     not named; `#[stream(each)]` adds `parse_<rule>_reader_each`",
-                )),
+                    "`#[stream]` takes no arguments but `each` and `async`: the path to the fold \
+                     is found, not named; `#[stream(each)]` adds `parse_<rule>_reader_each`, \
+                     `#[stream(async)]` adds `parse_<rule>_reader_async`",
+                )
+            };
+            return match &a.meta {
+                syn::Meta::Path(_) => Ok(Some((false, false))),
+                syn::Meta::List(l) => {
+                    let (mut each, mut asynch) = (false, false);
+                    let mut comma = false;
+                    for (i, t) in l.tokens.clone().into_iter().enumerate() {
+                        match t {
+                            TokenTree::Punct(p) if i % 2 == 1 && p.as_char() == ',' => comma = true,
+                            TokenTree::Ident(w) if i % 2 == 0 && w == "each" && !each => {
+                                (each, comma) = (true, false)
+                            }
+                            TokenTree::Ident(w) if i % 2 == 0 && w == "async" && !asynch => {
+                                (asynch, comma) = (true, false)
+                            }
+                            _ => return Err(wrong()),
+                        }
+                    }
+                    if comma || !(each || asynch) {
+                        return Err(wrong());
+                    }
+                    Ok(Some((each, asynch)))
+                }
+                _ => Err(wrong()),
             };
         }
     }
@@ -88,7 +116,7 @@ pub fn check(grammar: &GrammarDefinition, frames: &crate::frame::Frames) -> syn:
         .collect();
     let mut streams = Streams::default();
     for rule in &grammar.rules {
-        let Some(each) = is_stream(rule)? else {
+        let Some((each, asynch)) = is_stream(rule)? else {
             continue;
         };
         let name = rule.name.to_string();
@@ -131,7 +159,14 @@ pub fn check(grammar: &GrammarDefinition, frames: &crate::frame::Frames) -> syn:
             level.carried = carried;
             level.returned = returned;
         }
-        streams.paths.insert(name, StreamPath { levels, each });
+        streams.paths.insert(
+            name,
+            StreamPath {
+                levels,
+                each,
+                asynch,
+            },
+        );
     }
     Ok(streams)
 }
