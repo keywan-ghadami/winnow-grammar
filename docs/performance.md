@@ -54,6 +54,19 @@ memory around can still be slower - that is a case for the benchmarks.
    `PERF_TOLERANCE_PCT` percent (default 0.01) **in both builds** is a
    regression, and the script exits 1. A case slower in one build only is
    reported as a shift in the code layout: a warning, not a failure.
+5. **Net of `none`.** Every profile's first case, `none`, only starts the
+   program and builds the input. What it moves by is spent outside the
+   parser, and in every case of the example alike, so each case is judged
+   by its difference with `none`'s taken off; the table shows both. `none`
+   itself is never a regression; where it moves by more than the
+   tolerance, it is marked as a start-up shift. The shift is real but not
+   the change's: glibc's start-up (`pthread_getattr_np`, for the main
+   thread's stack) reads `/proc/self/maps` with `sscanf` up to `[stack]`,
+   and under Valgrind that file holds regions of Valgrind's own that split
+   differently with a binary a few bytes larger. In #69 and #70 every
+   `slice_profile` case moved by the same 2 000 to 4 700 instructions,
+   `none` included, all of them in `vfscanf` and `strtoul`, and three
+   cases came out as regressions that parsed exactly as before.
 
 The tolerance is not for noise - there is none - but for what differs between
 two different binaries outside the parser: with a different code layout even

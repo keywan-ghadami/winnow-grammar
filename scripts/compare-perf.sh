@@ -16,7 +16,9 @@
 # codegen-units 1. Exits 1 if a case executes more instructions on HEAD than
 # on BASE by more than PERF_TOLERANCE_PCT percent (default 0.01) in BOTH
 # builds; a case slower in one build only is a shift in the code layout and
-# a warning. Counts are deterministic - the same binary on the same input
+# a warning. Each case is judged net of its example's `none` case, which
+# only starts the program: what `none` moves by is start-up, spent in every
+# case alike. Counts are deterministic - the same binary on the same input
 # counts the same, run after run - so the tolerance only absorbs what differs
 # between two builds outside the parser. The table goes to stdout and, in
 # GitHub Actions, to the job summary.
@@ -90,26 +92,40 @@ refs() { # tree example case variant
         awk '/refs/ { gsub(",", "", $NF); print $NF }')
 }
 
-# One build's comparison of one case: "base head difference" and whether it
-# is slower than the tolerance allows.
-compare() { # example case variant identical
-    local a b diff pct
+# One build's counts of one case: "base head difference".
+counts() { # example case variant identical
+    local a b
     a=$(refs a "$1" "$2" "$3")
     if [ "$4" = true ]; then
-        echo "$a $a 0 (identical binary)"
+        echo "$a $a 0"
         return
     fi
     b=$(refs b "$1" "$2" "$3")
-    diff=$((b - a))
-    pct=$(awk -v a="$a" -v d="$diff" 'BEGIN { printf "%+.4f", 100 * d / a }')
-    echo "$a $b $diff ($pct %)"
+    echo "$a $b $((b - a))"
 }
 
-slower() { # "difference (pct %)"
-    local pct
-    case $1 in *" %)") ;; *) return 1 ;; esac
-    pct=$(sed -E 's/.*\(([-+0-9.]+) %\).*/\1/' <<<"$1")
-    awk -v p="$pct" -v t="$tolerance" 'BEGIN { exit !(p > t) }' 2>/dev/null
+pct() { # difference base
+    awk -v d="$1" -v a="$2" 'BEGIN { printf "%+.4f", 100 * d / a }'
+}
+
+over() { # difference base: more than the tolerance allows
+    awk -v p="$(pct "$1" "$2")" -v t="$tolerance" 'BEGIN { exit !(p > t) }'
+}
+
+# The difference column of one build. The verdict reads the difference
+# with `none`'s, `n`, taken off (see the loop below); where `none` moved by
+# more than the tolerance (`shown` true), that net difference follows.
+cell() { # difference base identical n shown
+    if [ "$3" = true ]; then
+        echo "0 (identical binary)"
+        return
+    fi
+    local out
+    out="$1 ($(pct "$1" "$2") %)"
+    if [ "$5" = true ]; then
+        out="$out; net of none: $(($1 - $4)) ($(pct $(($1 - $4)) "$2") %)"
+    fi
+    echo "$out"
 }
 
 report=$(mktemp)
@@ -158,13 +174,30 @@ for spec in "${profiles[@]}"; do
         done
         continue
     fi
+    # `none` - every profile's first case - only starts the program and
+    # builds the input. What it moves by is spent outside the parser and in
+    # every case of the example alike: glibc's start-up reads the process
+    # maps, whose lines (Valgrind's among them) follow the binary's size.
+    # So it is taken off each case's difference before the verdict, and
+    # `none` itself is never a regression.
+    n1=0 n2=0 shown1=false shown2=false
     for c in $cases; do
-        read -r a1 b1 d1 <<<"$(compare "$ex" "$c" default "${identical[0]}")"
-        read -r a2 b2 d2 <<<"$(compare "$ex" "$c" cgu1 "${identical[1]}")"
+        read -r a1 b1 d1 <<<"$(counts "$ex" "$c" default "${identical[0]}")"
+        read -r a2 b2 d2 <<<"$(counts "$ex" "$c" cgu1 "${identical[1]}")"
         verdict=""
+        if [ "$c" = none ]; then
+            n1=$d1 n2=$d2
+            over "${d1#-}" "$a1" && shown1=true
+            over "${d2#-}" "$a2" && shown2=true
+            if $shown1 || $shown2; then
+                verdict="start-up shift: taken off every case of $ex"
+            fi
+            echo "| $ex | $c | $a1 | $b1 | $(cell "$d1" "$a1" "${identical[0]}" 0 false) | $a2 | $b2 | $(cell "$d2" "$a2" "${identical[1]}" 0 false) | $verdict |" >>"$report"
+            continue
+        fi
         s1=false s2=false
-        slower "$d1" && s1=true
-        slower "$d2" && s2=true
+        over $((d1 - n1)) "$a1" && s1=true
+        over $((d2 - n2)) "$a2" && s2=true
         if $s1 && $s2; then
             verdict="**slower**"
             regressions=$((regressions + 1))
@@ -172,6 +205,8 @@ for spec in "${profiles[@]}"; do
             verdict="layout: slower in one build only"
             shifts=$((shifts + 1))
         fi
+        d1=$(cell "$d1" "$a1" "${identical[0]}" "$n1" "$shown1")
+        d2=$(cell "$d2" "$a2" "${identical[1]}" "$n2" "$shown2")
         echo "| $ex | $c | $a1 | $b1 | $d1 | $a2 | $b2 | $d2 | $verdict |" >>"$report"
     done
 done
