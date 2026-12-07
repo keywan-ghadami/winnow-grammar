@@ -487,6 +487,7 @@ impl Shared {
     }
 
     /// How much of it is initialised.
+    #[inline]
     fn init(&self) -> usize {
         self.init.load(Ordering::Relaxed)
     }
@@ -733,20 +734,33 @@ impl Pool {
     /// How much of a read of up to `n` bytes the buffer read into has room
     /// for, the room zeroed where it is not yet initialised: as much as is,
     /// or else what [`room_for`] gives, so that a short input zeroes a few
-    /// KiB, not the buffer's capacity.
+    /// KiB, not the buffer's capacity. Inline, since each read asks and
+    /// almost every one finds its room zeroed ([`Pool::zero_more`] zeroes).
+    #[inline(always)]
     fn zeroed(&mut self, n: usize) -> usize {
         let filled = self.cur.filled;
         let m = n.min(self.cur.buf.cap - filled);
-        let init = self.cur.buf.init() - filled;
-        if m <= init {
+        if filled + m <= self.cur.buf.init() {
             return m;
         }
+        self.zero_more(m)
+    }
+
+    /// [`Pool::zeroed`] where the room of a read of `m` bytes is not all
+    /// initialised. It zeroes what [`room_for`] gives for the whole buffer,
+    /// not for this read alone, so that the reads that follow in the same
+    /// buffer find their room zeroed.
+    #[cold]
+    #[inline(never)]
+    fn zero_more(&mut self, m: usize) -> usize {
+        let filled = self.cur.filled;
+        let init = self.cur.buf.init() - filled;
         let read = self.dropped + self.cur.start + filled;
-        let m = room_for(m, filled, read).max(init);
+        let zero = room_for(self.cur.buf.cap - filled, filled, read).max(init);
         // SAFETY: past what has been read, which is all anyone views; only
         // the stream reads into the buffer.
-        unsafe { self.cur.buf.zero_to(filled + m) };
-        m
+        unsafe { self.cur.buf.zero_to(filled + zero) };
+        m.min(zero)
     }
 
     /// Goes on with what lies from `pos` on - the start of the step not
