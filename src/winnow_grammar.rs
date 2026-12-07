@@ -801,14 +801,23 @@ std::thread_local! {
     /// The room the last parse on this thread left in its [`Spare`], for
     /// the next parse.
     static KEPT: std::cell::Cell<Spare> = const { std::cell::Cell::new(Spare::new()) };
+    /// Whether a parse on this thread has ended with room in its sinks. It
+    /// holds nothing to drop, so reading it registers no destructor.
+    static PARSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl Spare {
     /// The room the last parse on this thread kept, for a parse to start
     /// with; it goes back when the parse ends ([`KeptSpare`]). So a sink of
     /// two or more items allocates once per thread, not once per parse.
+    /// The first parse's room is freed, not kept: the thread's keep holds a room to
+    /// drop, so its first use registers a destructor for the thread, which
+    /// a program that parses once would pay for nothing.
     #[inline]
     pub fn kept() -> KeptSpare {
+        if !PARSED.try_with(std::cell::Cell::get).unwrap_or(false) {
+            return KeptSpare(Spare::new());
+        }
         KeptSpare(KEPT.try_with(std::cell::Cell::take).unwrap_or_default())
     }
 }
@@ -839,6 +848,13 @@ impl Drop for KeptSpare {
     #[inline]
     fn drop(&mut self) {
         if self.0.cap == 0 {
+            return;
+        }
+        // The first parse's room is freed with it (see `Spare::kept`).
+        if !PARSED
+            .try_with(|parsed| parsed.replace(true))
+            .unwrap_or(false)
+        {
             return;
         }
         let room = std::mem::take(&mut self.0);
