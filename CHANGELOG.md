@@ -396,6 +396,19 @@
 
 ### Fixed
 
+- **A stream item that ends where the input read so far ends is taken
+  before the next read (Nikaia #3436).** `rt::edge` noted a parser that
+  succeeded within `k` bytes of the window's end as touching it, so an item
+  whose last part is a literal (`"[" w:until("]") "]" ";"`) and that ended
+  exactly at the end of a read was thrown away and parsed again after the
+  next read returned: a line-at-a-time `_reader_each` caller saw each item
+  one read late. A literal, or a group or a rule of the grammar whose every
+  alternative ends with one, looks at nothing past where it stops, so the
+  generator now wraps it in `rt::edge_exact` (`rt::edge_reach_exact`),
+  which notes only a failure where it began within `k` bytes of the end.
+  An item that ends with a parser that could take more (`i64`, a run)
+  still waits for the read. `tests/stream_item_at_end_test.rs`.
+
 - **A choice whose value nobody reads may have alternatives of different
   shapes (#59).** `("," | ":" not("x"))? "a"` failed to build with E0271:
   the alternatives yield `&str` and `(&str, ())`, and `alt` needs one
