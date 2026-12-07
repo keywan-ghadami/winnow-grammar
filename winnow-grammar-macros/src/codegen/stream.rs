@@ -102,6 +102,7 @@ impl Codegen<'_> {
         } else {
             quote! {}
         };
+        let async_fns = self.stream_async_fns(rule, path, (&view, &kind), &finish, &params);
         quote_spanned! {span=>
             #helpers
             #each_fn
@@ -128,6 +129,104 @@ impl Codegen<'_> {
             }
 
             #slice_entry
+
+            #async_fns
+        }
+    }
+
+    /// `parse_<rule>_reader_async`, and `parse_<rule>_reader_each_async`
+    /// where the rule has `_each` entries: the reader functions over an
+    /// [`AsyncRefill`](::winnow_grammar::rt::AsyncRefill), for a task. Their
+    /// stream is `Deferred`: a step that needs bytes it does not have stops
+    /// and is called again after the read is awaited (`awaited`), so that
+    /// only the read is awaited (Nikaia issue 3431). The blocking reader's
+    /// body is another copy, which knows nothing of this.
+    fn stream_async_fns(
+        &self,
+        rule: &Rule,
+        path: &StreamPath,
+        (view, kind): (&TokenStream, &TokenStream),
+        finish: &TokenStream,
+        params: &[TokenStream],
+    ) -> TokenStream {
+        let span = Span::mixed_site();
+        let state_bound = self.state_bound();
+        let vis = &rule.vis;
+        let ret = &rule.return_type;
+        let (k, reach) = (self.edge_k, self.reach);
+        let async_fn = format_ident!("parse_{}_reader_async", rule.name, span = span);
+        let reader_doc = format!(
+            " [`parse_{}_reader`], reading from `source` in a task: only its reads are\n              awaited, the steps between two of them parse what has arrived. The answer\n              and the errors are those of the blocking reader.",
+            rule.name
+        );
+        self.async_body.set(true);
+        let body = self.with_plain_calls(false, || {
+            self.stream_level(path, 0, view, &mut TokenStream::new(), false)
+        });
+        self.async_body.set(false);
+        let end = awaited(true, quote_spanned! {span=> __stream.chunk(&[], #finish) });
+        let at_end = awaited(true, quote_spanned! {span=> __stream.end_of_input() });
+        let each = if path.each {
+            let each_fn = format_ident!("parse_{}_reader_each_async", rule.name, span = span);
+            let each_doc = format!(
+                " [`parse_{}_reader_each`], reading from `source` in a task, as\n              [`parse_{}_reader_async`] does.",
+                rule.name, rule.name
+            );
+            let (buf_ty, _) = self.each_buffer(path);
+            self.each_body.set(true);
+            self.async_body.set(true);
+            let body = self.with_plain_calls(false, || {
+                self.stream_level(path, 0, view, &mut TokenStream::new(), true)
+            });
+            self.async_body.set(false);
+            self.each_body.set(false);
+            self.shelf_body.set(false);
+            let item = self.stream_item_type(path);
+            quote_spanned! {span=>
+                #[doc = #each_doc]
+                #[allow(dead_code, non_snake_case, unused_mut, unused_variables, clippy::let_unit_value)]
+                #vis async fn #each_fn<__WgS: ::std::fmt::Debug + Clone #state_bound, __WgB>(
+                    mut source: impl ::winnow_grammar::rt::AsyncRefill,
+                    context: &mut ::winnow_grammar::ParseContext<__WgS>,
+                    reading: ::winnow_grammar::rt::Reading,
+                    #(#params,)*
+                    mut each: impl for<'a> FnMut(&#item) -> ::core::ops::ControlFlow<__WgB>,
+                ) -> ::core::result::Result<::core::ops::ControlFlow<__WgB, #ret>, ::winnow_grammar::ParseError> {
+                    let mut __broken: ::core::option::Option<__WgB> = ::core::option::Option::None;
+                    let __again = false;
+                    let mut __wg_spare = ::winnow_grammar::Spare::new();
+                    let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, ::winnow_grammar::rt::stream::Deferred, __WgS, #reach #buf_ty>::new(
+                        ::core::default::Default::default(), context, reading, #k,
+                    );
+                    __stream.context().emitting = true;
+                    let __value = #body;
+                    #end?;
+                    #at_end?;
+                    ::core::result::Result::Ok(::core::ops::ControlFlow::Continue(__value))
+                }
+            }
+        } else {
+            quote! {}
+        };
+        quote_spanned! {span=>
+            #[doc = #reader_doc]
+            #[allow(dead_code, non_snake_case, unused_mut, unused_variables, clippy::let_unit_value)]
+            #vis async fn #async_fn<__WgS: ::std::fmt::Debug + Clone #state_bound>(
+                mut source: impl ::winnow_grammar::rt::AsyncRefill,
+                context: &mut ::winnow_grammar::ParseContext<__WgS>,
+                reading: ::winnow_grammar::rt::Reading,
+                #(#params),*
+            ) -> ::core::result::Result<#ret, ::winnow_grammar::ParseError> {
+                let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, ::winnow_grammar::rt::stream::Deferred, __WgS, #reach>::new(
+                    ::core::default::Default::default(), context, reading, #k,
+                );
+                let __value = #body;
+                #end?;
+                #at_end?;
+                ::core::result::Result::Ok(__value)
+            }
+
+            #each
         }
     }
 
@@ -659,8 +758,12 @@ impl Codegen<'_> {
         let prefix_keep = step_keep(&self.stream_kind(), view, &prefix_fn, &clones(&params));
         let stopped = chunk_stopped(self.each_body.get());
         let chunk = chunk_fn(self.each_body.get());
+        let step = awaited(
+            self.async_body.get(),
+            quote_spanned! {span=> __stream.#chunk(&[#(#rules),*], #prefix_call, #prefix_keep) },
+        );
         let prefix = quote_spanned! {span=>
-            let __wg_chunk = __stream.#chunk(&[#(#rules),*], #prefix_call, #prefix_keep);
+            let __wg_chunk = #step;
             #stopped
             let ((#(#c_names,)*), (#(#a_names,)*)) = __wg_chunk?;
         };
@@ -737,8 +840,12 @@ impl Codegen<'_> {
         let suffix_keep = step_keep(&self.stream_kind(), view, &suffix_fn, &clones(&s_in));
         let stopped = chunk_stopped(self.each_body.get());
         let chunk = chunk_fn(self.each_body.get());
+        let step = awaited(
+            self.async_body.get(),
+            quote_spanned! {span=> __stream.#chunk(&[#(#rules),*], #suffix_call, #suffix_keep) },
+        );
         quote_spanned! {span=>
-            let __wg_chunk = __stream.#chunk(&[#(#rules),*], #suffix_call, #suffix_keep);
+            let __wg_chunk = #step;
             #stopped
             let (#(#r_names,)*) = __wg_chunk?;
         }
@@ -924,7 +1031,8 @@ impl Codegen<'_> {
         let held = self.held_body.get();
         let (tap, untap, stopped) = each_tap(each, held);
         let shelf_param = shelf_param(held, self.shelf_body.get());
-        let (bounds, at_max, short) = fold_bounds(computed.as_deref(), *min, *max);
+        let (bounds, at_max, short) =
+            fold_bounds(computed.as_deref(), *min, *max, self.async_body.get());
         let item_keep = item_keep(
             &self.stream_kind(),
             view,
@@ -939,12 +1047,8 @@ impl Codegen<'_> {
         // runs with `EdgeEmpty`, so that what the tracked copy reaches is
         // compiled apart from the plain copy (ADR 27 §3, *Per-mode copies*).
         let parse_item = self.item_parse(each, &item_fn, &sep_arg, &args);
-        quote_spanned! {span=>
-            #bounds
-            let mut __acc = ::core::option::Option::Some((#init)());
-            let mut __step = #step_fn(&__acc, #step);
-            let mut __n = 0usize;
-            while __stream.items(&[#(#rules),*], &mut __n, #[inline(always)] |input: &mut #held_view, pass: &::winnow_grammar::rt::stream::Pass, __item: usize, #shelf_param| {
+        let items = quote_spanned! {span=>
+            __stream.items(&[#(#rules),*], &mut __n, #[inline(always)] |input: &mut #held_view, pass: &::winnow_grammar::rt::stream::Pass, __item: usize, #shelf_param| {
                 #at_max
                 #parse_item
                 if ::winnow_grammar::rt::stream::commit(input, pass) {
@@ -955,7 +1059,15 @@ impl Codegen<'_> {
                     #untap
                     ::core::result::Result::Ok(false)
                 }
-            }, #item_keep)? {}
+            }, #item_keep)
+        };
+        let items = items_loop(self.async_body.get(), items);
+        quote_spanned! {span=>
+            #bounds
+            let mut __acc = ::core::option::Option::Some((#init)());
+            let mut __step = #step_fn(&__acc, #step);
+            let mut __n = 0usize;
+            #items
             #stopped
             #short
             let __path = __acc.take().expect("the accumulator is there");
@@ -1274,8 +1386,26 @@ fn fold_bounds(
     computed: Option<&FoldBounds>,
     min: usize,
     max: Option<usize>,
+    deferred: bool,
 ) -> (TokenStream, TokenStream, TokenStream) {
     let span = Span::mixed_site();
+    // A deferring stream's `short` may stop for the rest of a token: the
+    // complete error comes back from the read.
+    let fail = if deferred {
+        quote_spanned! {span=>
+            loop {
+                let __wg_e = __stream.short();
+                if !__stream.pending() {
+                    return ::core::result::Result::Err(__wg_e);
+                }
+                __stream.refill(&mut source).await?;
+            }
+        }
+    } else {
+        quote_spanned! {span=>
+            return ::core::result::Result::Err(__stream.short());
+        }
+    };
     // Computed sides (ADR 26 D3) are evaluated once, before the first
     // item; a `min` above the `max` fails as too few items would.
     let bounds = match computed {
@@ -1293,7 +1423,7 @@ fn fold_bounds(
                 let (__lo, __hi) = match ::winnow_grammar::rt::bounds(#lo, #hi) {
                     ::core::option::Option::Some(__b) => __b,
                     ::core::option::Option::None => {
-                        return ::core::result::Result::Err(__stream.short());
+                        #fail
                     }
                 };
             }
@@ -1307,19 +1437,61 @@ fn fold_bounds(
     let short = if computed.is_some() {
         quote_spanned! {span=>
             if __n < __lo {
-                return ::core::result::Result::Err(__stream.short());
+                #fail
             }
         }
     } else if min > 0 {
         quote_spanned! {span=>
             if __n < #min {
-                return ::core::result::Result::Err(__stream.short());
+                #fail
             }
         }
     } else {
         quote! {}
     };
     (bounds, at_max, short)
+}
+
+/// The loop of a fold's items step, `items` the call: while it took an
+/// item. A deferring stream's items stop for every read: the step is called
+/// again after it, and goes on with the item it stopped at.
+fn items_loop(deferred: bool, items: TokenStream) -> TokenStream {
+    let span = Span::mixed_site();
+    if !deferred {
+        return quote_spanned! {span=>
+            while #items? {}
+        };
+    }
+    let items = awaited(true, items);
+    quote_spanned! {span=>
+        loop {
+            let __wg_more = #items?;
+            if !__wg_more {
+                break;
+            }
+        }
+    }
+}
+
+/// `call`, a step of the stream; for a deferring stream (`async_body`),
+/// called again after each read it stops for ([`Stream::pending`]), until
+/// it returns what it parsed.
+fn awaited(deferred: bool, call: TokenStream) -> TokenStream {
+    if !deferred {
+        return call;
+    }
+    let span = Span::mixed_site();
+    quote_spanned! {span=>
+        loop {
+            let __wg_r = #call;
+            match __wg_r {
+                ::core::result::Result::Err(_) if __stream.pending() => {
+                    __stream.refill(&mut source).await?;
+                }
+                __wg_r => break __wg_r,
+            }
+        }
+    }
 }
 
 /// The check that ends a streamed fold at `max = N`: past the N-th item the
