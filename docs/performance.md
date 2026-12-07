@@ -117,7 +117,11 @@ the source:
   +200 000 instructions (ADR 28).
 * **valgrind** and the C library: the count includes what libc's `memcpy`
   and the dynamic loader run, which can differ between versions and
-  machines; recorded so that a difference there can be ruled out.
+  machines; recorded so that a difference there can be ruled out. Under
+  valgrind glibc sees valgrind's cache sizes and would copy a block of 1 MiB
+  or more with a loop callgrind counts far lower than the `rep movsb` it uses
+  natively for such blocks; `scripts/perf-glibc.sh` fixes that threshold
+  above the blocks a stream reads, the same on every machine.
 
 So every number of instructions that is written down - in a pull request,
 an ADR, the CHANGELOG - says what it was measured with: the rustc version
