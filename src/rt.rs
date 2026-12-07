@@ -1678,6 +1678,27 @@ pub fn class<'a, Cx: crate::Ctx, E: RtError<'a, Cx>>(
     }
 }
 
+/// `(not(digit) any)*` and the like - a run of everything *but* a fixed
+/// ASCII class, scanned eight bytes at a time ([`AsciiClass::run_not`]).
+/// The character loop whose only terminator is a class built-in becomes this.
+///
+/// `min` is `0` or `1`, as in [`class`]. The run stops before an ASCII byte
+/// or at the end, both character boundaries, so the cut is unchecked.
+pub fn class_not<'a, Cx: crate::Ctx, E: RtError<'a, Cx>>(
+    class: AsciiClass,
+    min: usize,
+) -> impl FnMut(&mut ParseInputOf<'a, Cx>) -> Result<&'a str, ErrMode<E>> {
+    move |input| {
+        let n = class.run_not(input.as_bstr());
+        if n < min {
+            return Err(ErrMode::Backtrack(E::from_input(input)));
+        }
+        // SAFETY: `n` stops before an ASCII byte or at the end of the input,
+        // see `AsciiClass::run_not`.
+        Ok(unsafe { take_on_boundary(input, n) })
+    }
+}
+
 /// The digits of a decimal integer at the start of `b`: `0` alone, or `1`-`9`
 /// and the digits after it - what winnow's `dec_uint` takes. 0 when there is
 /// none.

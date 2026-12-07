@@ -5,6 +5,19 @@
 
 ### Added
 
+- **A run that stops at an ASCII class is one word scan (Nikaia #3468).** A
+  character loop whose only terminator is a class built-in - `(not(digit)
+  any)*`, `(not(hex_digit) any)+`, `not(alpha1)`, and `until(digit)` - is
+  scanned with `rt::class_not` (`AsciiClass::run_not`, the complement of
+  `run`, eight bytes at a time) instead of three parser calls per character;
+  `digit*`, `digit+`, `hex_digit*` and `hex_digit+` in a lexical rule are
+  `rt::class`, as `digit0`/`digit1` already were, with the `expected a
+  digit` of the first element kept. A class beside a literal, or two
+  classes, stay a loop. Over bytes the scanned run is checked as text where
+  `text(…)` makes it so, as for a literal terminator. Results unchanged;
+  an IP scrubber's item step (`(not(digit) any)+ | digit+`) went from 323.6M
+  to the figure in Nikaia #3468's report.
+
 - **`parse_<rule>_reader_async`: a stream parsed inside a task, with no
   thread (Nikaia: async stream entry, #3431).** A stream rule marked
   `#[stream(async)]` (or `#[stream(each, async)]`) gets, beside its

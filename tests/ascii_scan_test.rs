@@ -119,3 +119,46 @@ fn the_wide_continuation_agrees_with_a_character_walk() {
         );
     }
 }
+
+/// What `run_not` must agree with: the complement of the class, byte by byte.
+fn by_byte_not(class: AsciiClass, b: &[u8]) -> usize {
+    b.iter().take_while(|&&c| !class.contains(c)).count()
+}
+
+#[test]
+fn the_complement_scan_agrees_with_the_byte_definition_everywhere() {
+    for (name, class) in CLASSES {
+        let other = (0u8..=255).find(|&b| !class.contains(b)).expect("not all");
+        for offset in 0..20usize {
+            for byte in 0u8..=255 {
+                let mut buf = vec![other; 20];
+                buf[offset] = byte;
+                assert_eq!(
+                    class.run_not(&buf),
+                    by_byte_not(class, &buf),
+                    "{name}: byte {byte:#04x} at offset {offset}"
+                );
+            }
+        }
+        for len in 0..9usize {
+            for byte in 0u8..=255 {
+                let buf = vec![byte; len];
+                assert_eq!(
+                    class.run_not(&buf),
+                    by_byte_not(class, &buf),
+                    "{name}: {len} x {byte:#04x}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_complement_never_stops_inside_a_character() {
+    for (name, class) in CLASSES {
+        for s in ["Grüße 東京 1", "ü1", "東京", "a\u{10348}b7"] {
+            let n = class.run_not(s.as_bytes());
+            assert!(s.is_char_boundary(n), "{name}: {s:?} at {n}");
+        }
+    }
+}
