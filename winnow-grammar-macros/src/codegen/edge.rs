@@ -335,6 +335,14 @@ pub fn ends_exact(p: &ModelPattern, rules: &[Rule], seen: &mut Vec<String>) -> b
 }
 
 impl Codegen<'_> {
+    /// `f` with `inexact` set: for the inner pattern of a repetition.
+    pub fn in_repetition<T>(&self, f: impl FnOnce() -> T) -> T {
+        let was = self.inexact.replace(true);
+        let r = f();
+        self.inexact.set(was);
+        r
+    }
+
     /// `p` wrapped in `rt::edge`, in a grammar that tracks edges; `p` as it
     /// is otherwise. `pattern` is what it parses, where that is known.
     pub fn edge(&self, p: TokenStream, pattern: Option<&ModelPattern>) -> TokenStream {
@@ -352,7 +360,9 @@ impl Codegen<'_> {
         };
         if quoted {
             quote_spanned! {span=> ::winnow_grammar::rt::edge_quoted(#k, b'"', #edge(#k, #p)) }
-        } else if pattern.is_some_and(|q| ends_exact(q, &self.grammar.rules, &mut Vec::new())) {
+        } else if !self.inexact.get()
+            && pattern.is_some_and(|q| ends_exact(q, &self.grammar.rules, &mut Vec::new()))
+        {
             let edge = if self.reach {
                 quote_spanned! {span=> ::winnow_grammar::rt::edge_reach_exact }
             } else {
