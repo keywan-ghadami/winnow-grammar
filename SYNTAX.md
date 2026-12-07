@@ -1362,6 +1362,62 @@ std::thread::scope(|s| {
 The items cross threads, so they are owned and `Send`, and so is the user
 state. `tests/stream_each_test.rs` does exactly this.
 
+### Reading in a task: `#[stream(async)]`
+
+A source that is awaited - a socket of an async runtime, a body that
+arrives in pieces - is read without a thread of its own when the rule is
+marked `#[stream(async)]` (or `#[stream(each, async)]`). Next to
+`parse_<rule>_reader` (and `parse_<rule>_reader_each`) it gets
+
+```text
+async fn parse_<rule>_reader_async<__WgS>(
+    source: impl rt::AsyncRefill,
+    context: &mut ParseContext<__WgS>,
+    reading: Reading,
+    params…,
+) -> Result<T, ParseError>
+
+async fn parse_<rule>_reader_each_async<__WgS, __WgB>(
+    source: impl rt::AsyncRefill, context, reading, params…,
+    each: impl FnMut(&Item) -> ControlFlow<__WgB>,
+) -> Result<ControlFlow<__WgB, T>, ParseError>
+```
+
+`rt::AsyncRefill` is one method, the awaited twin of `Read::read`: no
+dependency on a runtime, any executor drives it.
+
+```rust,ignore
+use winnow_grammar::rt::{AsyncRefill, Reading};
+
+struct Conn(/* the runtime's socket */);
+
+impl AsyncRefill for Conn {
+    async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        // the runtime's read: `Ok(0)` is the end, `Interrupted` is asked again
+    }
+}
+
+let doc = Records::parse_doc_reader_async(conn, &mut context, Reading::default()).await?;
+```
+
+Only the reads are awaited: the steps between two reads parse what has
+arrived, as the blocking reader's do. A step that would need a byte not yet
+read stops, is rolled back, and is parsed again once the read is awaited, so
+the value and the errors are those of `parse_<rule>_reader` and of the parse
+in memory, however the input is cut.
+
+* The future is `Send` where the source, the user state, the parameters and
+  `each` are, so a multi-threaded executor may move it between threads. For
+  that the arguments of the rules on the stream's path and of the fold's
+  items must be `Send` under `#[stream(async)]` (an `Rc` there does not
+  compile); a plain `#[stream]` asks nothing of them.
+* Only a rule marked `async` gets these functions: a plain `#[stream]`
+  generates what it did, and its blocking entries cost what they did.
+  `parse_<rule>_reader_each_held` has no async twin.
+
+`tests/stream_async_test.rs` checks every cut of its inputs against the
+parse in memory.
+
 ### Values from any action: `emit`
 
 `each` sees the items of the fold at the top. A value that is found deeper -

@@ -29,4 +29,5 @@ setting() { # KEY ENV DEFAULT
 cgu=$(setting codegen-units CARGO_PROFILE_RELEASE_CODEGEN_UNITS "16 (default)")
 lto=$(setting lto CARGO_PROFILE_RELEASE_LTO "false (default)")
 
-echo "Measured with rustc $release ($commit, LLVM $llvm), $valgrind_v; release profile: codegen-units $cgu, lto $lto."
+tunables=${GLIBC_TUNABLES:+; GLIBC_TUNABLES=$GLIBC_TUNABLES}
+echo "Measured with rustc $release ($commit, LLVM $llvm), $valgrind_v; release profile: codegen-units $cgu, lto $lto$tunables."

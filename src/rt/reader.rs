@@ -12,8 +12,9 @@ use std::io::Read;
 use winnow::stream::{LocatingSlice, Stream};
 
 /// A read buffer: `data[..filled]` is what has been read. The rest of
-/// `data` is zeroed once, when it grows, so that a read of a few bytes does
-/// not clear a block's worth first.
+/// `data` is zeroed once, when it grows, and it grows only by the room the
+/// next read is handed ([`room_for`]): a parse of a few bytes zeroes a few
+/// KiB, not a block.
 ///
 /// It also keeps count of the lines it has dropped, so that an error can say
 /// where it is when its input is gone ([`Buf::excerpt`]).
@@ -56,11 +57,7 @@ impl Buf {
         let n = n.max(1);
         let free = self.data.len() - self.filled;
         if free < n && !(self.short && free > 0) {
-            let need = self.filled + n;
-            // A move, at most, of what has been read.
-            #[cfg(test)]
-            copied::add(self.filled);
-            self.data.resize(need.max(self.data.len() * 2), 0);
+            self.grow(n);
         }
         let end = (self.filled + n).min(self.data.len());
         let got = reader.read(&mut self.data[self.filled..end])?;
@@ -69,14 +66,46 @@ impl Buf {
         Ok(got)
     }
 
+    /// The room [`Buf::read_from`] reads up to `n` bytes into, made as it
+    /// makes it, for a read made elsewhere ([`Buffer::room`]); what went
+    /// there is counted with [`Buf::extend_read`].
+    pub(crate) fn room(&mut self, n: usize) -> &mut [u8] {
+        let n = n.max(1);
+        let free = self.data.len() - self.filled;
+        if free < n && !(self.short && free > 0) {
+            self.grow(n);
+        }
+        let end = (self.filled + n).min(self.data.len());
+        &mut self.data[self.filled..end]
+    }
+
     /// Room for a read past what has been read, made as [`Buf::read_from`]
     /// makes it for `n` bytes, where there is none.
     pub(crate) fn reserve(&mut self, n: usize) {
         if self.data.len() == self.filled {
-            let need = self.filled + n.max(1);
-            #[cfg(test)]
-            copied::add(self.filled);
-            self.data.resize(need.max(self.data.len() * 2), 0);
+            self.grow(n.max(1));
+        }
+    }
+
+    /// Zeroed room past what has been read for a read of `n` bytes, as
+    /// much of it as [`room_for`] gives where there is less: at least
+    /// double what there was, so that the moves of a growing buffer stay
+    /// within what it holds. What a read of `n` bytes may come to is
+    /// allocated with the first of these, so that the room grows in place.
+    fn grow(&mut self, n: usize) {
+        let want = room_for(n, self.filled, self.dropped + self.filled);
+        if self.data.len() - self.filled < want {
+            let need = (self.filled + want).max(self.data.len() * 2);
+            if need > self.data.capacity() {
+                // A move, at most, of what has been read.
+                #[cfg(test)]
+                copied::add(self.filled);
+                // Room for the whole read is allocated, not zeroed, at
+                // once, so that the room growing towards it is not moved.
+                let whole = self.filled.saturating_add(n).max(need);
+                self.data.reserve_exact(whole - self.data.len());
+            }
+            self.data.resize(need, 0);
         }
     }
 
@@ -195,6 +224,17 @@ pub trait Buffer {
         pos: usize,
         visible: usize,
     ) -> std::io::Result<usize>;
+    /// The room [`Buffer::read_from`] would read into, for a read the
+    /// stream's caller makes ([`Stream::refill`](super::stream::Stream::refill)):
+    /// made as it makes it, failing where it fails. What went there is
+    /// counted with [`Buffer::extend_read`], `asked` the room's length.
+    fn room(
+        &mut self,
+        n: usize,
+        keep: usize,
+        pos: usize,
+        visible: usize,
+    ) -> std::io::Result<&mut [u8]>;
     /// Room for a read past what has been read where there is none, as
     /// [`Buffer::read_from`] would make it, and fails where it would.
     fn reserve(&mut self, n: usize, keep: usize, pos: usize, visible: usize)
@@ -255,6 +295,10 @@ impl Buffer for Buf {
         _: usize,
     ) -> std::io::Result<usize> {
         Buf::read_from(self, reader, n)
+    }
+
+    fn room(&mut self, n: usize, _: usize, _: usize, _: usize) -> std::io::Result<&mut [u8]> {
+        Ok(Buf::room(self, n))
     }
 
     fn reserve(&mut self, n: usize, _: usize, _: usize, _: usize) -> std::io::Result<()> {
@@ -338,6 +382,16 @@ impl Buffer for Shelved {
         visible: usize,
     ) -> std::io::Result<usize> {
         Buffer::read_from(&mut self.buf, reader, n, keep, pos, visible)
+    }
+
+    fn room(
+        &mut self,
+        n: usize,
+        keep: usize,
+        pos: usize,
+        visible: usize,
+    ) -> std::io::Result<&mut [u8]> {
+        Buffer::room(&mut self.buf, n, keep, pos, visible)
     }
 
     fn reserve(
@@ -462,6 +516,32 @@ pub(crate) fn count_lines(b: &[u8]) -> usize {
         .sum()
 }
 
+/// The room a read is handed when there is not enough zeroed room past what
+/// has been read: none below a page.
+pub(crate) const FIRST_ROOM: usize = 4096;
+
+/// How many times what has been read the room grows to. Sixteen, not two:
+/// a reader that fills each room reaches a 1 MiB block in three reads, not
+/// nine, so the first block of a long input is not copied in pieces (each
+/// below `memcpy`'s large-copy path), and a parse of `m` bytes still zeroes
+/// at most `16 m` past the first room.
+pub(crate) const ROOM_GROWTH: usize = 16;
+
+/// **How much room to zero for a read of `n` bytes** into a buffer holding
+/// `filled` bytes, after `read` bytes of the stream: all of `n` once the
+/// input has turned out as long as that, else up to a buffer of
+/// [`ROOM_GROWTH`] times what has been read, and of [`FIRST_ROOM`] at first.
+/// The bound is on the buffer, not on the room past `filled`, so that the
+/// buffer grows to 4 KiB, 64 KiB, 1 MiB, not to 68 KiB and 1 MiB + 68 KiB;
+/// it leaves room, since `filled <= read`. A
+/// `std::io::Read` may only be handed initialised bytes, so a buffer zeroes
+/// the room it hands; grown like this, a parse of `m` bytes zeroes `O(m)`,
+/// not a block (`Reading::block`, 1 MiB by default) per parse.
+#[inline]
+pub(crate) fn room_for(n: usize, filled: usize, read: usize) -> usize {
+    n.min(read.saturating_mul(ROOM_GROWTH).max(FIRST_ROOM) - filled)
+}
+
 /// How `parse_<rule>_reader` reads: the size of a read, and the bound on what
 /// may follow the last boundary.
 ///
@@ -474,7 +554,10 @@ pub(crate) fn count_lines(b: &[u8]) -> usize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Reading {
-    /// Bytes asked of the reader per step; `0` is read as `1`.
+    /// Bytes asked of the reader per step; `0` is read as `1`. The first
+    /// reads of a stream are asked less where the buffer has no zeroed room
+    /// for a block yet: sixteen times what has been read so far, and 4 KiB
+    /// at first, so that a short input does not zero a block of room.
     pub block: usize,
     /// The longest stretch without a boundary that is waited out.
     pub max_frame: usize,

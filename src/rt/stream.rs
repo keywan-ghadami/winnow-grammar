@@ -25,6 +25,7 @@
 use super::{reader, Input, InputOf, Slice, TRIVIA_UNSEEN};
 use crate::error::{Diagnostics, ParseError};
 use crate::{Diagnose, ParseContext};
+use std::future::Future;
 use std::io::Read;
 use std::marker::PhantomData;
 use winnow::error::{EmptyError, ErrMode};
@@ -614,6 +615,13 @@ where
     }
 }
 
+impl<K: Kind, S, X: Rerun<K, S> + ?Sized> Rerun<K, S> for Box<X> {
+    #[inline(always)]
+    fn rerun(&mut self, input: &mut Step<'_, '_, K, S>, pass: &Pass, n: usize) -> Result<(), Fail> {
+        (**self).rerun(input, pass, n)
+    }
+}
+
 /// A [`Replayer`] of `f`.
 #[doc(hidden)]
 pub fn replayer<'c, K: Kind + 'c, S: Clone + std::fmt::Debug + 'c, T: 'c, F>(
@@ -625,13 +633,29 @@ where
     Box::new(Keep(f, PhantomData))
 }
 
+/// A [`Replayer`] of `f` that a thread may take with it: the replayer of a
+/// deferring stream ([`Deferred`]), so that the future of an async parse is
+/// `Send` where its source, state and arguments are.
+#[doc(hidden)]
+pub fn replayer_send<'c, K: Kind + 'c, S: Clone + std::fmt::Debug + 'c, T: 'c, F>(
+    f: F,
+) -> SendReplayer<'c, K, S>
+where
+    F: for<'w, 'x> FnMut(&mut Step<'w, 'x, K, S>, &Pass, usize) -> Result<T, Fail> + Send + 'c,
+{
+    Box::new(Keep(f, PhantomData))
+}
+
+/// The [`Replayer`] of a deferring stream: `Send`, see [`replayer_send`].
+pub type SendReplayer<'c, K, S> = Box<dyn Rerun<K, S> + Send + 'c>;
+
 /// What a matched step would have recorded, not yet recorded. The parse in
 /// memory records it only on its way to an error, once its fast pass has
 /// failed; so the stream parses the step again for it only once a failure
 /// comes (or a cut sets the records aside), and forgets it once the stream
 /// is past where its failures reached.
-struct Pending<'c, K: Kind, S> {
-    run: Replayer<'c, K, S>,
+struct Pending<X, S> {
+    run: X,
     rules: &'static [&'static str],
     /// The user state the replay starts from.
     state: S,
@@ -682,7 +706,7 @@ impl Ended {
     }
 }
 
-impl<K: Kind, S> Pending<'_, K, S> {
+impl<X, S> Pending<X, S> {
     /// The first byte of `buf` it parses again.
     fn start(&self) -> usize {
         match &self.what {
@@ -768,6 +792,111 @@ macro_rules! window {
     };
 }
 
+/// **A source of bytes that is awaited** (Nikaia issue 3431): what
+/// `parse_<rule>_reader_async` reads from, in a task, with no thread. One
+/// read of up to `buf.len()` bytes into `buf`; `Ok(0)` is the end, an
+/// `Interrupted` error is asked again, any other fails the parse as a
+/// failed read of a [`Read`] does. Only this read is awaited: the steps
+/// between two reads parse what has arrived, as the blocking reader's do.
+pub trait AsyncRefill {
+    /// Reads into `buf`, as [`Read::read`] does.
+    fn read(&mut self, buf: &mut [u8]) -> impl Future<Output = std::io::Result<usize>>;
+}
+
+impl<A: AsyncRefill + ?Sized> AsyncRefill for &mut A {
+    fn read(&mut self, buf: &mut [u8]) -> impl Future<Output = std::io::Result<usize>> {
+        (**self).read(buf)
+    }
+}
+
+/// **Where a [`Stream`] gets its bytes**: a [`Read`] it reads itself, or
+/// [`Deferred`], which leaves every read to its caller. Which one it is is
+/// the stream's type: the blocking stream compiles as it did before the
+/// deferring one came, with no flag to test (`DEFER` is a constant).
+#[doc(hidden)]
+pub trait Source {
+    /// The stream does not read: where it needs bytes, it stops, and
+    /// [`Stream::pending`] says so; its caller reads them
+    /// ([`Stream::refill`]) and calls the step again.
+    const DEFER: bool;
+    /// What the [`Probe`] of an `_each` step reads from.
+    type Reader: Read;
+    /// How the stream keeps a step to parse again: [`Replayer`] for a
+    /// reader, [`SendReplayer`] for [`Deferred`].
+    type Replayer<'c, K: Kind, S>: Rerun<K, S>;
+    /// The reader.
+    fn reader(&mut self) -> &mut Self::Reader;
+    /// What a deferring stream waits for; `None` for a reader.
+    fn waiting(&mut self) -> Option<&mut Waiting>;
+}
+
+impl<R: Read> Source for R {
+    const DEFER: bool = false;
+    type Reader = R;
+    type Replayer<'c, K: Kind, S> = Replayer<'c, K, S>;
+
+    #[inline(always)]
+    fn reader(&mut self) -> &mut R {
+        self
+    }
+
+    #[inline(always)]
+    fn waiting(&mut self) -> Option<&mut Waiting> {
+        None
+    }
+}
+
+/// The source of `parse_<rule>_reader_async`: the stream reads nothing
+/// itself, and its caller awaits what it asks for.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct Deferred {
+    waiting: Waiting,
+    blocked: Blocked,
+}
+
+impl Source for Deferred {
+    const DEFER: bool = true;
+    type Reader = Blocked;
+    type Replayer<'c, K: Kind, S> = SendReplayer<'c, K, S>;
+
+    fn reader(&mut self) -> &mut Blocked {
+        &mut self.blocked
+    }
+
+    fn waiting(&mut self) -> Option<&mut Waiting> {
+        Some(&mut self.waiting)
+    }
+}
+
+/// What a [`Deferred`] stream stopped for.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct Waiting {
+    /// A read of at least this many bytes is asked.
+    wants: Option<usize>,
+    /// An error on its way out that waits for the rest of the token it
+    /// found ([`Stream::finished`]).
+    failed: Option<ParseError>,
+    /// A read for such an error failed: it goes out with what is there, as
+    /// the blocking stream's does.
+    broken: bool,
+}
+
+/// The reader of a [`Deferred`] stream's [`Probe`]: no byte is there until
+/// the caller has read. The probe cannot answer, so an attempt that asks it
+/// counts as touching the end of its window: rolled back, and parsed again
+/// after the read.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct Blocked;
+
+impl Read for Blocked {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::WouldBlock.into())
+    }
+}
+
 /// The end of what has been read.
 macro_rules! filled {
     ($s:expr) => {
@@ -784,7 +913,7 @@ macro_rules! filled {
 pub struct Stream<
     'c,
     K: Kind,
-    R: Read,
+    R: Source,
     S: Clone + std::fmt::Debug,
     const TRACK: bool = false,
     const WHOLE: bool = false,
@@ -810,7 +939,7 @@ pub struct Stream<
     reaching: Vec<Reaching>,
     /// Matched steps whose records the diagnosing pass has not taken yet,
     /// oldest first: see [`Pending`].
-    pending: Vec<Pending<'c, K, S>>,
+    pending: Vec<Pending<R::Replayer<'c, K, S>, S>>,
     /// The input all in memory, under `WHOLE` ([`Stream::whole`]): the
     /// steps read it, not `buf`, and nothing is copied. Empty otherwise.
     src: &'c [u8],
@@ -844,7 +973,7 @@ pub struct Stream<
 impl<
         'c,
         K: Kind,
-        R: Read,
+        R: Source,
         S: Clone + std::fmt::Debug,
         const TRACK: bool,
         const WHOLE: bool,
@@ -935,7 +1064,7 @@ impl<
     ) -> Result<T, ParseError>
     where
         F: for<'w, 'x> FnMut(&mut Step<'w, 'x, K, S>, &Pass, usize) -> Result<T, Fail>,
-        G: FnOnce() -> Replayer<'c, K, S>,
+        G: FnOnce() -> R::Replayer<'c, K, S>,
     {
         let mut f = |input: &mut Step<'_, '_, K, S>,
                      pass: &Pass,
@@ -965,7 +1094,7 @@ impl<
             B::Shelf<'w>,
             Option<&mut Probe<'_>>,
         ) -> Result<T, Fail>,
-        G: FnOnce() -> Replayer<'c, K, S>,
+        G: FnOnce() -> R::Replayer<'c, K, S>,
     {
         let r = self.run::<T, F, G, true>(rules, &mut f, keep);
         self.finished(r)
@@ -1006,7 +1135,7 @@ impl<
     ) -> Result<bool, ParseError>
     where
         F: for<'w> FnMut(&mut Held<'w, K, S>, &Pass, usize, B::Shelf<'w>) -> Result<bool, Fail>,
-        G: FnOnce() -> Replayer<'c, K, S>,
+        G: FnOnce() -> R::Replayer<'c, K, S>,
     {
         let r = self.items_once(rules, n, &mut f, keep);
         self.finished(r)
@@ -1021,7 +1150,7 @@ impl<
     ) -> Result<bool, ParseError>
     where
         F: for<'w> FnMut(&mut Held<'w, K, S>, &Pass, usize, B::Shelf<'w>) -> Result<bool, Fail>,
-        G: FnOnce() -> Replayer<'c, K, S>,
+        G: FnOnce() -> R::Replayer<'c, K, S>,
     {
         let mode = self.context().diagnose;
         let zst = std::mem::size_of::<S>() == 0;
@@ -1219,7 +1348,7 @@ impl<
     ) -> Result<bool, ParseError>
     where
         F: for<'w> FnMut(&mut Held<'w, K, S>, &Pass, usize, B::Shelf<'w>) -> Result<bool, Fail>,
-        G: FnOnce() -> Replayer<'c, K, S>,
+        G: FnOnce() -> R::Replayer<'c, K, S>,
     {
         let last = pass.last;
         let diagnose = Pass {
@@ -1317,8 +1446,18 @@ impl<
     pub fn finish<F, G>(&mut self, f: F, keep: G) -> Result<(), ParseError>
     where
         F: for<'w, 'x> FnMut(&mut Step<'w, 'x, K, S>, &Pass, usize) -> Result<(), Fail>,
-        G: FnOnce() -> Replayer<'c, K, S>,
+        G: FnOnce() -> R::Replayer<'c, K, S>,
     {
+        self.chunk(&[], f, keep)?;
+        self.end_of_input()
+    }
+
+    /// The end, after the step that skips what the entry point skips after
+    /// its rule ([`Stream::finish`]): nothing may be left. A step of its
+    /// own for a deferring stream, whose caller calls it again after a read
+    /// ([`Stream::pending`]).
+    #[inline(always)]
+    pub fn end_of_input(&mut self) -> Result<(), ParseError> {
         // Every cut scope is closed by now: a step closes its own, the
         // reader closes those that span steps, and a step parsed again
         // gives back what its try set aside.
@@ -1327,7 +1466,6 @@ impl<
             "an open cut at the end of the stream: {:?}",
             self.cut_stash
         );
-        self.chunk(&[], f, keep)?;
         while self.visible == self.pos && !self.eof {
             self.read_once(0)?;
         }
@@ -1370,6 +1508,15 @@ impl<
         // A read may drop what lies before the step, never what the error is
         // about: it lies after the start of the step or of the item before.
         while self.visible < e.offset - self.base + 64 && !self.eof {
+            if R::DEFER {
+                // The rest comes with the caller's read: the error waits
+                // for it there ([`Stream::refill`]).
+                if self.waiting().broken {
+                    break;
+                }
+                self.waiting().failed = Some(e);
+                return Err(self.defer(0));
+            }
             if self.read_once(0).is_err() {
                 break;
             }
@@ -1425,7 +1572,7 @@ impl<
             B::Shelf<'w>,
             Option<&mut Probe<'_>>,
         ) -> Result<T, Fail>,
-        G: FnOnce() -> Replayer<'c, K, S>,
+        G: FnOnce() -> R::Replayer<'c, K, S>,
     {
         let mut keep = Some(keep);
         let mode = self.context().diagnose;
@@ -1449,10 +1596,7 @@ impl<
             let full = window >= self.lookahead;
             let snapshot = (!zst && (mode == Diagnose::Replay || (lazy && !last && !full)))
                 .then(|| self.context().user_state.clone());
-            let saved = {
-                let c = self.context();
-                (c.recoveries, c.recovered.len())
-            };
+            let saved = self.saved();
             let first = Pass {
                 diagnose: mode == Diagnose::Eager,
                 last,
@@ -1462,7 +1606,8 @@ impl<
             if TRACK {
                 self.context().reach = usize::MAX;
             }
-            if EACH && !WHOLE && !last {
+            // A deferring stream's probe reads nothing: no room for it.
+            if EACH && !WHOLE && !R::DEFER && !last {
                 self.probe_room()?;
             }
             let (r, touched) = self.attempt::<T, F, EACH>(self.pos, rules, f, first, None);
@@ -1485,6 +1630,9 @@ impl<
                 if EACH {
                     // What the attempt's probe read, or the end it found.
                     self.validate()?;
+                }
+                if R::DEFER && self.base + self.visible == before && !self.eof {
+                    return Err(self.defer_step(depth, snapshot, saved, more));
                 }
                 while self.base + self.visible == before && !self.eof {
                     self.read_once(more)?;
@@ -1609,7 +1757,7 @@ impl<
         consumed: usize,
         reach: usize,
     ) where
-        G: FnOnce() -> Replayer<'c, K, S>,
+        G: FnOnce() -> R::Replayer<'c, K, S>,
     {
         let end = self.pos + consumed;
         let reach = if !TRACK {
@@ -1651,7 +1799,7 @@ impl<
         keep: G,
         reach: Option<usize>,
     ) where
-        G: FnOnce() -> Replayer<'c, K, S>,
+        G: FnOnce() -> R::Replayer<'c, K, S>,
     {
         let mut items = Ended {
             earlier: Vec::new(),
@@ -1840,7 +1988,7 @@ impl<
             let (read, tail, shelf) = self.buf.split_window(start, visible);
             let asked = tail.len();
             let mut probe = Probe {
-                reader: &mut self.reader,
+                reader: self.reader.reader(),
                 tail,
                 got: 0,
                 eof: &mut self.eof,
@@ -1970,6 +2118,13 @@ impl<
         shift(e, self.base + self.pos)
     }
 
+    /// What [`Stream::roll_back`] undoes the recoveries to.
+    #[inline(always)]
+    fn saved(&mut self) -> (usize, usize) {
+        let c = self.context();
+        (c.recoveries, c.recovered.len())
+    }
+
     fn roll_back(&mut self, snapshot: Option<S>, (recoveries, recovered): (usize, usize)) {
         let c = self.context();
         if let Some(s) = snapshot {
@@ -2023,26 +2178,14 @@ impl<
             self.eof = true;
             return self.validate();
         }
-        let keep = self.needed();
-        let shift = self.buf.reclaim(keep, self.block);
-        if shift > 0 {
-            self.base += shift;
-            self.visible -= shift;
-            self.pos -= shift;
-            self.prev_item = self.prev_item.map(|p| p - shift);
-            for r in &mut self.reaching {
-                r.start -= shift;
-                r.reach -= shift;
-            }
-            for p in &mut self.pending {
-                p.shift_back(shift);
-            }
+        if R::DEFER {
+            return Err(self.defer(want));
         }
-        let keep = keep - shift;
+        let keep = self.reclaim();
         let len = filled!(self);
         loop {
             match self.buf.read_from(
-                &mut self.reader,
+                self.reader.reader(),
                 want.max(self.block),
                 keep,
                 self.pos,
@@ -2061,6 +2204,130 @@ impl<
                     ));
                 }
             }
+        }
+        self.validate()
+    }
+
+    /// Drops what lies before what the stream still needs where that is
+    /// cheap ([`reader::Buffer::reclaim`]), before a read; what it still
+    /// needs then starts at the answer.
+    #[inline(always)]
+    fn reclaim(&mut self) -> usize {
+        let keep = self.needed();
+        let shift = self.buf.reclaim(keep, self.block);
+        if shift > 0 {
+            self.base += shift;
+            self.visible -= shift;
+            self.pos -= shift;
+            self.prev_item = self.prev_item.map(|p| p - shift);
+            for r in &mut self.reaching {
+                r.start -= shift;
+                r.reach -= shift;
+            }
+            for p in &mut self.pending {
+                p.shift_back(shift);
+            }
+        }
+        keep - shift
+    }
+
+    /// What a deferring stream waits for.
+    fn waiting(&mut self) -> &mut Waiting {
+        self.reader
+            .waiting()
+            .expect("only a deferring stream waits")
+    }
+
+    /// A deferring stream's attempt that wanted more: undone as the
+    /// blocking stream undoes it before it parses again; the caller reads
+    /// ([`Stream::refill`]) and calls the step again, which parses it again.
+    #[cold]
+    fn defer_step(
+        &mut self,
+        depth: usize,
+        snapshot: Option<S>,
+        saved: (usize, usize),
+        more: usize,
+    ) -> ParseError {
+        self.cut_end(depth);
+        self.roll_back(snapshot, saved);
+        self.defer(more)
+    }
+
+    /// A deferring stream stops for a read of at least `want` bytes, which
+    /// its caller makes ([`Stream::refill`]).
+    #[cold]
+    fn defer(&mut self, want: usize) -> ParseError {
+        self.waiting().wants = Some(want);
+        ParseError::waiting()
+    }
+
+    /// Whether the step that just returned an error stopped for a read
+    /// instead ([`Stream::refill`]): always `false` for a stream that reads
+    /// itself.
+    #[inline(always)]
+    pub fn pending(&mut self) -> bool {
+        R::DEFER && self.waiting().wants.is_some()
+    }
+
+    /// The read a step of a deferring stream stopped for
+    /// ([`Stream::pending`]), awaited from `source`; the step is then
+    /// called again, and parses what has arrived. Reads until a step can
+    /// see more, or the end, as the blocking stream reads where a step
+    /// asks it to. An error that stopped for the rest of the token it found
+    /// comes back from here, complete.
+    pub async fn refill<A: AsyncRefill + ?Sized>(
+        &mut self,
+        source: &mut A,
+    ) -> Result<(), ParseError> {
+        loop {
+            let want = self.waiting().wants.take().unwrap_or(0);
+            let before = self.base + self.visible;
+            while self.base + self.visible == before && !self.eof {
+                if let Err(e) = self.read_async(source, want).await {
+                    let Some(failed) = self.waiting().failed.take() else {
+                        return Err(e);
+                    };
+                    // The error found goes out with what is there.
+                    self.waiting().broken = true;
+                    return self.finished(Err(failed));
+                }
+            }
+            let Some(failed) = self.waiting().failed.take() else {
+                return Ok(());
+            };
+            let r = self.finished(Err(failed));
+            if !self.pending() {
+                return r;
+            }
+        }
+    }
+
+    /// One read of [`Stream::refill`], as [`Stream::read_once`] reads.
+    async fn read_async<A: AsyncRefill + ?Sized>(
+        &mut self,
+        source: &mut A,
+        want: usize,
+    ) -> Result<(), ParseError> {
+        let keep = self.reclaim();
+        let at = self.base + filled!(self);
+        let n = want.max(self.block);
+        let room = match self.buf.room(n, keep, self.pos, self.visible) {
+            Ok(room) => room,
+            Err(e) => return Err(reader::at(at, format_args!("read failed: {e}"))),
+        };
+        let asked = room.len();
+        let got = loop {
+            match source.read(room).await {
+                Ok(got) => break got,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(reader::at(at, format_args!("read failed: {e}"))),
+            }
+        };
+        assert!(got <= asked, "a read of {asked} bytes returned {got}");
+        self.buf.extend_read(got, asked);
+        if got == 0 {
+            self.eof = true;
         }
         self.validate()
     }
@@ -2131,7 +2398,7 @@ impl<'c, K: Kind, S: Clone + std::fmt::Debug, const TRACK: bool, B: reader::Buff
 
 impl<
         K: Kind,
-        R: Read,
+        R: Source,
         S: Clone + std::fmt::Debug,
         const TRACK: bool,
         const WHOLE: bool,

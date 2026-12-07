@@ -5,6 +5,39 @@
 
 ### Added
 
+- **`parse_<rule>_reader_async`: a stream parsed inside a task, with no
+  thread (Nikaia: async stream entry, #3431).** A stream rule marked
+  `#[stream(async)]` (or `#[stream(each, async)]`) gets, beside its
+  `parse_<rule>_reader`,
+  `async fn parse_<rule>_reader_async(source: impl rt::AsyncRefill,
+  context, reading, ..)`, and beside `_reader_each` an
+  `async fn parse_<rule>_reader_each_async(.., each)`; a caller awaits it in
+  its task (`G::parse_x_reader_async(conn, &mut ctx, reading).await`). Only
+  the refill is awaited. `AsyncRefill` is one method,
+  `read(&mut self, &mut [u8]) -> impl Future<Output = io::Result<usize>>`;
+  no new dependency, any executor. The stream runs over a
+  `rt::stream::Deferred` source: where the end probe cannot answer without
+  a read, the step counts as touched and returns waiting; the entry rolls it
+  back, awaits the refill and parses the step again, so the results and
+  errors are the `&str` parse's at every cut of the input. A plain
+  `#[stream]` generates no async entry and expands token for token as
+  before; under `#[stream(async)]` the switch is the source's type
+  (`Source::DEFER`, a constant): the blocking entries and the `&str`
+  parsers keep their code and count exactly the
+  instructions they did (callgrind, `--branch-sim=yes`, rows, long rows and
+  an `each` document, whole and in 1460-byte chunks: remainder 0 after the
+  start-up). The async entry costs about 100 instructions a read over the
+  blocking reader in chunks (0.03 to 0.06 % on rows and documents, 1.9 % on
+  8000-byte rows; 1350 a parse of a 185-byte message). Its future is `Send`
+  where the source, the user state, the closure and its item buffer are: a
+  task of a multi-threaded executor may await it. The deferring stream keeps
+  a step it may parse again in a `Box<dyn Rerun + Send>`
+  (`Source::Replayer`, `rt::stream::replayer_send`), the blocking stream in
+  the `Box<dyn Rerun>` it had, so under `#[stream(async)]` the arguments of
+  the rules on the stream's path and of its fold items must be `Send` (an
+  `Rc` argument there does not compile); a plain `#[stream]` asks nothing
+  of them.
+
 - **`_state.shelve(text)`: items that view text an action made (ADR 30).**
   An action of a step of an `_each` entry keeps text of its own - a value
   with its escapes decoded - beside the input the step reads, and gets back
@@ -359,6 +392,23 @@
   (`examples/1brc.nika`, callgrind, 1 000 000 rows): 199.89 M -> 197.27 M
   instructions optimized (-2.6 a row), 202.87 M -> 200.25 M safe;
   `compare-perf.sh` cut_profile: no case slower in either build.
+
+- **A stream parse zeroes only the room it hands the next read.** A
+  `std::io::Read` may only be handed initialised bytes, so the reader's
+  buffer (`Buf`, the blocking, held and `AsyncRefill` paths alike) and each
+  pool buffer zeroed a whole block - 1 MiB by default - before the first
+  read: a message of 185 bytes paid for 1 MiB of `memset`, 98 % of its
+  parse. The room handed is now 4 KiB at first and sixteen times what has
+  been read after that, up to the block, so a parse of `n` bytes zeroes
+  `O(n)`; a pool buffer keeps how much of it is initialised and zeroes past
+  that only as the room grows, and `Buf` allocates the block at once and
+  zeroes it piece by piece, so the room grows in place. Output is
+  unchanged. Callgrind, 10 000 messages of 185 bytes in chunks of 1460:
+  10 670 M -> 225 M instructions (-97.9 %), 10 683 M -> 238 M through
+  `AsyncRefill`; large inputs, net of start-up: 5.8 MB of rows whole
+  -0.27 %, in chunks -0.15 %, 6 MB of long lines whole -6.4 %, the `&str`
+  parse unchanged (Nikaia: a stream parse zeroes a 1 MiB buffer before
+  reading, #3456).
 
 - **Off x86-64 the scan for two or three bytes is inline again.** The
   out-of-line `find_far` that keeps the SSE2 head small is out of line on

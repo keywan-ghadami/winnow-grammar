@@ -28,6 +28,7 @@ cd "$(git rev-parse --show-toplevel)"
 base_rev=${1:-origin/main}
 head_rev=${2:-HEAD}
 tolerance=${PERF_TOLERANCE_PCT:-0.01}
+. scripts/perf-glibc.sh
 
 # Every profile example and its cases. A new profile example goes here.
 profiles=(

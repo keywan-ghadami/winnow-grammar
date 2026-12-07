@@ -3,6 +3,7 @@
 # by callgrind, the cost of building the input (`none`) subtracted - the
 # second table of ADR 27 §5. Needs valgrind.
 set -e
+. "$(dirname "$0")/perf-glibc.sh"
 cargo build --release --example stream_profile
 bin=target/release/examples/stream_profile
 out=$(mktemp)

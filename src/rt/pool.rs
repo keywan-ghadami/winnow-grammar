@@ -26,7 +26,7 @@
 //! kept item that views it keeps it with the count it takes on the buffer;
 //! it is freed when the buffer is, or reused in place.
 
-use super::reader::{count_lines, Buffer, Lines, Reading};
+use super::reader::{count_lines, room_for, Buffer, Lines, Reading};
 use super::sync::{Arc, AtomicUsize, Condvar, Mutex, Ordering, Weak};
 use std::cell::UnsafeCell;
 use std::io::Read;
@@ -378,14 +378,26 @@ impl<'w> crate::Shelves<'w> for &'w Texts {
 
 /// Where a pool's buffers go when no one holds them, and where the stream
 /// waits for one.
-#[derive(Default)]
 struct Home {
-    free: Mutex<Vec<Box<[u8]>>>,
+    /// Each with its capacity, the size it was made at, and its length the
+    /// bytes of it that were ever written: zeroed or read into.
+    free: Mutex<Vec<Vec<u8>>>,
     ready: Condvar,
 }
 
 impl Home {
-    fn give(&self, buf: Box<[u8]>) {
+    /// The home of a pool of up to `buffers` buffers. Its list has room, made
+    /// with the pool, for as many as a pool holds by default
+    /// ([`Reading::default`]), so that giving one back during the parse does
+    /// not allocate; a pool allowed more grows it only when it has more.
+    fn new(buffers: usize) -> Self {
+        Home {
+            free: Mutex::new(Vec::with_capacity(buffers.min(Reading::default().buffers))),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn give(&self, buf: Vec<u8>) {
         self.free
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -402,6 +414,9 @@ impl Home {
 pub(crate) struct Shared {
     ptr: NonNull<u8>,
     cap: usize,
+    /// `[..init]` is initialised: read into, or zeroed for a read. Moved on
+    /// by the stream only, past what it has read ([`Shared::zero_to`]).
+    init: AtomicUsize,
     home: Arc<Home>,
     /// The [`Kept`] items that view it: on the parsing thread, so it does
     /// not come back while that thread waits. Written there only - by
@@ -417,7 +432,7 @@ pub(crate) struct Shared {
     seen: ::loom::cell::UnsafeCell<()>,
 }
 
-// SAFETY: `Shared` owns its allocation like a `Box<[u8]>`. The stream
+// SAFETY: `Shared` owns its allocation like a `Vec<u8>`. The stream
 // writes into it only past what has been read, which no other thread
 // views (`Pool::read_from`), or with `Arc::get_mut`, when no other thread
 // holds it; every other access reads bytes no one writes any more. Its
@@ -430,12 +445,14 @@ unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
 
 impl Shared {
-    fn new(buf: Box<[u8]>, home: Arc<Home>) -> Self {
-        let cap = buf.len();
-        let ptr = NonNull::new(Box::into_raw(buf).cast::<u8>()).expect("a Box is not null");
+    fn new(buf: Vec<u8>, home: Arc<Home>) -> Self {
+        let mut buf = ManuallyDrop::new(buf);
+        let (cap, init) = (buf.capacity(), buf.len());
+        let ptr = NonNull::new(buf.as_mut_ptr()).expect("a Vec is not null");
         Shared {
             ptr,
             cap,
+            init: AtomicUsize::new(init),
             home,
             local: AtomicUsize::new(0),
             texts: Texts::default(),
@@ -469,53 +486,91 @@ impl Shared {
             .store(n.wrapping_add_signed(by), Ordering::Relaxed);
     }
 
-    /// `[..len]`.
+    /// How much of it is initialised.
+    #[inline]
+    fn init(&self) -> usize {
+        self.init.load(Ordering::Relaxed)
+    }
+
+    /// `[..len]`, of what has been read into it: initialised, since a read
+    /// is handed only room that is ([`Pool::zeroed`]).
     fn bytes(&self, len: usize) -> &[u8] {
         assert!(len <= self.cap);
-        // SAFETY: within the allocation, which is initialized (zeroed when
-        // made); no one writes into what has been read.
+        debug_assert!(len <= self.init());
+        // SAFETY: within the allocation, and initialised: `len` is no more
+        // than has been read; no one writes into what has been read.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), len) }
     }
 
-    /// `[from..from + len]` to write into: past what has been read.
+    /// Initialises `[..end]`: zeroes what of it is not yet.
+    ///
+    /// # Safety
+    ///
+    /// The stream's only, and no one may view `[from..end]`: past what it has
+    /// read into the buffer, which is all that steps and kept items view.
+    unsafe fn zero_to(&self, end: usize) {
+        let init = self.init();
+        if end > init {
+            assert!(end <= self.cap);
+            // SAFETY: within the allocation; the caller rules out any other
+            // view, and any other writer.
+            unsafe { std::ptr::write_bytes(self.ptr.as_ptr().add(init), 0, end - init) };
+            self.init.store(end, Ordering::Relaxed);
+        }
+    }
+
+    /// `[from..from + len]` to write into: past what has been read, and
+    /// initialised ([`Shared::zero_to`]).
     ///
     /// # Safety
     ///
     /// No one may view these bytes while the slice lives: they lie past what
     /// the stream has read into the buffer, which is all that steps and kept
-    /// items view.
+    /// items view. They are initialised: the caller zeroed them
+    /// ([`Pool::zeroed`]).
     #[allow(clippy::mut_from_ref)]
     unsafe fn room(&self, from: usize, len: usize) -> &mut [u8] {
         assert!(from + len <= self.cap);
-        // SAFETY: within the allocation; the caller rules out any other view.
+        debug_assert!(from + len <= self.init());
+        // SAFETY: within the allocation; the caller rules out any other
+        // view, and has initialised it.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr().add(from), len) }
     }
 
     /// The allocation, taken out; `self` keeps none.
-    fn take(&mut self) -> Box<[u8]> {
+    fn take(&mut self) -> Vec<u8> {
         let cap = std::mem::replace(&mut self.cap, 0);
+        let init = self.init.swap(0, Ordering::Relaxed);
         let ptr = std::mem::replace(&mut self.ptr, NonNull::dangling());
-        // SAFETY: made by `Box::into_raw` of a `[u8]` of `cap` bytes, taken
-        // back once: `self` holds an empty allocation from here on.
-        unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr.as_ptr(), cap)) }
+        // SAFETY: made from a `Vec<u8>` of capacity `cap` whose first `init`
+        // bytes are initialised, taken back once: `self` holds an empty
+        // allocation from here on.
+        unsafe { Vec::from_raw_parts(ptr.as_ptr(), init, cap) }
     }
 
     /// Its allocation replaced by `buf`. Only where no one else counts it
     /// (`Arc::get_mut`); the old one is freed, not given back.
-    fn replace(&mut self, buf: Box<[u8]>) {
+    fn replace(&mut self, buf: Vec<u8>) {
         drop(self.take());
-        self.cap = buf.len();
-        self.ptr = NonNull::new(Box::into_raw(buf).cast::<u8>()).expect("a Box is not null");
+        let mut buf = ManuallyDrop::new(buf);
+        self.cap = buf.capacity();
+        self.init.store(buf.len(), Ordering::Relaxed);
+        self.ptr = NonNull::new(buf.as_mut_ptr()).expect("a Vec is not null");
     }
 }
 
-/// `cap` bytes that begin with `rest`: written once, and the room after it
-/// zeroed once, for the reads to come.
-fn fresh(rest: &[u8], cap: usize) -> Box<[u8]> {
+/// Room for `cap` bytes that begins with `rest`: written once. The room
+/// after it is zeroed only as reads are handed it ([`Pool::zeroed`]) -
+/// unless `read`, what the stream has read, is so much already that the
+/// room a read is given is the whole buffer ([`room_for`]): then it is
+/// zeroed here, at once, and no read has to ask for it.
+fn fresh(rest: &[u8], cap: usize, read: usize) -> Vec<u8> {
     let mut v = Vec::with_capacity(cap);
     v.extend_from_slice(rest);
-    v.resize(cap, 0);
-    v.into_boxed_slice()
+    if read.saturating_mul(super::reader::ROOM_GROWTH) >= cap {
+        v.resize(cap, 0);
+    }
+    v
 }
 
 impl Drop for Shared {
@@ -686,6 +741,38 @@ impl Pool {
         self.go_on(n, keep, pos, visible)
     }
 
+    /// How much of a read of up to `n` bytes the buffer read into has room
+    /// for, the room zeroed where it is not yet initialised: as much as is,
+    /// or else what [`room_for`] gives, so that a short input zeroes a few
+    /// KiB, not the buffer's capacity. Inline, since each read asks and
+    /// almost every one finds its room zeroed ([`Pool::zero_more`] zeroes).
+    #[inline(always)]
+    fn zeroed(&mut self, n: usize) -> usize {
+        let filled = self.cur.filled;
+        let m = n.min(self.cur.buf.cap - filled);
+        if filled + m <= self.cur.buf.init() {
+            return m;
+        }
+        self.zero_more(m)
+    }
+
+    /// [`Pool::zeroed`] where the room of a read of `m` bytes is not all
+    /// initialised. It zeroes what [`room_for`] gives for the whole buffer,
+    /// not for this read alone, so that the reads that follow in the same
+    /// buffer find their room zeroed.
+    #[cold]
+    #[inline(never)]
+    fn zero_more(&mut self, m: usize) -> usize {
+        let filled = self.cur.filled;
+        let init = self.cur.buf.init() - filled;
+        let read = self.dropped + self.cur.start + filled;
+        let zero = room_for(self.cur.buf.cap - filled, filled, read).max(init);
+        // SAFETY: past what has been read, which is all anyone views; only
+        // the stream reads into the buffer.
+        unsafe { self.cur.buf.zero_to(filled + zero) };
+        m.min(zero)
+    }
+
     /// Goes on with what lies from `pos` on - the start of the step not
     /// finished - at the start of a buffer: copied there once, and nothing
     /// before it. Where the buffer read into is needed no more before `pos`
@@ -731,7 +818,7 @@ impl Pool {
                 if old_cap == 0 {
                     self.allocated += 1;
                 }
-                let next = fresh(&buf.bytes(filled)[from..], cap);
+                let next = fresh(&buf.bytes(filled)[from..], cap, self.dropped + pos);
                 buf.replace(next);
             }
             self.cur.start = pos;
@@ -741,12 +828,18 @@ impl Pool {
         let behind = self.behind.len() + usize::from(keep_old);
         let got = self.take_buffer(behind)?;
         let from_old = &self.cur.bytes()[from..];
-        let next = if got.len() >= cap {
+        let next = if got.capacity() >= cap {
+            // What of it was zeroed or read into before stays initialised.
             let mut got = got;
-            got[..rest].copy_from_slice(from_old);
+            if got.len() >= rest {
+                got[..rest].copy_from_slice(from_old);
+            } else {
+                got.clear();
+                got.extend_from_slice(from_old);
+            }
             got
         } else {
-            fresh(from_old, cap)
+            fresh(from_old, cap, self.dropped + pos)
         };
         let next = Seg {
             buf: Arc::new(Shared::new(next, Arc::clone(&self.home))),
@@ -769,7 +862,7 @@ impl Pool {
     /// back, from another thread. Where none can ([`Pool::stuck`]), an
     /// error instead of the wait. `behind` is how many the stream keeps
     /// besides the one it goes on in.
-    fn take_buffer(&mut self, behind: usize) -> std::io::Result<Box<[u8]>> {
+    fn take_buffer(&mut self, behind: usize) -> std::io::Result<Vec<u8>> {
         loop {
             let free = self.home.free.lock();
             let mut free = free.unwrap_or_else(PoisonError::into_inner);
@@ -780,7 +873,7 @@ impl Pool {
             // those only the items hold - the rest, once the stream goes on.
             if self.allocated - behind <= self.buffers {
                 self.allocated += 1;
-                return Ok(Box::default());
+                return Ok(Vec::new());
             }
             drop(free);
             // Only this thread makes a buffer stuck (`Hold::keep`); one that
@@ -804,10 +897,11 @@ impl Pool {
 
 impl Buffer for Pool {
     fn with(reading: &Reading) -> Self {
-        let home = Arc::new(Home::default());
+        let buffers = reading.buffers.max(1);
+        let home = Arc::new(Home::new(buffers));
         Pool {
             cur: Seg {
-                buf: Arc::new(Shared::new(Box::default(), Arc::clone(&home))),
+                buf: Arc::new(Shared::new(Vec::new(), Arc::clone(&home))),
                 start: 0,
                 filled: 0,
                 visible: 0,
@@ -816,7 +910,7 @@ impl Buffer for Pool {
             home,
             out: Vec::new(),
             allocated: 0,
-            buffers: reading.buffers.max(1),
+            buffers,
             dropped: 0,
             lines: 0,
             line_start: 0,
@@ -914,6 +1008,9 @@ impl Buffer for Pool {
         shift
     }
 
+    // Inline: a read is a few lines past `make_room`, and the stream
+    // calls it once per read.
+    #[inline]
     fn read_from(
         &mut self,
         reader: &mut impl Read,
@@ -924,14 +1021,33 @@ impl Buffer for Pool {
     ) -> std::io::Result<usize> {
         let n = n.max(1);
         self.make_room(n, keep, pos, visible)?;
+        let m = self.zeroed(n);
         let filled = self.cur.filled;
-        let m = n.min(self.cur.buf.cap - filled);
         // SAFETY: past what has been read, which is all anyone views.
         let room = unsafe { self.cur.buf.room(filled, m) };
         let got = reader.read(room)?;
+        // A reader that claims more than its room would have the stream
+        // view bytes never read into, past what is initialised.
+        assert!(got <= m, "a read of {m} bytes returned {got}");
         self.short = got < m;
         self.cur.filled += got;
         Ok(got)
+    }
+
+    fn room(
+        &mut self,
+        n: usize,
+        keep: usize,
+        pos: usize,
+        visible: usize,
+    ) -> std::io::Result<&mut [u8]> {
+        let n = n.max(1);
+        self.make_room(n, keep, pos, visible)?;
+        let m = self.zeroed(n);
+        let filled = self.cur.filled;
+        // SAFETY: past what has been read, which is all anyone views; the
+        // room borrows the pool, so nothing reads into it but the caller.
+        Ok(unsafe { self.cur.buf.room(filled, m) })
     }
 
     fn reserve(
@@ -948,16 +1064,21 @@ impl Buffer for Pool {
     }
 
     fn split_window(&mut self, start: usize, end: usize) -> (&[u8], &mut [u8], Shelf<'_>) {
+        let m = self.zeroed(usize::MAX);
         let seg = &self.cur;
         let read = &seg.bytes()[start - seg.start..end - seg.start];
         // SAFETY: past what has been read, which is all anyone views - the
         // window `read` among them.
-        let room = unsafe { seg.buf.room(seg.filled, seg.buf.cap - seg.filled) };
+        let room = unsafe { seg.buf.room(seg.filled, m) };
         (read, room, Shelf::of(&seg.buf))
     }
 
     fn extend_read(&mut self, got: usize, asked: usize) {
         self.short = got < asked;
+        assert!(
+            self.cur.filled + got <= self.cur.buf.init(),
+            "read past the room"
+        );
         self.cur.filled += got;
     }
 

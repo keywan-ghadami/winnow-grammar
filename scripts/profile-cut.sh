@@ -3,6 +3,7 @@
 # counted by callgrind, the cost of building the input (`none`) subtracted -
 # the table in ADR 15. Needs valgrind.
 set -e
+. "$(dirname "$0")/perf-glibc.sh"
 cargo build --release --example cut_profile
 bin=target/release/examples/cut_profile
 out=$(mktemp)
