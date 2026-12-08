@@ -306,6 +306,22 @@
 
 ### Performance
 
+- **A parse's sink room is kept for the next parse on the thread (Nikaia
+  #3339).** Each generated stream entry (`each`, held, reader, async) made
+  a fresh `Spare`, so a program that parses many documents grew its event
+  sink from nothing in every parse: 724 `grow_one` calls for the 308 files
+  of the yaml test suite. The entries now start from `Spare::kept()`, the
+  room the last parse on the thread put back (a parse inside another
+  leaves the larger room, a room of another item size is not handed out).
+  The first parse on a thread keeps nothing, so a program that parses once
+  registers no thread destructor, and a room of more than
+  `Spare::KEEP_MAX` (64 KiB) is freed at the end of its parse, so one large
+  document does not hold its room on the thread until the thread ends;
+  growing afresh tells only in small parses. Nikaia's yaml `events` over the suite:
+  6,347,860 to 6,186,210 instructions checks off (-2.5 %), 7,411,314 to
+  7,244,169 on; a single-document input costs about 30 instructions more
+  per process.
+
 - **`commit` keeps the cut stash in registers.** `commit` pushed onto the
   cut stash with `Vec::push`, whose grow path takes `&mut Vec`; the
   stash's address escaped, and its length, capacity and pointer were
