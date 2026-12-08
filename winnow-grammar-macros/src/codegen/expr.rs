@@ -1843,15 +1843,16 @@ impl<'a> Codegen<'a> {
             ModelPattern::Lit { lit, .. } => self.lit_parser(lit),
             ModelPattern::Group { alts, .. } => self.group_parser(alts, is_lexical, is_discarded),
             ModelPattern::Optional(inner, _) => {
-                let p = self.generate_parser_expr(inner, is_lexical, is_discarded);
+                let p = self
+                    .in_repetition(|| self.generate_parser_expr(inner, is_lexical, is_discarded));
                 quote_spanned! {span=> ::winnow_grammar::rt::opt_recording(#p) }
             }
-            ModelPattern::Repeat(inner, _span) => {
+            ModelPattern::Repeat(inner, _span) => self.in_repetition(|| {
                 self.generate_repetition(inner, 0, None, is_lexical, is_discarded)
-            }
-            ModelPattern::Plus(inner, _span) => {
+            }),
+            ModelPattern::Plus(inner, _span) => self.in_repetition(|| {
                 self.generate_repetition(inner, 1, None, is_lexical, is_discarded)
-            }
+            }),
             ModelPattern::Bounded {
                 pattern,
                 dynamic: Some(d),
@@ -1859,7 +1860,9 @@ impl<'a> Codegen<'a> {
             } => self.dynamic_repetition(pattern, d, is_lexical, is_discarded),
             ModelPattern::Bounded {
                 pattern, min, max, ..
-            } => self.generate_repetition(pattern, *min, *max, is_lexical, is_discarded),
+            } => self.in_repetition(|| {
+                self.generate_repetition(pattern, *min, *max, is_lexical, is_discarded)
+            }),
             ModelPattern::Parenthesized(inner, _) => {
                 self.generate_delimited_expr(inner, "(", ")", is_lexical, is_discarded)
             }
