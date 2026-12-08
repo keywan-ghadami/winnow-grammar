@@ -3,6 +3,18 @@
 
 ## [0.2.0] - Unreleased
 
+### Changed
+
+- **A cut's cold pop no longer lets a fold's local input escape (Nikaia
+  #3504).** `cut_end_pop` took `&mut ParseContext`, a pointer into the input
+  that `on_local_copy` keeps on the stack for a fold's loop; the pointer let
+  the copy escape, so the parse position stayed in memory and was written
+  back after every token. It now takes the stash and the furthest error by
+  value and hands them back. Results unchanged; Nikaia's examples/1brc.nika,
+  counted by callgrind at opt-level 3, went from 176.67 to 169.89 Ir a row
+  at 16 codegen units and from 163.93 to 162.26 at 1 (bounds and overflow
+  checks off; with them on, 179.63 to 171.95 at 16 units).
+
 ### Added
 
 - **A run that stops at an ASCII class is one word scan (Nikaia #3468).** A

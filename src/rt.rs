@@ -993,37 +993,56 @@ pub fn cut_end<B: Slice, Cx: crate::Ctx>(input: &mut InputOf<B, Cx>, depth: usiz
             // nothing; forgetting it is dropping it.
             unsafe { stash.set_len(depth) };
         } else {
-            cut_end_pop(input.state.cx_mut(), depth);
+            // The cold call gets the stash and the record moved out of the
+            // context, not a pointer into the input: given one, the input
+            // escapes, and a fold's loop over its local copy
+            // ([`on_local_copy`]) keeps the parse position in memory and
+            // writes it back after every token (Nikaia #3504).
+            let ctx = input.state.cx_mut();
+            let stash = core::mem::take(&mut ctx.cut_stash);
+            let furthest = ctx.furthest.take();
+            let (stash, furthest) = cut_end_pop(stash, furthest, depth);
+            ctx.cut_stash = stash;
+            ctx.furthest = furthest;
         }
     }
 }
 
 /// [`cut_end`] with entries past `depth`: pops the `None`s, merges back the
-/// first recorded error found with the rest.
+/// first recorded error found with the rest. On the stash and the record
+/// taken and handed back by value, so that no pointer into the input reaches
+/// it.
 #[cold]
 #[inline(never)]
-fn cut_end_pop<S>(ctx: &mut crate::ParseContext<S>, depth: usize) {
-    while ctx.cut_stash.len() > depth {
-        if let Some(Some(f)) = ctx.cut_stash.pop() {
-            ctx.cut_stash.push(Some(f));
-            cut_end_merge(ctx, depth);
-            return;
+fn cut_end_pop(
+    mut stash: Vec<Option<ParseError>>,
+    mut furthest: Option<ParseError>,
+    depth: usize,
+) -> (Vec<Option<ParseError>>, Option<ParseError>) {
+    while stash.len() > depth {
+        if let Some(Some(f)) = stash.pop() {
+            stash.push(Some(f));
+            cut_end_merge(&mut stash, &mut furthest, depth);
+            break;
         }
     }
+    (stash, furthest)
 }
 
 /// [`cut_end`] with something to merge back.
-#[cold]
-#[inline(never)]
-fn cut_end_merge<S>(ctx: &mut crate::ParseContext<S>, depth: usize) {
-    let mut back: Option<ParseError> = ctx.furthest.take();
-    for f in ctx.cut_stash.drain(depth..).flatten() {
+fn cut_end_merge(
+    stash: &mut Vec<Option<ParseError>>,
+    furthest: &mut Option<ParseError>,
+    depth: usize,
+) {
+    let mut back: Option<ParseError> = furthest.take();
+    for f in stash.drain(depth..).flatten() {
         back = Some(match back {
             Some(b) => f.merge(b),
             None => f,
         });
     }
-    ctx.furthest = back;
+    *furthest = back;
 }
 
 /// `p` as one cut scope - [`cut_begin`] before it, [`cut_end`] after it when
