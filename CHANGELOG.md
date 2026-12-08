@@ -314,7 +314,10 @@
   room the last parse on the thread put back (a parse inside another
   leaves the larger room, a room of another item size is not handed out).
   The first parse on a thread keeps nothing, so a program that parses once
-  registers no thread destructor. Nikaia's yaml `events` over the suite:
+  registers no thread destructor, and a room of more than
+  `Spare::KEEP_MAX` (64 KiB) is freed at the end of its parse, so one large
+  document does not hold its room on the thread until the thread ends;
+  growing afresh tells only in small parses. Nikaia's yaml `events` over the suite:
   6,347,860 to 6,186,210 instructions checks off (-2.5 %), 7,411,314 to
   7,244,169 on; a single-document input costs about 30 instructions more
   per process.

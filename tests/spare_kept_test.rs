@@ -70,3 +70,19 @@ fn a_room_of_another_size_is_not_handed_out() {
     let v: Vec<u64> = spare.take();
     assert!(v.capacity() >= 50);
 }
+
+#[test]
+fn a_room_larger_than_the_limit_is_not_kept() {
+    parse(1);
+    parse(10);
+    let n = Spare::KEEP_MAX / std::mem::size_of::<u64>() + 1;
+    parse(n);
+    // The large room was freed, and so was the one it replaced.
+    let v: Vec<u64> = Spare::kept().take();
+    assert_eq!(v.capacity(), 0);
+    // A room at the limit is kept.
+    parse(Spare::KEEP_MAX / std::mem::size_of::<u64>());
+    let v: Vec<u64> = Spare::kept().take();
+    assert!(v.capacity() * std::mem::size_of::<u64>() <= Spare::KEEP_MAX);
+    assert!(v.capacity() > 0);
+}

@@ -807,12 +807,24 @@ std::thread_local! {
 }
 
 impl Spare {
+    /// The most bytes of room a thread keeps from one parse to the next.
+    ///
+    /// Growing a sink afresh costs a few instructions an item, which tells
+    /// only in a small parse: in a large one, parsing the items costs far
+    /// more. So a room larger than this is freed at the end of its parse
+    /// rather than held by the thread until the thread ends. It stays below
+    /// the size from which glibc's `malloc` maps memory of its own
+    /// (128 KiB), where a fresh room costs more than a reused one.
+    pub const KEEP_MAX: usize = 64 * 1024;
+
     /// The room the last parse on this thread kept, for a parse to start
     /// with; it goes back when the parse ends ([`KeptSpare`]). So a sink of
     /// two or more items allocates once per thread, not once per parse.
     /// The first parse's room is freed, not kept: the thread's keep holds a room to
     /// drop, so its first use registers a destructor for the thread, which
     /// a program that parses once would pay for nothing.
+    ///
+    /// A room of more than [`Spare::KEEP_MAX`] bytes is freed too, not kept.
     #[inline]
     pub fn kept() -> KeptSpare {
         if !PARSED.try_with(std::cell::Cell::get).unwrap_or(false) {
@@ -847,7 +859,8 @@ impl std::ops::DerefMut for KeptSpare {
 impl Drop for KeptSpare {
     #[inline]
     fn drop(&mut self) {
-        if self.0.cap == 0 {
+        // A large room is freed with it (see `Spare::KEEP_MAX`).
+        if self.0.cap == 0 || self.0.bytes() > Spare::KEEP_MAX {
             return;
         }
         // The first parse's room is freed with it (see `Spare::kept`).
