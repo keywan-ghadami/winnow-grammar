@@ -87,6 +87,11 @@ pub struct Codegen<'a> {
     /// the one copy there is - which is how the whole test suite is run once
     /// with the wrapping on, to show that it changes no result.
     pub streaming: std::cell::Cell<bool>,
+    /// Set while the inner pattern of `?`, `*`, `+` or a bounded repetition
+    /// is generated: the repetition is not exact itself, so its own
+    /// `rt::edge` notes a success that ends near the end of the input, and
+    /// `rt::edge_exact` inside it would note nothing more (`Codegen::edge`).
+    pub inexact: std::cell::Cell<bool>,
     /// Set while a stream's step functions are generated a second time from
     /// the plain copy, under `…_plain` names: the steps a stream runs when
     /// its input is all there (`Pass::last`), where noting the end of the
@@ -466,6 +471,7 @@ impl<'a> Codegen<'a> {
         Self {
             streams,
             streaming: std::cell::Cell::new(all_edges),
+            inexact: std::cell::Cell::new(false),
             plain_steps: std::cell::Cell::new(false),
             plain_calls: std::cell::Cell::new(false),
             plain_items: std::cell::Cell::new(false),
