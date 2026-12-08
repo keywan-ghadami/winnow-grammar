@@ -185,6 +185,7 @@ impl Codegen<'_> {
             self.async_body.set(false);
             self.each_body.set(false);
             self.shelf_body.set(false);
+            let spare_async = spare_for(&body);
             let item = self.stream_item_type(path);
             quote_spanned! {span=>
                 #[doc = #each_doc]
@@ -198,7 +199,7 @@ impl Codegen<'_> {
                 ) -> ::core::result::Result<::core::ops::ControlFlow<__WgB, #ret>, ::winnow_grammar::ParseError> {
                     let mut __broken: ::core::option::Option<__WgB> = ::core::option::Option::None;
                     let __again = false;
-                    let mut __wg_spare = ::winnow_grammar::Spare::kept();
+                    let mut __wg_spare = #spare_async;
                     let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, ::winnow_grammar::rt::stream::Deferred, __WgS, #reach #buf_ty>::new(
                         ::core::default::Default::default(), context, reading, #k,
                     );
@@ -397,6 +398,8 @@ impl Codegen<'_> {
             (params, names),
             &[quote! { mut each: impl for<'a> FnMut(&#item) -> ::core::ops::ControlFlow<__WgB>, }],
         );
+        let spare = spare_for(&body);
+        let spare_slice = spare_for(&slice_body);
         quote_spanned! {span=>
             /// [`#reader_fn`], showing `each` every item of the fold as
             /// it is taken, before the fold's step takes it. `each`
@@ -416,7 +419,7 @@ impl Codegen<'_> {
                 let mut __broken: ::core::option::Option<__WgB> = ::core::option::Option::None;
                 let __again = false;
                 // The room of the steps' sinks, from one attempt to the next.
-                let mut __wg_spare = ::winnow_grammar::Spare::kept();
+                let mut __wg_spare = #spare;
                 let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, _, __WgS, #reach #buf_ty>::new(
                     reader, context, reading, #k,
                 );
@@ -441,7 +444,7 @@ impl Codegen<'_> {
                     -> ::core::result::Result<::core::ops::ControlFlow<__WgB, #ret>, ::winnow_grammar::ParseError>
                 {
                     let mut __broken: ::core::option::Option<__WgB> = ::core::option::Option::None;
-                    let mut __wg_spare = ::winnow_grammar::Spare::kept();
+                    let mut __wg_spare = #spare_slice;
                     let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, _, __WgS, #reach, true #whole_ty>::whole(
                         input, checked, context, #k,
                     );
@@ -518,6 +521,7 @@ impl Codegen<'_> {
             " [`parse_{0}_reader_each`], showing `each` beside every item a `Hold` on the\n              buffer it views: `hold.keep(item)` is a `Kept<{0}_item>`, the item with one\n              count on that buffer, nothing copied, that outlives the turn on this thread;\n              `kept.send()` is a `Sent<{0}_item>`, `Send` where the item is, for another. The stream does not read into what a kept item views: it\n              reads on past it, and goes on in another buffer of a pool when the one it\n              reads is full, copying there only the step it has not finished. The items\n              kept may hold at most `reading.buffers` buffers the stream has done with;\n              while they do, the parse waits for a `Sent` to be dropped - keep more on the\n              parse's own thread and it fails, rather than wait for good: stay under the bound by keeping there\n              only items that began within `(reading.buffers - 1) * reading.block / 2` bytes\n              before the item just shown. A value an action between two\n              steps emits comes with a hold on no buffer: it must not borrow (ADR 29).",
             rule.name
         );
+        let spare_held = spare_for(body);
         quote_spanned! {span=>
             #[doc = #family_doc]
             #[allow(non_camel_case_types, dead_code)]
@@ -540,7 +544,7 @@ impl Codegen<'_> {
                 mut each: impl for<'a> FnMut(&#item, ::winnow_grammar::rt::Hold<'a, #family>) -> ::core::ops::ControlFlow<__WgB>,
             ) -> ::core::result::Result<::core::ops::ControlFlow<__WgB, #ret>, ::winnow_grammar::ParseError> {
                 let mut __broken: ::core::option::Option<__WgB> = ::core::option::Option::None;
-                let mut __wg_spare = ::winnow_grammar::Spare::kept();
+                let mut __wg_spare = #spare_held;
                 let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, _, __WgS, #reach, false, ::winnow_grammar::rt::Pool>::new(
                     reader, context, reading, #k,
                 );
@@ -1220,6 +1224,25 @@ impl Codegen<'_> {
 type Value = (syn::Ident, syn::Type);
 
 /// The parameters of a rule on a stream path, which are all values.
+/// How a reader function starts `__wg_spare`, the room of its steps'
+/// sinks: from the thread's keep (`Spare::kept`) where `body` uses it, and
+/// empty where it does not - a parse with no sink, a fold only, would
+/// reach the thread's keep for nothing, at every parse.
+fn spare_for(body: &TokenStream) -> TokenStream {
+    fn uses(tokens: TokenStream) -> bool {
+        tokens.into_iter().any(|t| match t {
+            proc_macro2::TokenTree::Ident(i) => i == "__wg_spare",
+            proc_macro2::TokenTree::Group(g) => uses(g.stream()),
+            _ => false,
+        })
+    }
+    if uses(body.clone()) {
+        quote! { ::winnow_grammar::Spare::kept() }
+    } else {
+        quote! { ::winnow_grammar::Spare::new() }
+    }
+}
+
 fn value_params(rule: &Rule) -> Vec<Value> {
     rule.params
         .iter()
