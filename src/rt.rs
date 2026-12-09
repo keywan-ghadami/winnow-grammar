@@ -1002,8 +1002,14 @@ pub fn cut_end<B: Slice, Cx: crate::Ctx>(input: &mut InputOf<B, Cx>, depth: usiz
             let stash = core::mem::take(&mut ctx.cut_stash);
             let furthest = ctx.furthest.take();
             let (stash, furthest) = cut_end_pop(stash, furthest, depth);
-            ctx.cut_stash = stash;
-            ctx.furthest = furthest;
+            // Written back without the drop an assignment makes of what it
+            // replaces, an empty vector and a `None`: that drop, out of
+            // line, made the input escape again ([`commit`] does the same).
+            // SAFETY: both fields were taken above and hold nothing to drop.
+            unsafe {
+                core::ptr::write(&mut ctx.cut_stash, stash);
+                core::ptr::write(&mut ctx.furthest, furthest);
+            }
         }
     }
 }
