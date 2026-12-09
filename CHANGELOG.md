@@ -318,6 +318,50 @@
 
 ### Performance
 
+- **A field of 16 to 31 bytes ends before the AVX2 search.** Where the
+  inline SSE2 head of `FindBytes2` / `FindBytes3` finds nothing in the
+  first 16 bytes, the far search compares the next 16 with SSE2 as well,
+  and starts the AVX2 searcher after the bytes already read. A new
+  `find_profile` scans `until(";" | "\n")` over names that end in each of
+  the three. Callgrind, instructions per row against the previous main
+  (default profile / one codegen unit): 24-byte name -12 (-6.1 %) / -12
+  (-6.1 %), 40-byte name -4 (-1.6 %) / -4 (-1.6 %), 9-byte name ±0.
+
+- **Fewer registers held in a fold's loop: the whitespace word scan out of
+  line, the trivia memo keyed on addresses, the cut stash grown without a
+  drop.** Three places where LLVM kept or lost a value it did not need to:
+  `AsciiClass::run` answers a run of one byte with a second byte test and
+  leaves the eight-byte scan to `run_words`, out of line, whose five
+  64-bit constants were otherwise hoisted into callee-saved registers and
+  pushed the fold's position and length onto the stack; `skip_trivia`
+  keys `ParseContext::trivia_memo` on the address of what is left rather
+  than its offset, which saves the load of the input's start and a
+  subtraction per skip; `commit` writes the grown stash back with
+  `ptr::write` instead of an assignment, whose drop of the empty vector,
+  out of line, made the input escape. Callgrind, instructions per item
+  against the previous main (default profile / one codegen unit):
+  `cut_profile stmts_cut` -51 (-2.7 %) / -228 (-11.0 %), `grouped_cut`
+  -93 (-4.6 %) / -154 (-7.3 %), `stream_cut` -103 (-4.9 %) / -158
+  (-7.3 %), `slice_profile doc_cut` -107 (-5.3 %) / -165 (-7.7 %), `list`
+  -52 (-12.9 %) / -9.8 (-2.7 %). A new `esc_profile` measures a fold whose item
+  has a cut against the same fold without one (Nikaia #3504).
+
+- **A parse's sink room is kept for the next parse on the thread (Nikaia
+  #3339).** Each generated stream entry (`each`, held, reader, async) made
+  a fresh `Spare`, so a program that parses many documents grew its event
+  sink from nothing in every parse: 724 `grow_one` calls for the 308 files
+  of the yaml test suite. The entries now start from `Spare::kept()`, the
+  room the last parse on the thread put back (a parse inside another
+  leaves the larger room, a room of another item size is not handed out).
+  The first parse on a thread keeps nothing, so a program that parses once
+  registers no thread destructor, and a room of more than
+  `Spare::KEEP_MAX` (64 KiB) is freed at the end of its parse, so one large
+  document does not hold its room on the thread until the thread ends;
+  growing afresh tells only in small parses. Nikaia's yaml `events` over the suite:
+  6,347,860 to 6,186,210 instructions checks off (-2.5 %), 7,411,314 to
+  7,244,169 on; a single-document input costs about 30 instructions more
+  per process.
+
 - **`commit` keeps the cut stash in registers.** `commit` pushed onto the
   cut stash with `Vec::push`, whose grow path takes `&mut Vec`; the
   stash's address escaped, and its length, capacity and pointer were
