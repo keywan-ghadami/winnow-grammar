@@ -43,6 +43,7 @@ profiles=(
     "shelve_profile none owned each str held held_keep"
     "fixed_profile none tenths dates"
     "esc_profile none cut nocut"
+    "find_profile none short mid long"
 )
 
 base_sha=$(git rev-parse --verify "$base_rev^{commit}")
