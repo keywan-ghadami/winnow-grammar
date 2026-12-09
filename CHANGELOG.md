@@ -3,6 +3,25 @@
 
 ## [0.2.0] - Unreleased
 
+### Changed
+
+- **A cut's cold pop no longer lets a fold's local input escape (Nikaia
+  #3504).** `cut_end_pop` took `&mut ParseContext`, a pointer into the input
+  that `on_local_copy` keeps on the stack for a fold's loop; the pointer let
+  the copy escape, so the parse position stayed in memory and was written
+  back after every token. It now gets the stash's buffer, `depth` and the
+  length (the stash is cut to `depth` before the call, which then owns the
+  entries above it) and the furthest error by value, and hands the merged
+  error back; `cut_end` writes it back with `ptr::write`, without the
+  out-of-line drop of what an assignment replaces. Results unchanged. (The
+  stash moved out by value and written back, the first form of this
+  change, cost `stream_cut` +2 an item in both builds: LLVM kept its
+  address in a register on every `commit`'s fast path; passing `len - depth`
+  instead of the length cost +2 / +1, a subtraction before the branch.)
+  Callgrind, instructions per item against the previous main (default
+  profile / one codegen unit): `esc_profile cut` -11 (-6.5 %) / -7
+  (-4.2 %), `cut_profile stmts_cut` -1 / -1, `stream_cut` +1 / 0.
+
 ### Added
 
 - **A run that stops at an ASCII class is one word scan (Nikaia #3468).** A

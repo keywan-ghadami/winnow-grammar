@@ -998,37 +998,62 @@ pub fn cut_end<B: Slice, Cx: crate::Ctx>(input: &mut InputOf<B, Cx>, depth: usiz
             // nothing; forgetting it is dropping it.
             unsafe { stash.set_len(depth) };
         } else {
-            cut_end_pop(input.state.cx_mut(), depth);
+            // The cold call gets the entries above `depth` and the record
+            // moved out of the context, not a pointer into the input: given
+            // one, the input escapes, and a fold's loop over its local copy
+            // ([`on_local_copy`]) keeps the parse position in memory and
+            // writes it back after every token (Nikaia #3504). The entries
+            // are on the heap; the vector itself is not handed over, since
+            // only its length changes - handing it over and writing it back
+            // had LLVM keep its address in a register on the fast path of
+            // every `commit` in the loop, one instruction an item.
+            let ctx = input.state.cx_mut();
+            let furthest = ctx.furthest.take();
+            // SAFETY: slots `depth..len` are initialised; the length drops
+            // to `depth` first, so the call owns them and a panic in it
+            // leaks what it did not reach, without dropping anything twice.
+            let furthest = unsafe {
+                ctx.cut_stash.set_len(depth);
+                cut_end_pop(ctx.cut_stash.as_mut_ptr(), depth, len, furthest)
+            };
+            // Written back without the drop an assignment makes of what it
+            // replaces, a `None`: that drop, out of line, made the input
+            // escape again ([`commit`] does the same).
+            // SAFETY: the field was taken above and holds nothing to drop.
+            unsafe { core::ptr::write(&mut ctx.furthest, furthest) };
         }
     }
 }
 
-/// [`cut_end`] with entries past `depth`: pops the `None`s, merges back the
-/// first recorded error found with the rest.
+/// [`cut_end`] with entries past `depth`: drops the `None`s and merges what
+/// was recorded into `furthest`, from the bottom entry up. Gets the `n`
+/// entries at `above`, already cut off the stash, and the record by value,
+/// so that no pointer into the input reaches it.
+///
+/// # Safety
+///
+/// `above` points to `n` initialised entries that nothing else owns or
+/// drops any more.
 #[cold]
 #[inline(never)]
-fn cut_end_pop<S>(ctx: &mut crate::ParseContext<S>, depth: usize) {
-    while ctx.cut_stash.len() > depth {
-        if let Some(Some(f)) = ctx.cut_stash.pop() {
-            ctx.cut_stash.push(Some(f));
-            cut_end_merge(ctx, depth);
-            return;
+unsafe fn cut_end_pop(
+    base: *mut Option<ParseError>,
+    depth: usize,
+    len: usize,
+    furthest: Option<ParseError>,
+) -> Option<ParseError> {
+    let mut back = furthest;
+    for i in depth..len {
+        // SAFETY: entry `i` is initialised and owned by this call (see
+        // above); each is read once.
+        if let Some(f) = unsafe { base.add(i).read() } {
+            back = Some(match back {
+                Some(b) => f.merge(b),
+                None => f,
+            });
         }
     }
-}
-
-/// [`cut_end`] with something to merge back.
-#[cold]
-#[inline(never)]
-fn cut_end_merge<S>(ctx: &mut crate::ParseContext<S>, depth: usize) {
-    let mut back: Option<ParseError> = ctx.furthest.take();
-    for f in ctx.cut_stash.drain(depth..).flatten() {
-        back = Some(match back {
-            Some(b) => f.merge(b),
-            None => f,
-        });
-    }
-    ctx.furthest = back;
+    back
 }
 
 /// `p` as one cut scope - [`cut_begin`] before it, [`cut_end`] after it when
