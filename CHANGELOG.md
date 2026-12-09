@@ -306,6 +306,15 @@
 
 ### Performance
 
+- **A field of 16 to 31 bytes ends before the AVX2 search.** Where the
+  inline SSE2 head of `FindBytes2` / `FindBytes3` finds nothing in the
+  first 16 bytes, the far search compares the next 16 with SSE2 as well,
+  and starts the AVX2 searcher after the bytes already read. A new
+  `find_profile` scans `until(";" | "\n")` over names that end in each of
+  the three. Callgrind, instructions per row against the previous main
+  (default profile / one codegen unit): 24-byte name -12 (-6.1 %) / -12
+  (-6.1 %), 40-byte name -4 (-1.6 %) / -4 (-1.6 %), 9-byte name ±0.
+
 - **Fewer registers held in a fold's loop: the whitespace word scan out of
   line, the trivia memo keyed on addresses, the cut stash grown without a
   drop.** Three places where LLVM kept or lost a value it did not need to:
