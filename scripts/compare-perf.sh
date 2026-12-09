@@ -42,6 +42,7 @@ profiles=(
     "alt_profile none plain dual"
     "shelve_profile none owned each str held held_keep"
     "fixed_profile none tenths dates"
+    "esc_profile none cut nocut"
 )
 
 base_sha=$(git rev-parse --verify "$base_rev^{commit}")

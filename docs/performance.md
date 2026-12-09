@@ -158,6 +158,8 @@ only those counts are the ones CI checks.
 | `held_profile` | `parse_<rule>_str_each` and `parse_<rule>_reader_each` next to `parse_<rule>_reader_each_held` (ADR 29) - no item kept, every item kept, one kept for good, all kept to the end - over rows with and without newlines, in blocks of 4 KiB |
 | `alt_profile` | alternatives that fail at their first byte, for twelve values in thirteen, in rules that yield 120 bytes and call each other through a list - what a rule that does not apply costs, in a grammar without and with a `#[stream]` rule (#52) |
 | `shelve_profile` | an action that decodes text of its own: the item the decoded `String` (`owned`), or a view of it shelved beside the input (ADR 30) under `_reader_each`, `_str_each` and `_reader_each_held`, kept or not |
+| `fixed_profile` | runs of fixed-shape elements matched by index (ADR 24 §8): the 1BRC line with its temperature taken into the run, and dates |
+| `esc_profile` | a fold whose item has a cut `=>`, next to the same fold without one: whether a cut on the success path makes the input escape and the fold reload its position (Nikaia #3504) |
 
 `scripts/profile-cut.sh` and `scripts/profile-stream.sh` turn the counts of
 one revision into instructions per item, the tables of the ADRs. A new
