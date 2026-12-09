@@ -10,14 +10,20 @@
 //! measured as well, and both cost more than either.
 //!
 //! On x86-64 the first 16 bytes are searched inline first, with SSE2, which
-//! every x86-64 has: a field of a
-//! dozen bytes ends there, and the AVX2 searcher is a call that LLVM cannot inline (its code is compiled for a
+//! every x86-64 has: a field of a dozen bytes ends there, and the AVX2
+//! searcher is a call that LLVM cannot inline (its code is compiled for a
 //! CPU feature the caller is not), behind a check of the `OnceLock`, with a
 //! `vzeroupper` on its way out. The bytes compared against are kept sixteen
 //! times over in the `static`, so the compare loads them rather than
 //! building them. Nikaia's 1BRC (`until(";" | frame_end)` over the station
 //! names): 212.4 -> 202.9 instructions a row at 16 codegen units, 215.9 ->
 //! 200.0 at one.
+//!
+//! Where the head finds nothing, the far search compares the next 16 bytes
+//! with SSE2 as well before it calls the AVX2 searcher, and starts that one
+//! after the bytes already read: a field of 16 to 31 bytes - a long station
+//! name - ends without the call. `examples/find_profile.rs` measures a field
+//! that ends in each of the three.
 
 #[cfg(target_arch = "x86_64")]
 use memchr::arch::x86_64::avx2::memchr::{Three, Two};
