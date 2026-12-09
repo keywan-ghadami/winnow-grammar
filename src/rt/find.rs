@@ -10,8 +10,8 @@
 //! measured as well, and both cost more than either.
 //!
 //! On x86-64 the first 16 bytes are searched inline first, with SSE2, which
-//! every x86-64 has: a field of a dozen bytes ends there, and the AVX2
-//! searcher is a call that LLVM cannot inline (its code is compiled for a
+//! every x86-64 has: a field of a
+//! dozen bytes ends there, and the AVX2 searcher is a call that LLVM cannot inline (its code is compiled for a
 //! CPU feature the caller is not), behind a check of the `OnceLock`, with a
 //! `vzeroupper` on its way out. The bytes compared against are kept sixteen
 //! times over in the `static`, so the compare loads them rather than
@@ -64,10 +64,18 @@ impl FindBytes2 {
     #[cfg_attr(not(target_arch = "x86_64"), inline)]
     fn find_far(&self, hay: &[u8]) -> Option<usize> {
         #[cfg(target_arch = "x86_64")]
+        let skip = match past_head(&self.splat, hay) {
+            Ok(found) => return Some(found),
+            Err(skip) => skip,
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let skip = 0;
+        let rest = &hay[skip..];
+        #[cfg(target_arch = "x86_64")]
         if let Some(two) = self.avx2.get_or_init(|| Two::new(self.a, self.b)) {
-            return two.find(hay);
+            return two.find(rest).map(|at| skip + at);
         }
-        memchr::memchr2(self.a, self.b, hay)
+        memchr::memchr2(self.a, self.b, rest).map(|at| skip + at)
     }
 }
 
@@ -114,10 +122,18 @@ impl FindBytes3 {
     #[cfg_attr(not(target_arch = "x86_64"), inline)]
     fn find_far(&self, hay: &[u8]) -> Option<usize> {
         #[cfg(target_arch = "x86_64")]
+        let skip = match past_head(&self.splat, hay) {
+            Ok(found) => return Some(found),
+            Err(skip) => skip,
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let skip = 0;
+        let rest = &hay[skip..];
+        #[cfg(target_arch = "x86_64")]
         if let Some(three) = self.avx2.get_or_init(|| Three::new(self.a, self.b, self.c)) {
-            return three.find(hay);
+            return three.find(rest).map(|at| skip + at);
         }
-        memchr::memchr3(self.a, self.b, self.c, hay)
+        memchr::memchr3(self.a, self.b, self.c, rest).map(|at| skip + at)
     }
 }
 
@@ -139,26 +155,58 @@ impl FindBytes for FindBytes3 {
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn head<const N: usize>(splat: &[[u8; 16]; N], hay: &[u8]) -> Option<usize> {
+    let mask = hits(splat, hay.first_chunk()?);
+    if mask == 0 {
+        None
+    } else {
+        Some(mask.trailing_zeros() as usize)
+    }
+}
+
+/// Where the search goes on after [`head`] found nothing: `Ok` with the
+/// position when the next 16 bytes hold one of the bytes (a field of 16 to 31
+/// bytes, a long name or word, ends here, without the AVX2 searcher's
+/// `OnceLock`, call and `vzeroupper`), else `Err` with how many bytes at the
+/// front are known to hold none, so the far search does not read them again.
+/// Out of line with the far search, so a field that ends in its first 16
+/// bytes pays nothing for it.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn past_head<const N: usize>(splat: &[[u8; 16]; N], hay: &[u8]) -> Result<usize, usize> {
+    // Shorter than 16: `head` did not look.
+    let Some(rest) = hay.get(16..) else {
+        return Err(0);
+    };
+    let Some(next) = rest.first_chunk() else {
+        return Err(16);
+    };
+    let mask = hits(splat, next);
+    if mask == 0 {
+        Err(32)
+    } else {
+        Ok(16 + mask.trailing_zeros() as usize)
+    }
+}
+
+/// The bits of the bytes of `chunk` that are one of the bytes `splat`
+/// repeats, bit `i` for byte `i`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn hits<const N: usize>(splat: &[[u8; 16]; N], chunk: &[u8; 16]) -> u32 {
     use std::arch::x86_64::{
         __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
         _mm_setzero_si128,
     };
-    let head: &[u8; 16] = hay.first_chunk()?;
-    // SAFETY: SSE2 is part of every x86-64 target. `head` and each row of
+    // SAFETY: SSE2 is part of every x86-64 target. `chunk` and each row of
     // `splat` are 16 readable bytes, which `loadu` reads unaligned.
-    let mask = unsafe {
-        let v = _mm_loadu_si128(head.as_ptr().cast::<__m128i>());
+    unsafe {
+        let v = _mm_loadu_si128(chunk.as_ptr().cast::<__m128i>());
         let mut hit = _mm_setzero_si128();
         for bytes in splat {
             let b = _mm_loadu_si128(bytes.as_ptr().cast::<__m128i>());
             hit = _mm_or_si128(hit, _mm_cmpeq_epi8(v, b));
         }
         _mm_movemask_epi8(hit) as u32
-    };
-    if mask == 0 {
-        None
-    } else {
-        Some(mask.trailing_zeros() as usize)
     }
 }
 
