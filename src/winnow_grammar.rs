@@ -157,7 +157,8 @@ pub struct ParseContext<S = ()> {
     #[doc(hidden)]
     pub last_trivia: (usize, usize),
     /// The last implicit whitespace skip that succeeded: which skip it was,
-    /// where it began and where it ended. See [`crate::rt::skip_trivia`].
+    /// where it began and where it ended, as addresses into the input. See
+    /// [`crate::rt::skip_trivia`].
     ///
     /// What the skip consumes from a position depends on the input alone, so
     /// a skip that starts where this one started ends where it ended, and one
@@ -300,7 +301,7 @@ impl<S> ParseContext<S> {
         self.recoveries = 0;
         self.recovered.clear();
         self.intern_cache.rebind(&self.interner);
-        // Offsets of another input mean nothing in this one.
+        // Positions in another input mean nothing in this one.
         self.trivia_memo = rt::TRIVIA_UNSEEN;
     }
 

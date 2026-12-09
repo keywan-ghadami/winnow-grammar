@@ -945,7 +945,12 @@ pub fn commit<B: Slice, Cx: crate::Ctx, E>(input: &mut InputOf<B, Cx>) -> Result
     // the fast path keeps them in registers.
     let ctx = input.state.cx_mut();
     if ctx.cut_stash.len() == ctx.cut_stash.capacity() {
-        ctx.cut_stash = commit_grow(core::mem::take(&mut ctx.cut_stash));
+        let grown = commit_grow(core::mem::take(&mut ctx.cut_stash));
+        // SAFETY: what `take` left is an empty vector without an allocation,
+        // so overwriting it without dropping it leaks nothing - and keeps
+        // the stash's address from `Vec`'s drop, out of line in another
+        // codegen unit, which would make the whole input escape.
+        unsafe { core::ptr::write(&mut ctx.cut_stash, grown) };
     }
     let f = ctx.furthest.take();
     let stash = &mut ctx.cut_stash;
@@ -2068,7 +2073,11 @@ where
     E: RtError<'a, Cx, B>,
     F: FnMut(&mut InputOf<B, Cx>) -> Result<(), ErrMode<E>>,
 {
-    let from = input.current_token_start();
+    // The memo keys on the address of what is left rather than on the
+    // offset: both name the position, but the address needs no subtraction
+    // from where the input began, so a loop of skips keeps one value less
+    // alive - in a fold over a large sequence, that is a register.
+    let from = (**input).as_bstr().as_ptr() as usize;
     // **A skip already made is not made again** - see
     // `ParseContext::trivia_memo`. Where the last one ended there is nothing
     // left to skip, and where it began it ends where it ended. Only the same
@@ -2088,7 +2097,8 @@ where
         let r = ws(input);
         input.state.cx_mut().in_trivia = outer;
         if r.is_ok() {
-            input.state.cx_mut().trivia_memo = (this, from, input.current_token_start());
+            let to = (**input).as_bstr().as_ptr() as usize;
+            input.state.cx_mut().trivia_memo = (this, from, to);
         }
         r
     };
@@ -2102,6 +2112,8 @@ where
     // anything, so only it pays the two stores.
     if E::RECORDING {
         let to = input.current_token_start();
+        // The chain is kept in offsets: back from the address to one.
+        let from = to - (((**input).as_bstr().as_ptr() as usize) - from);
         let chain = &mut input.state.cx_mut().last_trivia;
         if chain.1 == from {
             chain.1 = to;

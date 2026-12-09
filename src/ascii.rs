@@ -157,6 +157,30 @@ impl AsciiClass {
         if b.is_empty() || !self.contains(b[0]) {
             return 0;
         }
+        // A run of one byte - the single blank between two tokens - is the
+        // next most common, and one more test answers it too.
+        if b.len() == 1 || !self.contains(b[1]) {
+            return 1;
+        }
+        self.run_words(b)
+    }
+
+    /// The word scan behind [`run`](Self::run), for a run of two bytes or
+    /// more.
+    ///
+    /// Out of line on purpose. The scan needs five 64-bit constants for
+    /// [`out_mask`](Self::out_mask); inlined into the whitespace skip of a
+    /// fold, LLVM hoists them out of the fold's loop into five callee-saved
+    /// registers, and the loop's own position and length then live on the
+    /// stack and are loaded again on every item. Inlined, the extra second-
+    /// byte test also made `run` too big for the skip to be inlined into its
+    /// rule. Measured with callgrind against `run` with only the first-byte
+    /// test, `cut_profile stmts_cut` goes 2 025 -> 1 841 instructions per
+    /// statement with one codegen unit (-9 %), the other cut cases 6 %, and
+    /// `slice_profile list` 395 -> 352 with the default profile; that one
+    /// case is 1.5 instructions dearer with one unit.
+    #[inline(never)]
+    fn run_words(self, b: &[u8]) -> usize {
         let mut n = 0;
         while n + 8 <= b.len() {
             let w = u64::from_le_bytes(b[n..n + 8].try_into().expect("eight bytes"));
