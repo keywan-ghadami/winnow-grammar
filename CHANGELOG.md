@@ -10,10 +10,12 @@
   that `on_local_copy` keeps on the stack for a fold's loop; the pointer let
   the copy escape, so the parse position stayed in memory and was written
   back after every token. It now takes the stash and the furthest error by
-  value and hands them back. Results unchanged; Nikaia's examples/1brc.nika,
-  counted by callgrind at opt-level 3, went from 176.67 to 169.89 Ir a row
-  at 16 codegen units and from 163.93 to 162.26 at 1 (bounds and overflow
-  checks off; with them on, 179.63 to 171.95 at 16 units).
+  value and hands them back, and `cut_end` writes them back with
+  `ptr::write`, without the out-of-line drop of what an assignment
+  replaces. Results unchanged. Callgrind, instructions per item against
+  the previous main (default profile / one codegen unit): `esc_profile cut`
+  -9 (-5.3 %) / -4 (-2.4 %), `cut_profile stmts_cut` -1 / -1; slower in
+  both builds `cut_profile stream_cut`, +2 (+0.1 %) / +2 (+0.1 %).
 
 ### Added
 
