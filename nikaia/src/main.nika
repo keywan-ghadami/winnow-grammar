@@ -217,10 +217,7 @@ fn transplant(text: String) -> String {
 		}
 		let (before, after) = parts ?? ("", "")
 		out.push_str(before)
-		// A copy: `Meta::file(block)` here is an internal compiler error
-		// (README, finding 5).
-		let source: String = block.clone()
-		let g = Meta::file(source) catch {
+		let g = Meta::file(block) catch {
 			out.push_str(block)
 			rest = after.clone()
 			continue

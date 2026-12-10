@@ -51,7 +51,7 @@ grammar Meta {
 
 	rule rule_def -> Rule =
 		Attr
-		* p:PubKw? ExternKw RuleKw name:Ident gs:Generics? params:Parens? ret:ret_type? ";" decl
+		* p:PubKw? ExternKw RuleKw name:Ident gen:Generics? params:Parens? ret:ret_type? ";" decl
 		* -> {
 			Rule {
 				public: p != null,
@@ -59,14 +59,14 @@ grammar Meta {
 				frame: "",
 				span: false,
 				name: name.clone(),
-				generics: (gs ?? "").clone(),
+				generics: (gen ?? "").clone(),
 				params: (params ?? "").clone(),
 				ret: (ret ?? "()").clone(),
 				label: "",
 				alts: [],
 			}
 		}
-		| at:Attr* p:PubKw? RuleKw? name:Ident gs:Generics? params:Parens? ret:ret_type?
+		| at:Attr* p:PubKw? RuleKw? name:Ident gen:Generics? params:Parens? ret:ret_type?
 		label:label? sp:SpanEq? "=" alts:alternatives decl* -> {
 			Rule {
 				public: p != null,
@@ -74,7 +74,7 @@ grammar Meta {
 				frame: frame_boundary(at, alts),
 				span: sp != null,
 				name: name.clone(),
-				generics: (gs ?? "").clone(),
+				generics: (gen ?? "").clone(),
 				params: (params ?? "").clone(),
 				ret: (ret ?? "()").clone(),
 				label: (label ?? "").clone(),
@@ -193,7 +193,7 @@ grammar Meta {
 
 	rule StrLit -> String = "\"" t:text(StrCh*) "\"" -> { unescape(t) }
 	rule StrCh = "\\" any -> { } | x:any if(x != '"' && x != '\\') -> { }
-	rule CharLit -> String = "'" t:text(CharIn) "'" -> { unescape(t) }
+	rule CharLit -> String = "'" t:text("\\" (x:any if(x != '\''))+ | any) "'" -> { unescape(t) }
 	rule CharIn = "\\" (x:any if(x != '\''))+ -> { } | any -> { }
 
 	// Rust, cut out as balanced text.

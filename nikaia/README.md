@@ -141,37 +141,39 @@ on stderr: `extern rule` (a parser written by hand), byte input (`byte`,
   attributes.
 * The checks are those of the table above, not all of `validator.rs`.
 
-## Findings in Nikaia (compiler `1c791153`)
+## Findings in Nikaia
 
 The language carried the whole port; what stopped it were five compiler
-defects, each an internal compiler error (`NK1343`) rather than a message:
+defects, each an internal compiler error (`NK1343`) rather than a message.
+All five are fixed on Nikaia's branch `claude/optimistic-fermi-bya879`
+(not yet on `develop`), each with a test in `tests/compiler/tests/`, and
+the code here is written the plain way again; it builds only with a
+compiler from that branch.
 
-1. **A binding named `gen` in a grammar** (`gen:Generics?`) is accepted by
-   the parser with a note, then emitted once as `gen` and once as `r#gen`:
-   rustc `cannot find value r#gen`. Probe: `entry rule top -> String =
-   gen:word -> { gen.clone() }`.
-2. **Alternatives of different types inside `text(..)`**:
-   `t:text("\\" (x:any if(x != '\''))+ | any)` is lowered to a winnow choice
-   whose arms yield different tuples, and rustc refuses the choice. The same
-   alternatives as the arms of a rule with `-> { }` each work.
-3. **A struct of ours named `ParseError`** in the same package as a grammar
-   that is called from a `throws` function: the grammar's `ParseError` and
-   ours meet in one `?`, rustc: `` `?` couldn't convert the error to
-   `Thrown<ParseError>` ``. A name clash the checker should report.
+1. **A binding named `gen` in a grammar** (`gen:Generics?`) was emitted once
+   as `gen` and once as `r#gen`. Fixed: the pattern and the action's prelude
+   escape it alike (`grammar_binding_named_like_a_rust_keyword`).
+2. **Alternatives of different types inside `text(..)`**
+   (`CharLit`, `t:text("\\" (x:any if(x != '\''))+ | any)`) became a span over a
+   choice whose arms yield different tuples. Fixed: only names the action can
+   read make a `text(..)` a binding one
+   (`grammar_text_over_unlike_alternatives`).
+3. **A struct of ours named `ParseError`** beside a grammar called from a
+   `throws` function met the grammar's `ParseError` in one `?`. The
+   specification does not reserve the name, so both stay: the entries' error
+   is then recorded as `grammar::ParseError` (`run.nika` throws its own
+   `ParseError` again; `grammar_entry_beside_an_own_parse_error`).
 4. **Lifetimes of `ref` parameters**: with `Machine { bs: ref Bytes, .. }`,
-   `fn match_alts(g: ref Grammar, mut m: Machine, alts: ref Vec[Alt], ..)` is
-   emitted as `alts: &'a Vec<Alt>` tied to `Machine<'a>`, so a local `Vec[Alt]`
-   passed as `alts` "does not live long enough". Seen in this package; a small
-   probe did not reproduce it yet. Worked around by an owned `src: String`.
+   storing a number or a `.clone()` of a part of `g: ref Grammar` (a field
+   of a type declared in `model.nika`, or `name` bound from
+   `Pat::Call(name, ..)`) into `m` tied `g` to the machine's input. Fixed in
+   the views analysis (`views_a_number_stored_does_not_tie_its_source`,
+   `views_a_part_of_a_type_declared_beside_does_not_tie_it`).
+5. **A grammar called on a `Text`** (`Meta::file(block)` in `transplant`,
+   `block` an element of a list of lines): `Text` did not satisfy the
+   runtime's `Source`. Fixed (`grammar_entry_on_an_element_of_a_list`).
 
-5. **A grammar called on the loop variable after `split_once`**: in
-   `transplant` (`src/main.nika`), `for block in blocks { let parts =
-   rest.split_once(block) ... Meta::file(block) catch { .. } }` is lowered with
-   `block` as `Text` where the grammar wants a `Source`: rustc ``the trait
-   bound `Text: Source` is not satisfied``. A probe of the same shape is
-   refused instead with `NK2105` ("`block` was passed to `split_once`, which
-   keeps it") - the two disagree, and `split_once` should not keep its
-   pattern. Worked around by a copy, `let source: String = block.clone()`.
-
-The code here works around 1-5 (rename, separate rules, `RunError`, an owned
-copy of the input, a copy of the block); each place is small and named in this list.
+Still open: a probe of `transplant`'s shape (lines built in a helper, then
+`rest.split_once(block)` and `G::word(block)`) is refused with `NK2105`
+("`block` was passed to `split_once`, which keeps it"), although
+`split_once` does not keep its pattern. The code here does not meet it.

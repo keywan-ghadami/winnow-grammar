@@ -17,18 +17,18 @@ pub struct Node {
 	pub children: Vec[Node],
 }
 
-pub struct RunError {
+pub struct ParseError {
 	pub message: String,
 }
 
-impl Error for RunError {
+impl Error for ParseError {
 	fn message(ref self) -> String {
 		return self.message.clone()
 	}
 }
 
 struct Machine {
-	src: String,
+	bs: ref Bytes,
 	pos: i64,
 	// The furthest position a match failed at, and what was expected there.
 	far: i64,
@@ -46,10 +46,10 @@ struct Machine {
 pub fn parse(g: ref Grammar, rule: String, input: String) -> Node throws {
 	let idx = rule_index(g, rule)
 	if idx < 0 {
-		throw RunError { message: f"the grammar has no rule `{rule}`" }
+		throw ParseError { message: f"the grammar has no rule `{rule}`" }
 	}
 	let mut m = Machine {
-		src: input.clone(),
+		bs: input.bytes,
 		pos: 0,
 		far: 0,
 		expected: [],
@@ -62,15 +62,15 @@ pub fn parse(g: ref Grammar, rule: String, input: String) -> Node throws {
 	let mut out: Vec[Node] = []
 	if call_rule(g, m, idx, out) {
 		skip_ws(g, m)
-		if m.pos >= m.src.bytes.len() {
+		if m.pos >= m.bs.len() {
 			return out[0].clone()
 		}
 		expect(m, "end of input")
 	}
 	if !m.problem.is_empty() {
-		throw RunError { message: m.problem.clone() }
+		throw ParseError { message: m.problem.clone() }
 	}
-	throw RunError { message: failure(m) }
+	throw ParseError { message: failure(m) }
 }
 
 pub fn rule_index(g: ref Grammar, name: String) -> i64 {
@@ -102,8 +102,8 @@ fn failure(m: Machine) -> String {
 	let mut line = 1
 	let mut column = 1
 	let mut i = 0
-	while i < m.far && i < m.src.bytes.len() {
-		let b = m.src.bytes[i]
+	while i < m.far && i < m.bs.len() {
+		let b = m.bs[i]
 		if b == '\n' {
 			line += 1
 			column = 1
@@ -113,12 +113,12 @@ fn failure(m: Machine) -> String {
 		i += 1
 	}
 	let mut found = "end of input"
-	if m.far < m.src.bytes.len() {
+	if m.far < m.bs.len() {
 		let mut end = m.far + 1
-		while end < m.src.bytes.len() && (m.src.bytes[end] & 0xC0) == 0x80 {
+		while end < m.bs.len() && (m.bs[end] & 0xC0) == 0x80 {
 			end += 1
 		}
-		found = f"`{m.src.bytes[m.far..<end].text_lossy()}`"
+		found = f"`{m.bs[m.far..<end].text_lossy()}`"
 	}
 	let mut what = String()
 	let mut first = true
@@ -151,8 +151,8 @@ fn skip_ws(g: ref Grammar, mut m: Machine) {
 	}
 	let ws = rule_index(g, "WS")
 	if ws < 0 {
-		while m.pos < m.src.bytes.len() {
-			let c = m.src.bytes[m.pos]
+		while m.pos < m.bs.len() {
+			let c = m.bs[m.pos]
 			if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
 				m.pos += 1
 			} else {
@@ -216,7 +216,7 @@ fn call_rule(g: ref Grammar, mut m: Machine, idx: i64, mut out: Vec[Node]) -> bo
 	while ok && grows.len() > 0 {
 		let seed = Node {
 			rule: name.clone(),
-			text: m.src.bytes[start..<m.pos].text_lossy(),
+			text: m.bs[start..<m.pos].text_lossy(),
 			children: kids.clone(),
 		}
 		let save = m.pos
@@ -233,7 +233,7 @@ fn call_rule(g: ref Grammar, mut m: Machine, idx: i64, mut out: Vec[Node]) -> bo
 	}
 	m.depth -= 1
 	if ok {
-		out.push(Node { rule: name, text: m.src.bytes[start..<m.pos].text_lossy(), children: kids })
+		out.push(Node { rule: name, text: m.bs[start..<m.pos].text_lossy(), children: kids })
 	}
 	return ok
 }
@@ -403,13 +403,13 @@ fn match_pat(
 
 fn literal(mut m: Machine, t: String) -> bool {
 	let want = t.bytes
-	if m.pos + want.len() > m.src.bytes.len() {
+	if m.pos + want.len() > m.bs.len() {
 		expect(m, f"`{t}`")
 		return false
 	}
 	let mut i = 0
 	while i < want.len() {
-		if m.src.bytes[m.pos + i] != want[i] {
+		if m.bs[m.pos + i] != want[i] {
 			expect(m, f"`{t}`")
 			return false
 		}
@@ -490,8 +490,8 @@ fn is_space(c: u8) -> bool {
 }
 
 fn at(m: Machine) -> u8 {
-	if m.pos < m.src.bytes.len() {
-		return m.src.bytes[m.pos]
+	if m.pos < m.bs.len() {
+		return m.bs[m.pos]
 	}
 	return '\u{0}'
 }
@@ -545,13 +545,13 @@ fn in_class(class: String, c: u8) -> bool {
 }
 
 fn leaf(mut m: Machine, name: String, start: i64, mut out: Vec[Node]) -> bool {
-	out.push(Node { rule: name, text: m.src.bytes[start..<m.pos].text_lossy(), children: [] })
+	out.push(Node { rule: name, text: m.bs[start..<m.pos].text_lossy(), children: [] })
 	return true
 }
 
 fn digits(mut m: Machine) -> i64 {
 	let start = m.pos
-	while m.pos < m.src.bytes.len() && is_digit(m.src.bytes[m.pos]) {
+	while m.pos < m.bs.len() && is_digit(m.bs[m.pos]) {
 		m.pos += 1
 	}
 	return m.pos - start
@@ -578,9 +578,9 @@ fn builtin(
 	let start = m.pos
 	if name == "ident" || name == "raw_ident" {
 		let c = at(m)
-		if m.pos < m.src.bytes.len() && (is_alpha(c) || c == '_') {
+		if m.pos < m.bs.len() && (is_alpha(c) || c == '_') {
 			m.pos += 1
-			while m.pos < m.src.bytes.len()
+			while m.pos < m.bs.len()
 				&& (is_alpha(at(m)) || is_digit(at(m)) || at(m) == '_') {
 					m.pos += 1
 				}
@@ -630,7 +630,7 @@ fn builtin(
 	}
 	if name == "digit" || name == "alpha" || name == "hex_digit" {
 		let c = at(m)
-		let fits = m.pos < m.src.bytes.len()
+		let fits = m.pos < m.bs.len()
 			&& ((name == "digit" && is_digit(c)) || (name == "alpha" && is_alpha(c)) || (name == "hex_digit" && is_hex(c)))
 		if fits {
 			m.pos += 1
@@ -641,7 +641,7 @@ fn builtin(
 	}
 	let class = run_class(name)
 	if class != "" {
-		while m.pos < m.src.bytes.len() && in_class(class, at(m)) {
+		while m.pos < m.bs.len() && in_class(class, at(m)) {
 			m.pos += 1
 		}
 		if m.pos == start && name.ends_with("1") {
@@ -654,18 +654,18 @@ fn builtin(
 		return leaf(m, name, start, out)
 	}
 	if name == "any" {
-		if m.pos >= m.src.bytes.len() {
+		if m.pos >= m.bs.len() {
 			expect(m, "any character")
 			return false
 		}
 		m.pos += 1
-		while m.pos < m.src.bytes.len() && (m.src.bytes[m.pos] & 0xC0) == 0x80 {
+		while m.pos < m.bs.len() && (m.bs[m.pos] & 0xC0) == 0x80 {
 			m.pos += 1
 		}
 		return leaf(m, name, start, out)
 	}
 	if name == "eof" {
-		if m.pos >= m.src.bytes.len() {
+		if m.pos >= m.bs.len() {
 			return true
 		}
 		expect(m, "end of input")
@@ -686,13 +686,13 @@ fn builtin(
 			return false
 		}
 		m.pos += 1
-		while m.pos < m.src.bytes.len() && at(m) != '"' {
+		while m.pos < m.bs.len() && at(m) != '"' {
 			if at(m) == '\\' {
 				m.pos += 1
 			}
 			m.pos += 1
 		}
-		if m.pos >= m.src.bytes.len() {
+		if m.pos >= m.bs.len() {
 			m.pos = start
 			expect(m, "string")
 			return false
@@ -700,7 +700,7 @@ fn builtin(
 		m.pos += 1
 		out.push(Node {
 			rule: name,
-			text: m.src.bytes[start + 1..<m.pos - 1].text_lossy(),
+			text: m.bs[start + 1..<m.pos - 1].text_lossy(),
 			children: [],
 		})
 		return true
@@ -748,7 +748,7 @@ fn builtin(
 		}
 		out.push(Node {
 			rule: "list",
-			text: m.src.bytes[start..<m.pos].text_lossy(),
+			text: m.bs[start..<m.pos].text_lossy(),
 			children: local,
 		})
 		return true
@@ -778,7 +778,7 @@ fn builtin(
 			if found {
 				return leaf(m, name, start, out)
 			}
-			if m.pos >= m.src.bytes.len() {
+			if m.pos >= m.bs.len() {
 				m.pos = start
 				expect(m, f"`until` to find {show_alts(stop)}")
 				return false

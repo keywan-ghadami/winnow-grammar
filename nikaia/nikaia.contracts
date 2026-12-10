@@ -11,11 +11,11 @@ version = 4
 
 [fn."Meta::file"]
 sync = true
-throws = ["ParseError"]
+throws = ["grammar::ParseError"]
 touches = []
 signature = "(input: ?) -> Grammar"
 
-[fn."RunError::message"]
+[fn."ParseError::message"]
 sync = "inferred"
 panics = false
 touches = []
@@ -68,6 +68,7 @@ signature = "(g: ref Grammar, q: ref Pat, keep rep: String) -> String"
 sync = "inferred"
 panics = true
 touches = []
+views = ["m: borrowed"]
 signature = "(m: Machine) -> u8"
 
 [fn."begins_with"]
@@ -110,7 +111,7 @@ sync = "inferred"
 keeps = ["name"]
 panics = true
 touches = []
-views = ["g: borrowed", "args: borrowed"]
+views = ["g: borrowed", "m: borrowed", "args: borrowed"]
 signature = "(g: ref Grammar, mut m: Machine, keep name: String, args: ref Vec[Arg], lexical: bool, mut out: Vec[Node]) -> bool"
 
 [fn."builtins"]
@@ -124,7 +125,7 @@ signature = "() -> Vec[String]"
 sync = "inferred"
 panics = true
 touches = []
-views = ["g: borrowed"]
+views = ["g: borrowed", "m: borrowed"]
 signature = "(g: ref Grammar, mut m: Machine, idx: i64, mut out: Vec[Node]) -> bool"
 
 [fn."calls_in"]
@@ -191,6 +192,7 @@ signature = "(names: ref Vec[String], edges: ref Vec[Vec[String]], start: i64) -
 sync = "inferred"
 panics = true
 touches = []
+views = ["m: borrowed"]
 signature = "(mut m: Machine) -> i64"
 
 [fn."drop_tests"]
@@ -220,6 +222,7 @@ sync = "inferred"
 keeps = ["what"]
 panics = false
 touches = []
+views = ["m: borrowed"]
 signature = "(mut m: Machine, keep what: String)"
 
 [fn."failure"]
@@ -227,6 +230,7 @@ sync = "inferred"
 panics = true
 places = true
 touches = []
+views = ["m: borrowed"]
 signature = "(m: Machine) -> String"
 
 [fn."frame_boundary"]
@@ -358,6 +362,7 @@ sync = "inferred"
 keeps = ["name"]
 panics = true
 touches = []
+views = ["m: borrowed"]
 signature = "(mut m: Machine, keep name: String, start: i64, mut out: Vec[Node]) -> bool"
 
 [fn."left_calls"]
@@ -378,11 +383,11 @@ signature = "(p: ref Pat, nullable: ref Vec[String], mut out: Vec[String])"
 sync = "inferred"
 panics = true
 touches = []
-views = ["t: borrowed"]
+views = ["m: borrowed", "t: borrowed"]
 signature = "(mut m: Machine, t: String) -> bool"
 
 [fn."load"]
-throws = ["ParseError", "io::IoError"]
+throws = ["grammar::ParseError", "io::IoError"]
 provenance = "untrusted"
 views = ["path: borrowed"]
 signature = "(path: String) -> Grammar"
@@ -405,21 +410,21 @@ signature = "()"
 sync = "inferred"
 panics = true
 touches = []
-views = ["g: borrowed", "alts: borrowed"]
+views = ["g: borrowed", "m: borrowed", "alts: borrowed"]
 signature = "(g: ref Grammar, mut m: Machine, alts: ref Vec[Alt], lexical: bool, mut out: Vec[Node]) -> bool"
 
 [fn."match_pat"]
 sync = "inferred"
 panics = true
 touches = []
-views = ["g: borrowed", "p: borrowed"]
+views = ["g: borrowed", "m: borrowed", "p: borrowed"]
 signature = "(g: ref Grammar, mut m: Machine, p: ref Pat, lexical: bool, mut out: Vec[Node]) -> bool"
 
 [fn."match_seq"]
 sync = "inferred"
 panics = true
 touches = []
-views = ["g: borrowed", "items: borrowed"]
+views = ["g: borrowed", "m: borrowed", "items: borrowed"]
 signature = "(g: ref Grammar, mut m: Machine, items: ref Vec[Item], lexical: bool, mut out: Vec[Node]) -> bool"
 
 [fn."mentions"]
@@ -481,7 +486,7 @@ signature = "(params: String) -> Vec[String]"
 [fn."parse"]
 pub = true
 sync = "inferred"
-throws = ["RunError"]
+throws = ["ParseError"]
 panics = true
 places = true
 touches = []
@@ -514,7 +519,7 @@ signature = "(args: ref Vec[Arg], i: i64) -> String"
 sync = "inferred"
 panics = true
 touches = []
-views = ["g: borrowed", "q: borrowed"]
+views = ["g: borrowed", "m: borrowed", "q: borrowed"]
 signature = "(g: ref Grammar, mut m: Machine, q: ref Pat, lexical: bool, min: i64, max: i64, mut out: Vec[Node]) -> bool"
 
 [fn."rt_source"]
@@ -680,7 +685,7 @@ signature = "(r: ref Rule) -> String"
 sync = "inferred"
 panics = true
 touches = []
-views = ["g: borrowed"]
+views = ["g: borrowed", "m: borrowed"]
 signature = "(g: ref Grammar, mut m: Machine)"
 
 [fn."split_args"]
@@ -754,6 +759,7 @@ sync = "inferred"
 keeps = ["what"]
 panics = false
 touches = []
+views = ["m: borrowed"]
 signature = "(mut m: Machine, keep what: String) -> bool"
 
 [fn."untyped_of"]
@@ -800,7 +806,7 @@ touches = []
 views = ["g: borrowed"]
 signature = "(g: ref Grammar) -> String"
 
-[impl."Error for RunError"]
+[impl."Error for ParseError"]
 
 [type."Alt"]
 pub = true
@@ -837,14 +843,22 @@ equates = true
 hashes = true
 
 [type."Machine"]
-fields = ["src: String", "pos: i64", "far: i64", "expected: Vec[String]", "quiet: i64", "fatal: bool", "problem: String", "in_ws: bool", "depth: i64"]
+fields = ["bs: ref Bytes", "pos: i64", "far: i64", "expected: Vec[String]", "quiet: i64", "fatal: bool", "problem: String", "in_ws: bool", "depth: i64"]
 compares = true
 equates = true
 hashes = true
+tethered = ["bs"]
 
 [type."Node"]
 pub = true
 fields = ["pub rule: String", "pub text: String", "pub children: Vec[Node]"]
+compares = true
+equates = true
+hashes = true
+
+[type."ParseError"]
+pub = true
+fields = ["pub message: String"]
 compares = true
 equates = true
 hashes = true
@@ -859,13 +873,6 @@ hashes = true
 [type."Rule"]
 pub = true
 fields = ["pub public: bool", "pub external: bool", "pub frame: String", "pub span: bool", "pub name: String", "pub generics: String", "pub params: String", "pub ret: String", "pub label: String", "pub alts: Vec[Alt]"]
-compares = true
-equates = true
-hashes = true
-
-[type."RunError"]
-pub = true
-fields = ["pub message: String"]
 compares = true
 equates = true
 hashes = true
