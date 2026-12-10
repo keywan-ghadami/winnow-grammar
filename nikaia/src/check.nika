@@ -1,0 +1,524 @@
+// What winnow-grammar refuses at compile time, checked on the model: the
+// counterpart of `winnow-grammar-model/src/validator.rs` and `analysis.rs`
+// for the subset this experiment reads. Each finding names the rule and says
+// what to write instead, in the crate's words where it has them.
+//
+// * a rule defined twice;
+// * a call of a name that is neither a rule nor a built-in;
+// * indirect left recursion (`a -> b -> a` at the left edge) and left
+//   recursion hidden behind an element that may match nothing; direct left
+//   recursion (`expr = expr "+" term`) is allowed, since it is turned into a
+//   loop;
+// * a syntactic (lowercase) rule reached from `WS`, which would recurse
+//   without consuming input;
+// * an alternative that is never tried, because one before it in the same
+//   choice begins with the same elements, written alike.
+
+pub fn builtins() -> Vec[String] {
+	return [
+		"ident", "raw_ident", "string", "char", "any", "digit", "alpha", "alpha1",
+		"alphanumeric", "hex_digit", "multispace0", "multispace1", "line_ending",
+		"empty", "eof", "here", "i8", "i16", "i32", "i64", "i128", "isize", "u8",
+		"u16", "u32", "u64", "u128", "usize", "f32", "f64", "bool", "list", "paren",
+		"recover", "until", "text", "count", "fold", "par_fold", "dec", "hex", "oct",
+		"bin", "span", "fail", "intern", "lexical", "spaced", "lit", "whitespace",
+		"digit1", "hex_digit0", "hex_digit1", "oct_digit0", "oct_digit1",
+		"binary_digit0", "binary_digit1", "space0", "space1", "byte", "frame_end",
+		"bytes", "brace", "bracket",
+	]
+}
+
+pub fn check(g: ref Grammar) -> Vec[String] {
+	let mut out: Vec[String] = []
+	let names = rule_names(g)
+	let known = builtins()
+
+	// Rules defined twice.
+	let mut i = 0
+	while i < names.len() {
+		let mut j = 0
+		while j < i {
+			if names[j] == names[i] {
+				out.push(f"rule `{names[i]}` is defined twice")
+				break
+			}
+			j += 1
+		}
+		i += 1
+	}
+
+	// Calls of names that are neither.
+	for r in g.rules {
+		if r.external {
+			continue
+		}
+		let mut called: Vec[String] = []
+		calls_in_alts(g, r.alts, called)
+		let params = param_names(r.params)
+		let mut seen: Vec[String] = []
+		for c in called {
+			if !names.contains(c)
+				&& !known.contains(c)
+				&& !params.contains(c)
+				&& !c.contains("::")
+				&& !seen.contains(c) {
+					out.push(f"rule `{r.name}` calls `{c}`, which is neither a rule of `{g.name}` nor a built-in")
+					seen.push(c.clone())
+				}
+		}
+	}
+
+	// Left recursion.
+	let nullable = nullable_rules(g)
+	let mut edges: Vec[Vec[String]] = []
+	for r in g.rules {
+		let mut left: Vec[String] = []
+		for a in r.alts {
+			left_calls(a.items, 0, nullable, left)
+		}
+		edges.push(left)
+	}
+	let mut reported: Vec[String] = []
+	i = 0
+	while i < g.rules.len() {
+		let name = g.rules[i].name.clone()
+		for a in g.rules[i].alts {
+			if hidden_self_call(a.items, name, nullable) {
+				out.push(f"rule `{name}` calls itself at its left edge behind an element that may match nothing: left recursion is only turned into a loop where the call is the alternative's first element")
+			}
+		}
+		let path = cycle_from(names, edges, i)
+		if path.len() > 0 && !reported.contains(name) {
+			let mut shown = name
+			for p in path {
+				shown.push_str(f" -> {p}")
+				reported.push(p.clone())
+			}
+			out.push(f"Indirect left recursion detected (unsupported): {shown}")
+		}
+		i += 1
+	}
+
+	// `WS` must reach only lexical rules.
+	let ws = rule_index(g, "WS")
+	if ws >= 0 {
+		let mut stack: Vec[String] = ["WS"]
+		let mut done: Vec[String] = []
+		while stack.len() > 0 {
+			let cur = stack.pop() ?? ""
+			if done.contains(cur) {
+				continue
+			}
+			done.push(cur.clone())
+			let k = rule_index(g, cur)
+			if k < 0 {
+				continue
+			}
+			if !is_lexical(cur) {
+				out.push(f"rule `{cur}` is used by `WS` but is syntactic (lowercase): a syntactic rule skips whitespace at its start by calling `WS`, so `WS -> {cur} -> WS` recurses without consuming input. Rules used for whitespace must be lexical - name it `{upper(cur)}`.")
+			}
+			let mut called: Vec[String] = []
+			calls_in_alts(g, g.rules[k].alts, called)
+			for c in called {
+				stack.push(c.clone())
+			}
+		}
+	}
+
+	// Alternatives never tried.
+	for r in g.rules {
+		shadowed(r.name, r.alts, out)
+	}
+	return out
+}
+
+// The names a rule's parameters bind: `(item: Rule<T>, sep, n: usize)` binds
+// `item`, `sep` and `n`.
+fn param_names(params: String) -> Vec[String] {
+	let mut out: Vec[String] = []
+	let bs = params.bytes
+	let mut depth = 0
+	let mut start = -1
+	let mut taking = true
+	let mut i = 0
+	while i < bs.len() {
+		let c = bs[i]
+		let word = (c >= 'a' && c <= 'z')
+			|| (c >= 'A' && c <= 'Z')
+			|| (c >= '0' && c <= '9')
+			|| c == '_'
+		if word && start < 0 && taking && depth == 1 {
+			start = i
+		}
+		if !word && start >= 0 {
+			out.push(bs[start..<i].text_lossy())
+			start = -1
+			taking = false
+		}
+		if c == '(' || c == '<' || c == '[' {
+			depth += 1
+		} else if c == ')' || c == '>' || c == ']' {
+			depth -= 1
+		} else if c == ',' && depth == 1 {
+			taking = true
+		}
+		i += 1
+	}
+	return out
+}
+
+fn rule_names(g: ref Grammar) -> Vec[String] {
+	let mut names: Vec[String] = []
+	for r in g.rules {
+		names.push(r.name.clone())
+	}
+	return names
+}
+
+fn upper(name: String) -> String {
+	return name.to_uppercase()
+}
+
+// --- Calls ---
+
+fn calls_in_alts(g: ref Grammar, alts: ref Vec[Alt], mut out: Vec[String]) {
+	for a in alts {
+		for it in a.items {
+			calls_in(g, it.pat, out)
+		}
+	}
+}
+
+fn calls_in(g: ref Grammar, p: ref Pat, mut out: Vec[String]) {
+	match p {
+		Pat::Call(name, _, args) => {
+			if name != "true" && name != "false" {
+				out.push(name.clone())
+			}
+			// An argument for a parameter with a type other than `Rule<..>` is
+			// a value, whatever it looks like (`AFTER(m = m)`), as
+			// `resolve_value_arguments` reads it in the crate.
+			let values = value_params(g, name)
+			let mut i = 0
+			for a in args {
+				// `fold`'s `init`, `step`, `merge`, `min`, `max` are Rust.
+				let is_value = (i < values.len() && values[i])
+					|| ((name == "fold" || name == "par_fold") && i > 0)
+				match a {
+					Arg::Pattern(alts) => {
+						if !is_value {
+							calls_in_alts(g, alts, out)
+						}
+					}
+					Arg::Value(_) => {}
+				}
+				i += 1
+			}
+		}
+		Pat::Group(alts) => calls_in_alts(g, alts, out)
+		Pat::Bracketed(items) => {
+			for it in items {
+				calls_in(g, it.pat, out)
+			}
+		}
+		Pat::Braced(items) => {
+			for it in items {
+				calls_in(g, it.pat, out)
+			}
+		}
+		Pat::Spanned(q, _) => calls_in(g, q, out)
+		Pat::Opt(q) => calls_in(g, q, out)
+		Pat::Star(q) => calls_in(g, q, out)
+		Pat::Plus(q) => calls_in(g, q, out)
+		Pat::Bounded(q, _, _) => calls_in(g, q, out)
+		Pat::Peek(q) => calls_in(g, q, out)
+		Pat::Not(q) => calls_in(g, q, out)
+		else => {}
+	}
+}
+
+// Per parameter of rule `name`, whether it takes a value: it has a type, and
+// the type is not `Rule<..>`. Empty for a name that is no rule.
+fn value_params(g: ref Grammar, name: String) -> Vec[bool] {
+	let mut out: Vec[bool] = []
+	let k = rule_index(g, name)
+	if k < 0 {
+		return out
+	}
+	let bs = g.rules[k].params.bytes
+	let mut depth = 0
+	let mut from = 1
+	let mut i = 0
+	while i < bs.len() {
+		let c = bs[i]
+		if c == '(' || c == '<' || c == '[' {
+			depth += 1
+		} else if c == ')' || c == '>' || c == ']' {
+			depth -= 1
+		}
+		if (c == ',' && depth == 1) || (c == ')' && depth == 0) {
+			let part = bs[from..<i].text_lossy()
+			if !part.trim().is_empty() {
+				out.push(part.contains(":") && !part.contains("Rule<"))
+			}
+			from = i + 1
+		}
+		i += 1
+	}
+	return out
+}
+
+// --- What may match nothing ---
+
+fn nullable_rules(g: ref Grammar) -> Vec[String] {
+	let mut nullable: Vec[String] = []
+	let mut changed = true
+	while changed {
+		changed = false
+		for r in g.rules {
+			if nullable.contains(r.name) {
+				continue
+			}
+			for a in r.alts {
+				if items_nullable(a.items, 0, nullable) {
+					nullable.push(r.name.clone())
+					changed = true
+					break
+				}
+			}
+		}
+	}
+	return nullable
+}
+
+fn items_nullable(items: ref Vec[Item], from: i64, nullable: ref Vec[String]) -> bool {
+	let mut i = from
+	while i < items.len() {
+		if !pat_nullable(items[i].pat, nullable) {
+			return false
+		}
+		i += 1
+	}
+	return true
+}
+
+fn alts_nullable(alts: ref Vec[Alt], nullable: ref Vec[String]) -> bool {
+	for a in alts {
+		if items_nullable(a.items, 0, nullable) {
+			return true
+		}
+	}
+	return false
+}
+
+fn pat_nullable(p: ref Pat, nullable: ref Vec[String]) -> bool {
+	return match p {
+		Pat::Cut => true
+		Pat::Lit(t) => t.is_empty()
+		Pat::Call(name, _, args) => {
+			if nullable.contains(name)
+				|| name == "empty"
+				|| name == "multispace0"
+				|| name == "space0"
+				|| name == "hex_digit0"
+				|| name == "oct_digit0"
+				|| name == "binary_digit0"
+				|| name == "eof"
+				|| name == "here"
+				|| name == "count"
+				|| name == "list" {
+					true
+				} else if name == "text" || name == "dec" || name == "lexical" || name == "spaced" {
+					match args.len() > 0 {
+						true => match args[0] {
+							Arg::Pattern(alts) => alts_nullable(alts, nullable)
+							Arg::Value(_) => false
+						}
+						false => false
+					}
+				} else {
+					false
+				}
+		}
+		Pat::Group(alts) => alts_nullable(alts, nullable)
+		Pat::Bracketed(_) => false
+		Pat::Braced(_) => false
+		Pat::Spanned(q, _) => pat_nullable(q, nullable)
+		Pat::Opt(_) => true
+		Pat::Star(_) => true
+		Pat::Plus(q) => pat_nullable(q, nullable)
+		Pat::Bounded(q, lo, _) => lo == "0" || pat_nullable(q, nullable)
+		Pat::Peek(_) => true
+		Pat::Not(_) => true
+		Pat::Guard(_, _) => true
+	}
+}
+
+// --- Left edges ---
+
+// The rules an alternative may call before it has consumed anything.
+fn left_calls(items: ref Vec[Item], from: i64, nullable: ref Vec[String], mut out: Vec[String]) {
+	let mut i = from
+	while i < items.len() {
+		left_of(items[i].pat, nullable, out)
+		if !pat_nullable(items[i].pat, nullable) {
+			return
+		}
+		i += 1
+	}
+}
+
+fn left_of(p: ref Pat, nullable: ref Vec[String], mut out: Vec[String]) {
+	match p {
+		Pat::Call(name, _, args) => {
+			if args.len() == 0 {
+				out.push(name.clone())
+			} else if name == "text" || name == "dec" || name == "list" || name == "count" || name == "lexical" || name == "spaced" || name == "recover" || name == "fold" {
+				match args[0] {
+					Arg::Pattern(alts) => {
+						for a in alts {
+							left_calls(a.items, 0, nullable, out)
+						}
+					}
+					Arg::Value(_) => {}
+				}
+			} else {
+				out.push(name.clone())
+			}
+		}
+		Pat::Group(alts) => {
+			for a in alts {
+				left_calls(a.items, 0, nullable, out)
+			}
+		}
+		Pat::Opt(q) => left_of(q, nullable, out)
+		Pat::Star(q) => left_of(q, nullable, out)
+		Pat::Plus(q) => left_of(q, nullable, out)
+		Pat::Bounded(q, _, _) => left_of(q, nullable, out)
+		Pat::Peek(q) => left_of(q, nullable, out)
+		Pat::Not(q) => left_of(q, nullable, out)
+		Pat::Spanned(q, _) => left_of(q, nullable, out)
+		else => {}
+	}
+}
+
+// `a = x? a ...`: the rule reaches itself at its left edge, but not as the
+// alternative's first element.
+fn hidden_self_call(items: ref Vec[Item], name: String, nullable: ref Vec[String]) -> bool {
+	if items.len() == 0 {
+		return false
+	}
+	let mut first: Vec[String] = []
+	left_of(items[0].pat, nullable, first)
+	let direct = match items[0].pat {
+		Pat::Call(n, _, args) => n == name && args.len() == 0
+		else => false
+	}
+	if direct {
+		return false
+	}
+	let mut left: Vec[String] = []
+	left_calls(items, 0, nullable, left)
+	return left.contains(name)
+}
+
+// A path of left-edge calls from rule `start` back to itself through at
+// least one other rule; empty where there is none.
+fn cycle_from(names: ref Vec[String], edges: ref Vec[Vec[String]], start: i64) -> Vec[String] {
+	let target = names[start].clone()
+	let mut queue: Vec[i64] = []
+	let mut parent: Vec[i64] = []
+	let mut i = 0
+	while i < names.len() {
+		parent.push(-2)
+		i += 1
+	}
+	for c in edges[start] {
+		let k = index_in(names, c)
+		if k >= 0 && k != start && parent[k] == -2 {
+			parent[k] = -1
+			queue.push(k)
+		}
+	}
+	let mut head = 0
+	while head < queue.len() {
+		let cur = queue[head]
+		head += 1
+		for c in edges[cur] {
+			if c == target {
+				let mut path: Vec[String] = [target.clone()]
+				let mut k = cur
+				while k >= 0 {
+					path.insert(0, names[k].clone())
+					k = parent[k]
+				}
+				return path
+			}
+			let k = index_in(names, c)
+			if k >= 0 && k != start && parent[k] == -2 {
+				parent[k] = cur
+				queue.push(k)
+			}
+		}
+	}
+	return []
+}
+
+fn index_in(names: ref Vec[String], name: String) -> i64 {
+	let mut i = 0
+	while i < names.len() {
+		if names[i] == name {
+			return i
+		}
+		i += 1
+	}
+	return -1
+}
+
+// --- Alternatives never tried ---
+
+// As `analysis.rs` does it: per rule, an alternative whose action cannot
+// fail shadows a later one that is identical to it or begins with it.
+fn shadowed(rule: String, alts: ref Vec[Alt], mut out: Vec[String]) {
+	let mut i = 0
+	while i < alts.len() {
+		if action_may_fail(alts[i].action) {
+			i += 1
+			continue
+		}
+		let mut j = i + 1
+		while j < alts.len() {
+			if alts[i].items.len() == alts[j].items.len()
+				&& begins_with(alts[j].items, alts[i].items) {
+					out.push(f"Rule '{rule}': Alternative {i + 1} and {j + 1} are identical. Alternative {j + 1} is dead code.")
+				} else if begins_with(alts[j].items, alts[i].items) {
+					out.push(f"Rule '{rule}': Alternative {i + 1} shadows Alternative {j + 1} (prefix). Swap the order for longest-match.")
+				}
+			j += 1
+		}
+		i += 1
+	}
+}
+
+// An action that contains `return` or `?` may fail, and then the next
+// alternative is tried. Conservative, as in the crate: at worst a dead
+// alternative goes unreported.
+fn action_may_fail(action: String?) -> bool {
+	let a = action ?? ""
+	return a.contains("return") || a.contains("?")
+}
+
+// `long` begins with the elements of `short`, written alike (bindings aside).
+fn begins_with(long: ref Vec[Item], short: ref Vec[Item]) -> bool {
+	if short.len() > long.len() {
+		return false
+	}
+	let mut i = 0
+	while i < short.len() {
+		if show_pat(long[i].pat) != show_pat(short[i].pat) {
+			return false
+		}
+		i += 1
+	}
+	return true
+}

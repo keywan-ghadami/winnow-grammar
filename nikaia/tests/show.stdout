@@ -1,0 +1,5 @@
+grammar Calc {
+    pub rule expr -> Expr = l:expr "+" r:term -> {…} | t:term -> {…}
+    rule term -> Expr = l:term "*" r:atom -> {…} | a:atom -> {…}
+    rule atom -> Expr # "operand" = n:i64 -> {…} | name:ident -> {…} | paren(e:expr) -> {…}
+}

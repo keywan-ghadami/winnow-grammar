@@ -1,0 +1,200 @@
+// The model of a grammar: what `Meta` (meta.nika) reads from the text of a
+// `grammar Name { ... }` block, and what the checks (check.nika) and the
+// interpreter (run.nika) work on. It mirrors `winnow-grammar-model`'s
+// `GrammarDefinition` / `Rule` / `RuleVariant` / `ModelPattern`, for the subset
+// this experiment reads. Rust code (types, actions, guards, value arguments) is
+// kept as its text: this side reads the grammar, not the Rust around it.
+
+pub struct Grammar {
+	pub name: String,
+	pub rules: Vec[Rule],
+}
+
+pub struct Rule {
+	pub public: bool,
+	// `extern rule name -> T;`: a hand-written parser, declared with no body.
+	pub external: bool,
+	// `@=` in place of `=`: the actions get the rule's span as `_span`.
+	pub span: bool,
+	pub name: String,
+	// `<T>` after the name, as written; empty where there is none.
+	pub generics: String,
+	// `(a: i64, b)` after the name, as written; empty where there is none.
+	pub params: String,
+	// The Rust type after `->`, as written; `()` where there is none.
+	pub ret: String,
+	// `# "label"` between the type and the `=`; empty where there is none.
+	pub label: String,
+	pub alts: Vec[Alt],
+}
+
+pub struct Alt {
+	pub items: Vec[Item],
+	// `# "label"` after the alternative; empty where there is none.
+	pub label: String,
+	// The Rust block after `->`, braces excluded; null where none is written.
+	pub action: String?,
+}
+
+pub struct Item {
+	// `x:` in front of the pattern; empty where there is none.
+	pub bind: String,
+	pub pat: Pat,
+}
+
+pub enum Pat {
+	// `=>`
+	Cut,
+	// `"text"` (the text unescaped) or `'c'`
+	Lit(String),
+	// `name`, `name<T>`, `name(args)`: a rule of the grammar or a built-in.
+	Call(String, String, Vec[Arg]),
+	// `( a | b )`
+	Group(Vec[Alt]),
+	// `[ p ]` and `{ p }` in the input
+	Bracketed(Vec[Item]),
+	Braced(Vec[Item]),
+	// `p @ name`: the span `p` covered, bound to `name`
+	Spanned(Pat, String),
+	// `p?`, `p*`, `p+`
+	Opt(Pat),
+	Star(Pat),
+	Plus(Pat),
+	// `p{n}`, `p{n,}`, `p{n,m}`: the bounds as written
+	Bounded(Pat, String, String),
+	// `peek(p)`, `not(p)`
+	Peek(Pat),
+	Not(Pat),
+	// `if(cond)`, `if(cond, "what")`: Rust, as written, and the message
+	Guard(String, String),
+}
+
+pub enum Arg {
+	// An argument that is a pattern: `list(item, ",")`, `paren(e:expr)`.
+	Pattern(Vec[Alt]),
+	// An argument that is Rust: `fold(p, || 0, |a, b| a + b)`.
+	Value(String),
+}
+
+pub fn is_lexical(name: String) -> bool {
+	let bs = name.bytes
+	if bs.len() == 0 {
+		return false
+	}
+	let c = bs[0]
+	return c >= 'A' && c <= 'Z'
+}
+
+// --- Writing the model back as grammar text -----------------------------
+
+pub fn show_grammar(g: ref Grammar) -> String {
+	let mut out = String()
+	out.push_str(f"grammar {g.name} {{\n")
+	for r in g.rules {
+		out.push_str("    ")
+		out.push_str(show_rule(r))
+		out.push_str("\n")
+	}
+	out.push_str("}")
+	return out
+}
+
+pub fn show_rule(r: ref Rule) -> String {
+	let mut out = String()
+	if r.public {
+		out.push_str("pub ")
+	}
+	if r.external {
+		out.push_str(f"extern rule {r.name}{r.generics}{r.params} -> {r.ret};")
+		return out
+	}
+	out.push_str(f"rule {r.name}{r.generics}{r.params} -> {r.ret}")
+	if !r.label.is_empty() {
+		out.push_str(f" # \"{r.label}\"")
+	}
+	if r.span {
+		out.push_str(" @= ")
+	} else {
+		out.push_str(" = ")
+	}
+	out.push_str(show_alts(r.alts))
+	return out
+}
+
+pub fn show_alts(alts: ref Vec[Alt]) -> String {
+	let mut out = String()
+	let mut first = true
+	for a in alts {
+		if !first {
+			out.push_str(" | ")
+		}
+		first = false
+		out.push_str(show_items(a.items))
+		if !a.label.is_empty() {
+			out.push_str(f" # \"{a.label}\"")
+		}
+		if a.action != null {
+			out.push_str(" -> {…}")
+		}
+	}
+	return out
+}
+
+pub fn show_items(items: ref Vec[Item]) -> String {
+	let mut out = String()
+	let mut first = true
+	for it in items {
+		if !first {
+			out.push_str(" ")
+		}
+		first = false
+		if !it.bind.is_empty() {
+			out.push_str(f"{it.bind}:")
+		}
+		out.push_str(show_pat(it.pat))
+	}
+	return out
+}
+
+pub fn show_pat(p: ref Pat) -> String {
+	return match p {
+		Pat::Cut => "=>"
+		Pat::Lit(t) => f"\"{t}\""
+		Pat::Call(name, generics, args) => {
+			let mut out = f"{name}{generics}"
+			if args.len() > 0 {
+				out.push_str("(")
+				let mut first = true
+				for a in args {
+					if !first {
+						out.push_str(", ")
+					}
+					first = false
+					out.push_str(match a {
+						Arg::Pattern(alts) => show_alts(alts)
+						Arg::Value(v) => f"`{v}`"
+					})
+				}
+				out.push_str(")")
+			}
+			out
+		}
+		Pat::Group(alts) => f"({show_alts(alts)})"
+		Pat::Bracketed(items) => f"[{show_items(items)}]"
+		Pat::Braced(items) => f"{{{show_items(items)}}}"
+		Pat::Spanned(q, name) => f"{show_pat(q)} @ {name}"
+		Pat::Opt(q) => f"{show_pat(q)}?"
+		Pat::Star(q) => f"{show_pat(q)}*"
+		Pat::Plus(q) => f"{show_pat(q)}+"
+		Pat::Bounded(q, lo, hi) => f"{show_pat(q)}{{{lo},{hi}}}"
+		Pat::Peek(q) => f"peek({show_pat(q)})"
+		Pat::Not(q) => f"not({show_pat(q)})"
+		Pat::Guard(c, what) => {
+			if what.is_empty() {
+				f"if({c})"
+			} else {
+				f"if({c}, \"{what}\")"
+			}
+		}
+	}
+}

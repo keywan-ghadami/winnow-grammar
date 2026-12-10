@@ -1,0 +1,805 @@
+// The interpreter: a `Grammar` (model.nika) run directly on input, without
+// generating a parser first.
+//
+// The Rust crate turns a grammar into winnow code at compile time; here the
+// same model is walked while the input is read, with the same meaning:
+// ordered choice, the cut `=>`, lexical (uppercase) and syntactic (lowercase)
+// rules with a `WS` rule of the grammar's own or plain whitespace between the
+// elements of a syntactic rule, and direct left recursion (`expr = expr "+"
+// term | term`) grown from its seed, as winnow-grammar turns it into a loop.
+// Actions are Rust, so they are not run: what a parse yields is a `Node` per
+// rule call and per built-in token, the tree the actions would have been given.
+// A guard `if(..)` is Rust too, and holds.
+
+pub struct Node {
+	pub rule: String,
+	pub text: String,
+	pub children: Vec[Node],
+}
+
+pub struct RunError {
+	pub message: String,
+}
+
+impl Error for RunError {
+	fn message(ref self) -> String {
+		return self.message.clone()
+	}
+}
+
+struct Machine {
+	src: String,
+	pos: i64,
+	// The furthest position a match failed at, and what was expected there.
+	far: i64,
+	expected: Vec[String],
+	// Inside `not(..)`, `peek(..)` or `WS`: failures there are not reported.
+	quiet: i64,
+	// A cut was passed and what follows it failed: no alternative is tried.
+	fatal: bool,
+	// Something the interpreter does not run (an unknown built-in).
+	problem: String,
+	in_ws: bool,
+	depth: i64,
+}
+
+pub fn parse(g: ref Grammar, rule: String, input: String) -> Node throws {
+	let idx = rule_index(g, rule)
+	if idx < 0 {
+		throw RunError { message: f"the grammar has no rule `{rule}`" }
+	}
+	let mut m = Machine {
+		src: input.clone(),
+		pos: 0,
+		far: 0,
+		expected: [],
+		quiet: 0,
+		fatal: false,
+		problem: String(),
+		in_ws: false,
+		depth: 0,
+	}
+	let mut out: Vec[Node] = []
+	if call_rule(g, m, idx, out) {
+		skip_ws(g, m)
+		if m.pos >= m.src.bytes.len() {
+			return out[0].clone()
+		}
+		expect(m, "end of input")
+	}
+	if !m.problem.is_empty() {
+		throw RunError { message: m.problem.clone() }
+	}
+	throw RunError { message: failure(m) }
+}
+
+pub fn rule_index(g: ref Grammar, name: String) -> i64 {
+	let mut i = 0
+	while i < g.rules.len() {
+		if g.rules[i].name == name {
+			return i
+		}
+		i += 1
+	}
+	return -1
+}
+
+// --- Reporting ---
+
+fn expect(mut m: Machine, what: String) {
+	if m.quiet > 0 {
+		return
+	}
+	if m.pos > m.far {
+		m.far = m.pos
+		m.expected = [what]
+	} else if m.pos == m.far && !m.expected.contains(what) {
+		m.expected.push(what)
+	}
+}
+
+fn failure(m: Machine) -> String {
+	let mut line = 1
+	let mut column = 1
+	let mut i = 0
+	while i < m.far && i < m.src.bytes.len() {
+		let b = m.src.bytes[i]
+		if b == '\n' {
+			line += 1
+			column = 1
+		} else if (b & 0xC0) != 0x80 {
+			column += 1
+		}
+		i += 1
+	}
+	let mut found = "end of input"
+	if m.far < m.src.bytes.len() {
+		let mut end = m.far + 1
+		while end < m.src.bytes.len() && (m.src.bytes[end] & 0xC0) == 0x80 {
+			end += 1
+		}
+		found = f"`{m.src.bytes[m.far..<end].text_lossy()}`"
+	}
+	let mut what = String()
+	let mut first = true
+	for e in m.expected {
+		if !first {
+			what.push_str(", ")
+		}
+		first = false
+		what.push_str(e)
+	}
+	if m.expected.len() > 1 {
+		return f"expected one of: {what}; found {found} at line {line}, column {column}"
+	}
+	return f"expected {what}; found {found} at line {line}, column {column}"
+}
+
+fn unsupported(mut m: Machine, what: String) -> bool {
+	if m.problem.is_empty() {
+		m.problem = what
+	}
+	m.fatal = true
+	return false
+}
+
+// --- Whitespace ---
+
+fn skip_ws(g: ref Grammar, mut m: Machine) {
+	if m.in_ws {
+		return
+	}
+	let ws = rule_index(g, "WS")
+	if ws < 0 {
+		while m.pos < m.src.bytes.len() {
+			let c = m.src.bytes[m.pos]
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+				m.pos += 1
+			} else {
+				return
+			}
+		}
+		return
+	}
+	m.in_ws = true
+	m.quiet += 1
+	let save = m.pos
+	let mut ignored: Vec[Node] = []
+	if !match_alts(g, m, g.rules[ws].alts, true, ignored) {
+		m.pos = save
+	}
+	m.quiet -= 1
+	m.in_ws = false
+}
+
+// --- Rules, choices, sequences ---
+
+fn call_rule(g: ref Grammar, mut m: Machine, idx: i64, mut out: Vec[Node]) -> bool {
+	let name = g.rules[idx].name.clone()
+	if g.rules[idx].external {
+		return unsupported(
+			m,
+			f"`{name}` is an `extern rule`, written in Rust: the interpreter cannot run it",
+		)
+	}
+	let lexical = is_lexical(name)
+	m.depth += 1
+	if m.depth > 500 {
+		return unsupported(m, f"rule `{name}` nests more than 500 deep")
+	}
+	let start = m.pos
+	let mut seeds: Vec[Alt] = []
+	let mut grows: Vec[Alt] = []
+	for a in g.rules[idx].alts {
+		if a.items.len() > 0 && calls_rule(a.items[0].pat, name) {
+			let mut rest: Vec[Item] = []
+			let mut i = 1
+			while i < a.items.len() {
+				rest.push(a.items[i].clone())
+				i += 1
+			}
+			grows.push(Alt { items: rest, label: a.label.clone(), action: a.action?.clone() })
+		} else {
+			seeds.push(a.clone())
+		}
+	}
+	let mut kids: Vec[Node] = []
+	let mut ok = match_alts(g, m, seeds, lexical, kids)
+	if !ok && !m.fatal && g.rules[idx].label != "" {
+		// `# "label"`: the rule is reported by its name for what it is.
+		if m.far == start && m.quiet == 0 {
+			m.expected = [g.rules[idx].label.clone()]
+		}
+	}
+	// Direct left recursion: what was read so far is the first element of a
+	// longer match, as long as one of the growing alternatives goes on.
+	while ok && grows.len() > 0 {
+		let seed = Node {
+			rule: name.clone(),
+			text: m.src.bytes[start..<m.pos].text_lossy(),
+			children: kids.clone(),
+		}
+		let save = m.pos
+		let mut longer: Vec[Node] = [seed]
+		if match_alts(g, m, grows, lexical, longer) && m.pos > save {
+			kids = longer
+		} else {
+			if m.fatal {
+				ok = false
+			}
+			m.pos = save
+			break
+		}
+	}
+	m.depth -= 1
+	if ok {
+		out.push(Node { rule: name, text: m.src.bytes[start..<m.pos].text_lossy(), children: kids })
+	}
+	return ok
+}
+
+fn calls_rule(p: ref Pat, name: String) -> bool {
+	return match p {
+		Pat::Call(n, _, args) => n == name && args.len() == 0
+		else => false
+	}
+}
+
+fn match_alts(
+	g: ref Grammar,
+	mut m: Machine,
+	alts: ref Vec[Alt],
+	lexical: bool,
+	mut out: Vec[Node],
+) -> bool {
+	for a in alts {
+		let save = m.pos
+		let mut local: Vec[Node] = []
+		if match_seq(g, m, a.items, lexical, local) {
+			for n in local {
+				out.push(n.clone())
+			}
+			return true
+		}
+		if m.fatal {
+			return false
+		}
+		m.pos = save
+	}
+	return false
+}
+
+fn is_cut(p: ref Pat) -> bool {
+	return match p {
+		Pat::Cut => true
+		else => false
+	}
+}
+
+fn match_seq(
+	g: ref Grammar,
+	mut m: Machine,
+	items: ref Vec[Item],
+	lexical: bool,
+	mut out: Vec[Node],
+) -> bool {
+	let mut cut = false
+	for it in items {
+		if is_cut(it.pat) {
+			cut = true
+			continue
+		}
+		if !lexical {
+			skip_ws(g, m)
+		}
+		if !match_pat(g, m, it.pat, lexical, out) {
+			if cut {
+				m.fatal = true
+			}
+			return false
+		}
+	}
+	return true
+}
+
+// --- Elements ---
+
+fn match_pat(
+	g: ref Grammar,
+	mut m: Machine,
+	p: ref Pat,
+	lexical: bool,
+	mut out: Vec[Node],
+) -> bool {
+	return match p {
+		Pat::Cut => true
+		Pat::Lit(t) => literal(m, t)
+		Pat::Call(name, _, args) => {
+			let idx = rule_index(g, name)
+			if idx >= 0 {
+				call_rule(g, m, idx, out)
+			} else {
+				builtin(g, m, name.clone(), args, lexical, out)
+			}
+		}
+		Pat::Group(alts) => match_alts(g, m, alts, lexical, out)
+		Pat::Bracketed(items) => {
+			let mut ok = literal(m, "[")
+			if ok && !lexical {
+				skip_ws(g, m)
+			}
+			ok = ok && match_seq(g, m, items, lexical, out)
+			if ok && !lexical {
+				skip_ws(g, m)
+			}
+			ok && literal(m, "]")
+		}
+		Pat::Opt(q) => {
+			let save = m.pos
+			let mut local: Vec[Node] = []
+			if match_pat(g, m, q, lexical, local) {
+				for n in local {
+					out.push(n.clone())
+				}
+			} else {
+				m.pos = save
+			}
+			!m.fatal
+		}
+		Pat::Star(q) => repeat(g, m, q, lexical, 0, -1, out)
+		Pat::Plus(q) => repeat(g, m, q, lexical, 1, -1, out)
+		Pat::Bounded(q, lo, hi) => {
+			let min = to_int(lo)
+			let mut max = -1
+			if !hi.is_empty() {
+				max = to_int(hi)
+				if max < 0 {
+					max = -2
+				}
+			}
+			if min < 0 || max < -1 {
+				unsupported(m, f"the bound `{{{lo},{hi}}}` is Rust; only numbers are interpreted")
+			} else {
+				repeat(g, m, q, lexical, min, max, out)
+			}
+		}
+		Pat::Peek(q) => {
+			let save = m.pos
+			let mut local: Vec[Node] = []
+			let ok = match_pat(g, m, q, lexical, local)
+			m.pos = save
+			ok
+		}
+		Pat::Not(q) => {
+			let save = m.pos
+			m.quiet += 1
+			let mut local: Vec[Node] = []
+			let ok = match_pat(g, m, q, lexical, local)
+			m.quiet -= 1
+			m.pos = save
+			if m.problem.is_empty() {
+				m.fatal = false
+			}
+			if ok {
+				expect(m, f"not {show_pat(q)}")
+			}
+			!ok
+		}
+		Pat::Guard(_, _) => true
+		Pat::Spanned(q, _) => match_pat(g, m, q, lexical, out)
+		Pat::Braced(items) => {
+			let mut ok = literal(m, "{")
+			if ok && !lexical {
+				skip_ws(g, m)
+			}
+			ok = ok && match_seq(g, m, items, lexical, out)
+			if ok && !lexical {
+				skip_ws(g, m)
+			}
+			ok && literal(m, "}")
+		}
+	}
+}
+
+fn literal(mut m: Machine, t: String) -> bool {
+	let want = t.bytes
+	if m.pos + want.len() > m.src.bytes.len() {
+		expect(m, f"`{t}`")
+		return false
+	}
+	let mut i = 0
+	while i < want.len() {
+		if m.src.bytes[m.pos + i] != want[i] {
+			expect(m, f"`{t}`")
+			return false
+		}
+		i += 1
+	}
+	m.pos += want.len()
+	return true
+}
+
+// `p*`, `p+`, `p{min,max}` (`max` -1: no upper bound); whitespace is skipped
+// between the repetitions of a syntactic rule.
+fn repeat(
+	g: ref Grammar,
+	mut m: Machine,
+	q: ref Pat,
+	lexical: bool,
+	min: i64,
+	max: i64,
+	mut out: Vec[Node],
+) -> bool {
+	let mut n = 0
+	while max < 0 || n < max {
+		let save = m.pos
+		if n > 0 && !lexical {
+			skip_ws(g, m)
+		}
+		let mut local: Vec[Node] = []
+		if !match_pat(g, m, q, lexical, local) {
+			m.pos = save
+			if m.fatal {
+				return false
+			}
+			break
+		}
+		for x in local {
+			out.push(x.clone())
+		}
+		n += 1
+		if m.pos == save {
+			break
+		}
+	}
+	return n >= min
+}
+
+// A whole number written in digits; -1 for anything else.
+fn to_int(t: String) -> i64 {
+	let bs = t.bytes
+	if bs.len() == 0 {
+		return -1
+	}
+	let mut n = 0
+	for b in bs {
+		if b < '0' || b > '9' {
+			return -1
+		}
+		n = n * 10 + (b - '0') as i64
+	}
+	return n
+}
+
+// --- Built-ins ---
+
+fn is_digit(c: u8) -> bool {
+	return c >= '0' && c <= '9'
+}
+
+fn is_alpha(c: u8) -> bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+fn is_hex(c: u8) -> bool {
+	return is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+fn is_space(c: u8) -> bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+fn at(m: Machine) -> u8 {
+	if m.pos < m.src.bytes.len() {
+		return m.src.bytes[m.pos]
+	}
+	return '\u{0}'
+}
+
+// The class of a run built-in (`digit1`, `space0`, ...); empty for others.
+fn run_class(name: String) -> String {
+	if name == "alpha1" {
+		return "alpha"
+	}
+	if name == "digit1" {
+		return "digit"
+	}
+	if name == "hex_digit0" || name == "hex_digit1" {
+		return "hex"
+	}
+	if name == "oct_digit0" || name == "oct_digit1" {
+		return "oct"
+	}
+	if name == "binary_digit0" || name == "binary_digit1" {
+		return "bin"
+	}
+	if name == "multispace0" || name == "multispace1" {
+		return "space"
+	}
+	if name == "space0" || name == "space1" {
+		return "blank"
+	}
+	return ""
+}
+
+fn in_class(class: String, c: u8) -> bool {
+	if class == "alpha" {
+		return is_alpha(c)
+	}
+	if class == "digit" {
+		return is_digit(c)
+	}
+	if class == "hex" {
+		return is_hex(c)
+	}
+	if class == "oct" {
+		return c >= '0' && c <= '7'
+	}
+	if class == "bin" {
+		return c == '0' || c == '1'
+	}
+	if class == "space" {
+		return is_space(c)
+	}
+	return c == ' ' || c == '\t'
+}
+
+fn leaf(mut m: Machine, name: String, start: i64, mut out: Vec[Node]) -> bool {
+	out.push(Node { rule: name, text: m.src.bytes[start..<m.pos].text_lossy(), children: [] })
+	return true
+}
+
+fn digits(mut m: Machine) -> i64 {
+	let start = m.pos
+	while m.pos < m.src.bytes.len() && is_digit(m.src.bytes[m.pos]) {
+		m.pos += 1
+	}
+	return m.pos - start
+}
+
+fn arg_alts(args: ref Vec[Arg], i: i64) -> Vec[Alt]? {
+	if i >= args.len() {
+		return null
+	}
+	return match args[i] {
+		Arg::Pattern(alts) => alts.clone()
+		Arg::Value(_) => null
+	}
+}
+
+fn builtin(
+	g: ref Grammar,
+	mut m: Machine,
+	name: String,
+	args: ref Vec[Arg],
+	lexical: bool,
+	mut out: Vec[Node],
+) -> bool {
+	let start = m.pos
+	if name == "ident" || name == "raw_ident" {
+		let c = at(m)
+		if m.pos < m.src.bytes.len() && (is_alpha(c) || c == '_') {
+			m.pos += 1
+			while m.pos < m.src.bytes.len()
+				&& (is_alpha(at(m)) || is_digit(at(m)) || at(m) == '_') {
+					m.pos += 1
+				}
+			return leaf(m, name, start, out)
+		}
+		expect(m, "identifier")
+		return false
+	}
+	if name == "i8"
+		|| name == "i16"
+		|| name == "i32"
+		|| name == "i64"
+		|| name == "i128"
+		|| name == "isize"
+		|| name == "u8"
+		|| name == "u16"
+		|| name == "u32"
+		|| name == "u64"
+		|| name == "u128"
+		|| name == "usize" {
+			if name.starts_with("i") && at(m) == '-' {
+				m.pos += 1
+			}
+			if digits(m) == 0 {
+				m.pos = start
+				expect(m, "integer")
+				return false
+			}
+			return leaf(m, name, start, out)
+		}
+	if name == "f32" || name == "f64" {
+		if at(m) == '-' {
+			m.pos += 1
+		}
+		if digits(m) == 0 {
+			m.pos = start
+			expect(m, "number")
+			return false
+		}
+		if at(m) == '.' {
+			m.pos += 1
+			if digits(m) == 0 {
+				m.pos -= 1
+			}
+		}
+		return leaf(m, name, start, out)
+	}
+	if name == "digit" || name == "alpha" || name == "hex_digit" {
+		let c = at(m)
+		let fits = m.pos < m.src.bytes.len()
+			&& ((name == "digit" && is_digit(c)) || (name == "alpha" && is_alpha(c)) || (name == "hex_digit" && is_hex(c)))
+		if fits {
+			m.pos += 1
+			return leaf(m, name, start, out)
+		}
+		expect(m, name)
+		return false
+	}
+	let class = run_class(name)
+	if class != "" {
+		while m.pos < m.src.bytes.len() && in_class(class, at(m)) {
+			m.pos += 1
+		}
+		if m.pos == start && name.ends_with("1") {
+			expect(m, name)
+			return false
+		}
+		if class == "space" {
+			return true
+		}
+		return leaf(m, name, start, out)
+	}
+	if name == "any" {
+		if m.pos >= m.src.bytes.len() {
+			expect(m, "any character")
+			return false
+		}
+		m.pos += 1
+		while m.pos < m.src.bytes.len() && (m.src.bytes[m.pos] & 0xC0) == 0x80 {
+			m.pos += 1
+		}
+		return leaf(m, name, start, out)
+	}
+	if name == "eof" {
+		if m.pos >= m.src.bytes.len() {
+			return true
+		}
+		expect(m, "end of input")
+		return false
+	}
+	if name == "empty" {
+		return true
+	}
+	if name == "line_ending" {
+		if literal(m, "\n") {
+			return true
+		}
+		return literal(m, "\r\n")
+	}
+	if name == "string" {
+		if at(m) != '"' {
+			expect(m, "string")
+			return false
+		}
+		m.pos += 1
+		while m.pos < m.src.bytes.len() && at(m) != '"' {
+			if at(m) == '\\' {
+				m.pos += 1
+			}
+			m.pos += 1
+		}
+		if m.pos >= m.src.bytes.len() {
+			m.pos = start
+			expect(m, "string")
+			return false
+		}
+		m.pos += 1
+		out.push(Node {
+			rule: name,
+			text: m.src.bytes[start + 1..<m.pos - 1].text_lossy(),
+			children: [],
+		})
+		return true
+	}
+	if name == "paren" {
+		let inner = arg_alts(args, 0) ?? []
+		let mut ok = literal(m, "(")
+		if ok && !lexical {
+			skip_ws(g, m)
+		}
+		ok = ok && match_alts(g, m, inner, lexical, out)
+		if ok && !lexical {
+			skip_ws(g, m)
+		}
+		return ok && literal(m, ")")
+	}
+	if name == "list" {
+		let item = arg_alts(args, 0) ?? []
+		let sep = arg_alts(args, 1) ?? []
+		let mut local: Vec[Node] = []
+		if !match_alts(g, m, item, lexical, local) {
+			m.pos = start
+			return !m.fatal
+		}
+		while true {
+			let save = m.pos
+			if !lexical {
+				skip_ws(g, m)
+			}
+			let mut ignored: Vec[Node] = []
+			if !match_alts(g, m, sep, lexical, ignored) {
+				m.pos = save
+				break
+			}
+			if !lexical {
+				skip_ws(g, m)
+			}
+			if !match_alts(g, m, item, lexical, local) {
+				m.pos = save
+				break
+			}
+		}
+		if m.fatal {
+			return false
+		}
+		out.push(Node {
+			rule: "list",
+			text: m.src.bytes[start..<m.pos].text_lossy(),
+			children: local,
+		})
+		return true
+	}
+	if name == "text" || name == "dec" || name == "count" {
+		let inner = arg_alts(args, 0) ?? []
+		let mut ignored: Vec[Node] = []
+		let ok = if name == "count" {
+			repeat(g, m, Pat::Group(inner), lexical, 0, -1, ignored)
+		} else {
+			match_alts(g, m, inner, lexical, ignored)
+		}
+		if !ok {
+			return false
+		}
+		return leaf(m, name, start, out)
+	}
+	if name == "until" {
+		let stop = arg_alts(args, 0) ?? []
+		while true {
+			let save = m.pos
+			m.quiet += 1
+			let mut ignored: Vec[Node] = []
+			let found = match_alts(g, m, stop, lexical, ignored)
+			m.quiet -= 1
+			m.pos = save
+			if found {
+				return leaf(m, name, start, out)
+			}
+			if m.pos >= m.src.bytes.len() {
+				m.pos = start
+				expect(m, f"`until` to find {show_alts(stop)}")
+				return false
+			}
+			m.pos += 1
+		}
+	}
+	return unsupported(m, f"the built-in `{name}` is not interpreted")
+}
+
+// --- Writing a tree ---
+
+pub fn show_node(n: ref Node) -> String {
+	if n.children.len() == 0 {
+		return f"({n.rule} \"{n.text}\")"
+	}
+	let mut out = f"({n.rule}"
+	for c in n.children {
+		out.push_str(" ")
+		out.push_str(show_node(c))
+	}
+	out.push_str(")")
+	return out
+}

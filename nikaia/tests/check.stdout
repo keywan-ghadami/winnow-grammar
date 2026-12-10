@@ -1,0 +1,8 @@
+calc.grammar: Calc: 3 rules, no findings
+json.grammar: Json: 8 rules, no findings
+ambiguity.grammar: error: Rule 'choice': Alternative 1 and 2 are identical. Alternative 2 is dead code.
+ambiguity.grammar: error: Rule 'prefix': Alternative 1 shadows Alternative 2 (prefix). Swap the order for longest-match.
+recursion.grammar: error: Indirect left recursion detected (unsupported): a -> b -> a
+recursion.grammar: error: rule `c` calls itself at its left edge behind an element that may match nothing: left recursion is only turned into a loop where the call is the alternative's first element
+ws_cycle.grammar: error: rule `start` calls `missing`, which is neither a rule of `Test` nor a built-in
+ws_cycle.grammar: error: rule `comment` is used by `WS` but is syntactic (lowercase): a syntactic rule skips whitespace at its start by calling `WS`, so `WS -> comment -> WS` recurses without consuming input. Rules used for whitespace must be lexical - name it `COMMENT`.

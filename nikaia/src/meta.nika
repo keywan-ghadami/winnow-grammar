@@ -1,0 +1,253 @@
+// The grammar of grammars: winnow-grammar's DSL, written as a Nikaia `grammar`.
+//
+// `Meta::file(text)` reads the body of a `grammar! { ... }` invocation (with or
+// without the `grammar! { }` around it) into a `Grammar` (model.nika). It
+// stands where `winnow-grammar-model/src/parser.rs` stands in the Rust crate,
+// which reads the same text through `syn`. Rust inside the grammar - the
+// result types, the actions, guards and value arguments - is cut out as
+// balanced text and kept as it is written.
+//
+// What it reads: `use ...;` and the other declarations ending in `;` (kept
+// out of the model), attributes, `pub`, the optional `rule` keyword, generics,
+// parameters, `-> Type`, `# "label"` on a rule and on an alternative, `=`,
+// alternatives with `|`, bindings `x:`, string and character literals,
+// calls with generics and arguments, groups, `[ ]`, `?`, `*`, `+`, `{n,m}`,
+// `peek(..)`, `not(..)`, `if(..)`, the cut `=>` and actions `-> { ... }`.
+
+enum Suffix {
+	Star,
+	Plus,
+	Opt,
+	Bound(String, String),
+	Span(String),
+}
+
+grammar Meta {
+	rule WS = Blank* -> { }
+	rule Blank = multispace1 -> { } | LineComment -> { } | BlockComment -> { }
+	rule LineComment = "//" (x:any if(x != '\n'))* -> { }
+	rule BlockComment = "/*" (not("*/") any)* "*/" -> { }
+
+	entry rule file -> Grammar = g:outer eof -> { g }
+
+	rule outer -> Grammar =
+		MacroKw "!" "{" g:body "}" -> { g }
+		| g:body -> { g }
+
+	rule body -> Grammar =
+		GrammarKw => name:Ident "{" decl* rules:rule_def* "}" -> {
+			Grammar { name: name.clone(), rules: rules }
+		}
+
+	// `use a::b;`, `input bytes;`, `state S;` and the like: read and dropped.
+	rule decl = DeclKw until(";") ";" -> { }
+
+	rule rule_def -> Rule =
+		Attr
+		* p:PubKw? ExternKw RuleKw name:Ident gs:Generics? params:Parens? ret:ret_type? ";" decl
+		* -> {
+			Rule {
+				public: p != null,
+				external: true,
+				span: false,
+				name: name.clone(),
+				generics: (gs ?? "").clone(),
+				params: (params ?? "").clone(),
+				ret: (ret ?? "()").clone(),
+				label: "",
+				alts: [],
+			}
+		}
+		| Attr* p:PubKw? RuleKw? name:Ident gs:Generics? params:Parens? ret:ret_type?
+		label:label? sp:SpanEq? "=" alts:alternatives decl* -> {
+			Rule {
+				public: p != null,
+				external: false,
+				span: sp != null,
+				name: name.clone(),
+				generics: (gs ?? "").clone(),
+				params: (params ?? "").clone(),
+				ret: (ret ?? "()").clone(),
+				label: (label ?? "").clone(),
+				alts: alts,
+			}
+		}
+
+	rule ret_type -> String = "->" t:Type -> { t.trim().clone() }
+	rule label -> String = "#" s:StrLit -> { s }
+
+	rule alternatives -> Vec[Alt] = "|"? alts:list(alt, "|") -> { alts }
+
+	rule alt -> Alt = items:item* l:label? a:action? -> {
+		Alt { items: items, label: (l ?? "").clone(), action: a?.clone() }
+	}
+
+	rule action -> String = "->" b:Block -> { b }
+
+	// An item ends where the next rule begins: `name =`, `name @=`,
+	// `name ->` without a block after it, `pub`, `rule`.
+	rule item -> Item = not(item_stop) b:Binding? p:postfix -> {
+		Item { bind: (b ?? "").clone(), pat: p }
+	}
+	rule item_stop =
+		Ident Generics? Parens? head_end -> { }
+		| PubKw -> { }
+		| ExternKw -> { }
+		| RuleKw -> { }
+	rule head_end = Eq -> { } | "@" "=" -> { } | "->" not("{") -> { }
+
+	// A suffix follows its pattern with nothing between them (`"a"{n}`,
+	// `p*`): a brace after a space opens a pattern in braces (`{ p }`). Only
+	// the span binding `p @ name` may stand apart.
+	rule postfix -> Pat = a:atom s:Suffixes -> {
+		let mut p = a
+		for x in s {
+			p = match x {
+				Suffix::Star => Pat::Star(p)
+				Suffix::Plus => Pat::Plus(p)
+				Suffix::Opt => Pat::Opt(p)
+				Suffix::Bound(lo, hi) => Pat::Bounded(p, lo.clone(), hi.clone())
+				Suffix::Span(name) => Pat::Spanned(p, name.clone())
+			}
+		}
+		p
+	}
+
+	rule Suffixes -> Vec[Suffix] = s:Suffix* -> { s }
+	rule Suffix -> Suffix =
+		"*" -> { Suffix::Star }
+		| "+" -> { Suffix::Plus }
+		| "?" -> { Suffix::Opt }
+		| WS "@" not("=") WS n:Ident -> { Suffix::Span(n.clone()) }
+		| "{" lo:BoundPart hi:BoundHi? "}" -> {
+			Suffix::Bound(lo.trim().clone(), (hi ?? lo.trim()).clone())
+		}
+	rule BoundHi -> String = "," h:BoundPart? -> { (h ?? "").trim().clone() }
+
+	rule atom -> Pat =
+		"=>" -> { Pat::Cut }
+		| s:StrLit -> { Pat::Lit(s) }
+		| c:CharLit -> { Pat::Lit(c) }
+		| "(" alts:alternatives ")" -> { Pat::Group(alts) }
+		| "[" items:item* "]" -> { Pat::Bracketed(items) }
+		| "{" items:item* "}" -> { Pat::Braced(items) }
+		| IfKw "(" c:Raw w:guard_what? ")" -> { Pat::Guard(c.trim().clone(), (w ?? "").clone()) }
+		| PeekKw "(" alts:alternatives ")" -> { Pat::Peek(one(alts)) }
+		| NotKw "(" alts:alternatives ")" -> { Pat::Not(one(alts)) }
+		| name:Path g:Generics? args:call_args? -> {
+			Pat::Call(name.clone(), (g ?? "").clone(), args ?? [])
+		}
+
+	rule guard_what -> String = "," s:StrLit -> { s }
+
+	rule call_args -> Vec[Arg] = "(" xs:list(arg, ",") ")" -> { xs }
+
+	// An argument is a pattern where one reads up to the `,` or `)` after it,
+	// and Rust otherwise.
+	// `name = ...` before an argument names the parameter it is for.
+	rule arg -> Arg =
+		arg_name? alts:list(arg_alt, "|") peek(arg_end) -> { Arg::Pattern(alts) }
+		| v:Raw -> { Arg::Value(v.trim().clone()) }
+	rule arg_name = Ident Eq -> { }
+	rule arg_end = "," -> { } | ")" -> { }
+	rule arg_alt -> Alt = items:item+ -> { Alt { items: items, label: "", action: null } }
+
+	// --- Lexical rules: no whitespace is skipped inside them. ---
+
+	rule IdStart = x:any if((x >= 'a' && x <= 'z') || (x >= 'A' && x <= 'Z') || x == '_') -> { }
+	rule IdCh = x:any if((x >= 'a' && x <= 'z') || (x >= 'A' && x <= 'Z') || (x >= '0' && x <= '9') || x == '_') -> { }
+	rule Ident -> String = t:text(IdStart IdCh*) -> { t }
+	rule Path -> String = t:text(Ident ("::" Ident)*) -> { t }
+	rule Binding -> String = n:Ident ":" not(":") -> { n }
+	rule Eq = "=" not("=" | ">") -> { }
+
+	rule MacroKw = "grammar" -> { }
+	rule GrammarKw = "grammar" not(IdCh) -> { }
+	rule RuleKw = "rule" not(IdCh) -> { }
+	rule ExternKw = "extern" not(IdCh) -> { }
+	rule SpanEq = "@" peek("=") -> { }
+	rule IfKw = "if" not(IdCh) -> { }
+	rule PeekKw = "peek" not(IdCh) -> { }
+	rule NotKw = "not" not(IdCh) -> { }
+	rule PubKw = "pub" not(IdCh) Parens? -> { }
+	rule DeclKw = DeclWord not(IdCh) -> { }
+	rule DeclWord = "use" -> { } | "input" -> { } | "state" -> { } | "interner" -> { } | "import" -> { } | "collect" -> { }
+
+	rule Attr = "#[" Raw "]" -> { }
+
+	rule StrLit -> String = "\"" t:text(StrCh*) "\"" -> { unescape(t) }
+	rule StrCh = "\\" any -> { } | x:any if(x != '"' && x != '\\') -> { }
+	rule CharLit -> String = "'" t:text(CharIn) "'" -> { unescape(t) }
+	rule CharIn = "\\" (x:any if(x != '\''))+ -> { } | any -> { }
+
+	// Rust, cut out as balanced text.
+	rule Block -> String = "{" t:text(Nested*) "}" -> { t.trim().clone() }
+	rule Generics -> String = t:text("<" AngleIn* ">") -> { t }
+	rule Parens -> String = t:text("(" Nested* ")") -> { t }
+	rule Type -> String = t:text(TyPart+) -> { t }
+	rule Raw -> String = t:text(RawPart+) -> { t }
+	rule BoundPart -> String = t:text((x:any if(x != ',' && x != '}'))+) -> { t }
+
+	rule Nested =
+		"{" Nested* "}" -> { }
+		| "(" Nested* ")" -> { }
+		| "[" Nested* "]" -> { }
+		| RustStr -> { }
+		| RustChar -> { }
+		| x:any if(x != '{' && x != '}' && x != '(' && x != ')' && x != '[' && x != ']' && x != '"' && x != '\'') -> { }
+	rule AngleIn = "<" AngleIn* ">" -> { } | x:any if(x != '<' && x != '>') -> { }
+	rule TyPart =
+		"<" AngleIn* ">" -> { }
+		| "(" Nested* ")" -> { }
+		| "[" Nested* "]" -> { }
+		| x:any if(x != '=' && x != ';' && x != '#' && x != '@' && x != '<' && x != '(' && x != '[' && x != '{' && x != '}' && x != ')' && x != ']') -> { }
+	// An argument or a condition: up to a `,` or `)` outside brackets; a
+	// closure's `|a, b|` is one part.
+	rule RawPart =
+		"(" Nested* ")" -> { }
+		| "[" Nested* "]" -> { }
+		| "{" Nested* "}" -> { }
+		| RustStr -> { }
+		| RustChar -> { }
+		| "|" (x:any if(x != '|' && x != '\n'))* "|" -> { }
+		| x:any if(x != ',' && x != '(' && x != ')' && x != '[' && x != ']' && x != '{' && x != '}' && x != '"' && x != '\'' && x != '|') -> { }
+	rule RustStr = "\"" StrCh* "\"" -> { }
+	// A character literal, or the quote of a lifetime (`'a`).
+	rule RustChar = "'" CharIn "'" -> { } | "'" -> { }
+}
+
+// The pattern of a `peek(..)` or `not(..)`: one item stands for itself, more
+// are a group.
+fn one(keep alts: Vec[Alt]) -> Pat {
+	if alts.len() == 1 && alts[0].items.len() == 1 && alts[0].items[0].bind.is_empty() {
+		return alts[0].items[0].pat.clone()
+	}
+	return Pat::Group(alts)
+}
+
+// A Rust string or character literal's body, its escapes read.
+fn unescape(t: String) -> String {
+	let mut out = String()
+	let mut escaped = false
+	for c in t.scalars {
+		if escaped {
+			if c == 'n' {
+				out.push('\n')
+			} else if c == 't' {
+				out.push('\t')
+			} else if c == 'r' {
+				out.push('\r')
+			} else if c == '0' {
+				out.push('\u{0}')
+			} else {
+				out.push(c)
+			}
+			escaped = false
+		} else if c == '\\' {
+			escaped = true
+		} else {
+			out.push(c)
+		}
+	}
+	return out
+}

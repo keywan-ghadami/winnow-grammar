@@ -1,0 +1,178 @@
+// winnow-grammar, written in Nikaia: an experiment.
+//
+//     nikaia run -- show  FILE              the grammar as the model reads it
+//     nikaia run -- check FILE...           what winnow-grammar would refuse
+//     nikaia run -- parse FILE RULE INPUT...
+//                                           run RULE on each INPUT (`-`: standard
+//                                           input), print each tree
+//     nikaia run -- corpus FILE.rs...       read every `grammar! { }` in Rust
+//                                           files, and say which ones `Meta` reads
+//
+// FILE holds a grammar in winnow-grammar's DSL, with or without the
+// `grammar! { }` around it.
+
+use std::cli
+use std::fs
+use std::io
+
+fn load(path: String) -> Grammar throws {
+	let text = fs::read_to_string(path, fs::Root::Anywhere)
+	return Meta::file(text)
+}
+
+fn main() throws {
+	let command = cli::args().nth(1) ?? ""
+	if command == "corpus" {
+		corpus()
+		return
+	}
+	let path = cli::args().nth(2) ?? ""
+	if command == "" || path == "" {
+		eprintln("usage: winnow_grammar show FILE | check FILE... | parse FILE RULE INPUT... | corpus FILE.rs...")
+		return
+	}
+	if command == "check" {
+		// Every file after the command.
+		let mut i = 2
+		while true {
+			let file = cli::args().nth(i) ?? ""
+			if file == "" {
+				break
+			}
+			i += 1
+			let g = load(file) catch {
+				println(f"{file}: {error}")
+				continue
+			}
+			let findings = check(g)
+			for f in findings {
+				println(f"{file}: error: {f}")
+			}
+			if findings.len() == 0 {
+				println(f"{file}: {g.name}: {g.rules.len()} rules, no findings")
+			}
+		}
+		return
+	}
+	let g = load(path) catch {
+		println(f"{path}: {error}")
+		return
+	}
+	if command == "show" {
+		println(show_grammar(g))
+	} else if command == "parse" {
+		// One line per input after the rule.
+		let rule = cli::args().nth(3) ?? ""
+		let mut i = 4
+		while true {
+			let mut input = cli::args().nth(i) ?? ""
+			if input == "" {
+				break
+			}
+			i += 1
+			if input == "-" {
+				input = io::read_to_string()
+			}
+			let tree = parse(g, rule, input) catch {
+				println(f"error: {error}")
+				continue
+			}
+			println(show_node(tree))
+		}
+	} else {
+		eprintln(f"unknown command `{command}`")
+	}
+}
+
+// Every `grammar! { ... }` of the Rust files named, read by `Meta`: how many
+// it reads, and the first error of each one it does not.
+fn corpus() throws {
+	let mut total = 0
+	let mut read = 0
+	let mut i = 2
+	while true {
+		let path = cli::args().nth(i) ?? ""
+		if path == "" {
+			break
+		}
+		i += 1
+		let text = fs::read_to_string(path, fs::Root::Anywhere)
+		for block in macro_blocks(text) {
+			total += 1
+			let g = Meta::file(block) catch {
+				println(f"{path}: {error}")
+				continue
+			}
+			read += 1
+			let findings = check(g)
+			for f in findings {
+				println(f"{path}: {g.name}: {f}")
+			}
+		}
+	}
+	println(f"read {read} of {total} grammars")
+}
+
+// The text of each `grammar! { ... }`: from the macro's name to its closing
+// brace, braces counted outside string and character literals.
+fn macro_blocks(text: String) -> Vec[String] {
+	let bs = text.bytes
+	let key = "grammar!".bytes
+	let mut out: Vec[String] = []
+	let mut i = 0
+	while i + key.len() <= bs.len() {
+		let mut hit = true
+		let mut k = 0
+		while k < key.len() {
+			if bs[i + k] != key[k] {
+				hit = false
+				break
+			}
+			k += 1
+		}
+		if !hit {
+			i += 1
+			continue
+		}
+		let start = i
+		let mut j = i + key.len()
+		while j < bs.len() && bs[j] != '{' {
+			j += 1
+		}
+		let mut depth = 0
+		while j < bs.len() {
+			let c = bs[j]
+			if c == '"' {
+				j += 1
+				while j < bs.len() && bs[j] != '"' {
+					if bs[j] == '\\' {
+						j += 1
+					}
+					j += 1
+				}
+			} else if c == '\'' && j + 2 < bs.len() && (bs[j + 2] == '\'' || bs[j + 1] == '\\') {
+				j += 1
+				while j < bs.len() && bs[j] != '\'' {
+					if bs[j] == '\\' {
+						j += 1
+					}
+					j += 1
+				}
+			} else if c == '{' {
+				depth += 1
+			} else if c == '}' {
+				depth -= 1
+				if depth == 0 {
+					break
+				}
+			}
+			j += 1
+		}
+		if j >= bs.len() {
+			break
+		}
+		out.push(bs[start..<j + 1].text_lossy())
+		i = j + 1
+	}
+	return out
+}

@@ -1,0 +1,3 @@
+(expr (term (term (atom (i64 "2"))) (atom (expr (expr (term (atom (ident "x")))) (term (atom (i64 "1")))))))
+(expr (expr (expr (term (atom (i64 "1")))) (term (atom (i64 "2")))) (term (atom (i64 "3"))))
+error: expected operand; found end of input at line 1, column 9

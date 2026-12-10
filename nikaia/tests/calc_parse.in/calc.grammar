@@ -1,0 +1,19 @@
+grammar! {
+    grammar Calc {
+        use super::Expr;
+
+        pub expr -> Expr =
+            l:expr "+" r:term -> { Expr::Add(Box::new(l), Box::new(r)) }
+          | t:term -> { t }
+
+        term -> Expr =
+            l:term "*" r:atom -> { Expr::Mul(Box::new(l), Box::new(r)) }
+          | a:atom -> { a }
+
+        // A number, a name, or an expression in parentheses.
+        atom -> Expr # "operand" =
+            n:i64          -> { Expr::Num(n) }
+          | name:ident     -> { Expr::Var(name) }
+          | paren(e:expr)  -> { e }
+    }
+}

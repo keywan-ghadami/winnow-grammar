@@ -1,0 +1,2 @@
+(value (object (list (member (string "a") (value (array (list (value (NUMBER (text "1"))) (value (NUMBER (text "-2.5"))) (value "true"))))) (member (string "b") (value "null")))))
+error: expected `:`; found `1` at line 1, column 6

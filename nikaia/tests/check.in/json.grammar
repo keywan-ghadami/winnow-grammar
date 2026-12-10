@@ -1,0 +1,24 @@
+// JSON in winnow-grammar's DSL: lexical rules, a `WS` of its own with
+// comments, cuts and `list`.
+grammar Json {
+    WS = (multispace1 | COMMENT)* -> { }
+    COMMENT = "//" until(line_ending) -> { }
+
+    pub value -> Value =
+        o:object -> { Value::Object(o) }
+      | a:array -> { Value::Array(a) }
+      | s:string -> { Value::Str(s.to_string()) }
+      | n:NUMBER -> { Value::Num(n) }
+      | "true" -> { Value::Bool(true) }
+      | "false" -> { Value::Bool(false) }
+      | "null" -> { Value::Null }
+
+    object -> Vec<(String, Value)> = "{" => ms:list(member, ",") "}" -> { ms }
+    member -> (String, Value) = k:string ":" => v:value -> { (k.to_string(), v) }
+    array -> Vec<Value> = "[" => xs:list(value, ",") "]" -> { xs }
+
+    // `digit1 ("." digit1)?` would be a call `digit1(...)`, as in the Rust
+    // crate: a name followed by `(` takes it as its arguments.
+    NUMBER -> f64 # "number" = t:text("-"? digit1 FRACTION?) -> { t.parse().unwrap() }
+    FRACTION = "." digit1 -> { }
+}
