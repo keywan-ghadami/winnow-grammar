@@ -173,7 +173,7 @@ compiler from that branch.
    `block` an element of a list of lines): `Text` did not satisfy the
    runtime's `Source`. Fixed (`grammar_entry_on_an_element_of_a_list`).
 
-Still open: a probe of `transplant`'s shape (lines built in a helper, then
-`rest.split_once(block)` and `G::word(block)`) is refused with `NK2105`
-("`block` was passed to `split_once`, which keeps it"), although
-`split_once` does not keep its pattern. The code here does not meet it.
+Found on the way and fixed there too: `rest.split_once(block)` counted
+`block` as kept (`NK2105`), as the text methods' patterns were a list of
+names that missed `split_once`; and `text.bytes()` (a sequence) was accepted
+for a `ref Bytes` parameter and became Rust that did not compile.
