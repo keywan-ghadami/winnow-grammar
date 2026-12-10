@@ -1,0 +1,223 @@
+// `name (p)`: a call with an argument, or `name` followed by the group
+// `(p)`? The crate's parser (`parse_rule_call`) reads the parentheses as
+// arguments only after generics (`list<u32>(..)`), with a named argument
+// (`list(item = u32)`), after a built-in that takes one, or where the
+// parentheses mention a value in scope (`inner(m)`, ADR 26 D2); anything
+// else is a group, so `s:raw_ident ("." "x")?` binds the identifier and
+// makes the group optional. The meta grammar reads every `(` after a name
+// as arguments; this pass, run on each rule with its value parameters as the
+// scope, splits the others back into the name and its group.
+
+// The built-ins whose parentheses are always arguments: the crate's list and
+// its keyword forms, and this generator's `list`.
+fn takes_arguments(name: String) -> bool {
+	for k in ["separated", "repeated", "intern", "text", "bytes", "dec", "fold", "par_fold", "recover", "until", "paren", "brace", "count", "lex", "spaced", "list"] {
+		if name == k {
+			return true
+		}
+	}
+	return false
+}
+
+// The value parameters of a rule: those with a type that is not `Rule<..>`.
+pub fn value_names(params: String) -> Vec[String] {
+	let mut out: Vec[String] = []
+	for (n, t) in param_list(params) {
+		if !t.is_empty() && !t.starts_with("Rule<") {
+			out.push(n.clone())
+		}
+	}
+	return out
+}
+
+pub fn split_calls(alts: ref Vec[Alt], values: ref Vec[String]) -> Vec[Alt] {
+	let mut out: Vec[Alt] = []
+	for a in alts {
+		out.push(Alt {
+			items: split_items(a.items, values),
+			label: a.label.clone(),
+			action: a.action?.clone(),
+		})
+	}
+	return out
+}
+
+fn split_items(items: ref Vec[Item], values: ref Vec[String]) -> Vec[Item] {
+	let mut out: Vec[Item] = []
+	for it in items {
+		let (head, group) = split_pat(it.pat, values)
+		out.push(Item { bind: it.bind.clone(), pat: head })
+		match group {
+			g => out.push(Item { bind: "", pat: g })
+			null => {}
+		}
+	}
+	return out
+}
+
+// The pattern with its calls decided, and the group split off its end where
+// its outermost call is one (a suffix goes with the group).
+fn split_pat(p: ref Pat, values: ref Vec[String]) -> (Pat, Pat?) {
+	return match p {
+		Pat::Call(name, gs, args) => {
+			if is_group_call(name, gs, args, values) {
+				let alts = match args[0] {
+					Arg::Pattern(_, a, _) => split_calls(a, values)
+					Arg::Value(_, _) => []
+				}
+				(Pat::Call(name.clone(), "", []), Pat::Group(alts))
+			} else {
+				(Pat::Call(name.clone(), gs.clone(), split_args(args, values)), null)
+			}
+		}
+		Pat::Group(alts) => (Pat::Group(split_calls(alts, values)), null)
+		Pat::Bracketed(items) => (Pat::Bracketed(split_items(items, values)), null)
+		Pat::Braced(items) => (Pat::Braced(split_items(items, values)), null)
+		Pat::Spanned(q, n) => (Pat::Spanned(whole(q, values), n.clone()), null)
+		Pat::Opt(q) => {
+			let (h, g) = split_pat(q, values)
+			match g {
+				x => (h, Pat::Opt(x))
+				null => (Pat::Opt(h), null)
+			}
+		}
+		Pat::Star(q) => {
+			let (h, g) = split_pat(q, values)
+			match g {
+				x => (h, Pat::Star(x))
+				null => (Pat::Star(h), null)
+			}
+		}
+		Pat::Plus(q) => {
+			let (h, g) = split_pat(q, values)
+			match g {
+				x => (h, Pat::Plus(x))
+				null => (Pat::Plus(h), null)
+			}
+		}
+		Pat::Bounded(q, lo, hi) => {
+			let (h, g) = split_pat(q, values)
+			match g {
+				x => (h, Pat::Bounded(x, lo.clone(), hi.clone()))
+				null => (Pat::Bounded(h, lo.clone(), hi.clone()), null)
+			}
+		}
+		Pat::Peek(q) => (Pat::Peek(whole(q, values)), null)
+		Pat::Not(q) => (Pat::Not(whole(q, values)), null)
+		else => (p.clone(), null)
+	}
+}
+
+// A pattern that stays one: where it would split, the two become a group
+// of one sequence.
+fn whole(p: ref Pat, values: ref Vec[String]) -> Pat {
+	let (h, g) = split_pat(p, values)
+	return match g {
+		x => Pat::Group([Alt {
+			items: [Item { bind: "", pat: h }, Item { bind: "", pat: x }],
+			label: "",
+			action: null,
+		}])
+		null => h
+	}
+}
+
+fn split_args(args: ref Vec[Arg], values: ref Vec[String]) -> Vec[Arg] {
+	let mut out: Vec[Arg] = []
+	for a in args {
+		out.push(match a {
+			Arg::Pattern(n, alts, t) => Arg::Pattern(
+				n.clone(),
+				split_calls(alts, values),
+				t.clone(),
+			)
+			Arg::Value(n, v) => Arg::Value(n.clone(), v.clone())
+		})
+	}
+	return out
+}
+
+fn is_group_call(name: String, gs: String, args: ref Vec[Arg], values: ref Vec[String]) -> bool {
+	if !gs.is_empty() || args.len() != 1 || name.contains("::") || takes_arguments(name) {
+		return false
+	}
+	return match args[0] {
+		Arg::Pattern(n, alts, _) => n.is_empty() && !mentions(show_alts(alts), values)
+		Arg::Value(_, _) => false
+	}
+}
+
+// Does `text` hold one of `names` as an identifier of its own?
+fn mentions(text: String, names: ref Vec[String]) -> bool {
+	let bs = text.bytes
+	let mut i = 0
+	while i < bs.len() {
+		if is_ident_byte(bs[i]) {
+			let from = i
+			while i < bs.len() && is_ident_byte(bs[i]) {
+				i += 1
+			}
+			let word = bs[from..<i].text_lossy()
+			for n in names {
+				if word == n {
+					return true
+				}
+			}
+		} else {
+			i += 1
+		}
+	}
+	return false
+}
+
+fn is_ident_byte(b: u8) -> bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+// The names in scope for `split_calls`: the value parameters and every name
+// the rule binds (`m:INDENT INNER(m)`).
+pub fn scope_of(params: String, alts: ref Vec[Alt]) -> Vec[String] {
+	let mut out = value_names(params)
+	binds_of_alts(alts, out)
+	return out
+}
+
+fn binds_of_alts(alts: ref Vec[Alt], mut out: Vec[String]) {
+	for a in alts {
+		binds_of_items(a.items, out)
+	}
+}
+
+fn binds_of_items(items: ref Vec[Item], mut out: Vec[String]) {
+	for it in items {
+		if !it.bind.is_empty() {
+			out.push(it.bind.clone())
+		}
+		binds_of_pat(it.pat, out)
+	}
+}
+
+fn binds_of_pat(p: ref Pat, mut out: Vec[String]) {
+	match p {
+		Pat::Group(alts) => binds_of_alts(alts, out)
+		Pat::Bracketed(items) => binds_of_items(items, out)
+		Pat::Braced(items) => binds_of_items(items, out)
+		Pat::Spanned(q, n) => {
+			out.push(n.clone())
+			binds_of_pat(q, out)
+		}
+		Pat::Opt(q) => binds_of_pat(q, out)
+		Pat::Star(q) => binds_of_pat(q, out)
+		Pat::Plus(q) => binds_of_pat(q, out)
+		Pat::Bounded(q, _, _) => binds_of_pat(q, out)
+		Pat::Call(_, _, args) => {
+			for a in args {
+				match a {
+					Arg::Pattern(_, alts, _) => binds_of_alts(alts, out)
+					Arg::Value(_, _) => {}
+				}
+			}
+		}
+		else => {}
+	}
+}

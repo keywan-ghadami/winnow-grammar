@@ -7,6 +7,8 @@
 
 pub struct Grammar {
 	pub name: String,
+	// `use ...;` at the top of the grammar, as written.
+	pub uses: Vec[String],
 	pub rules: Vec[Rule],
 }
 
@@ -14,6 +16,8 @@ pub struct Rule {
 	pub public: bool,
 	// `extern rule name -> T;`: a hand-written parser, declared with no body.
 	pub external: bool,
+	// The boundary of a `#[frame(boundary = "..")]` rule; empty for others.
+	pub frame: String,
 	// `@=` in place of `=`: the actions get the rule's span as `_span`.
 	pub span: bool,
 	pub name: String,
@@ -70,10 +74,13 @@ pub enum Pat {
 }
 
 pub enum Arg {
-	// An argument that is a pattern: `list(item, ",")`, `paren(e:expr)`.
-	Pattern(Vec[Alt]),
-	// An argument that is Rust: `fold(p, || 0, |a, b| a + b)`.
-	Value(String),
+	// An argument that is a pattern: `list(item, ",")`, `paren(e:expr)`,
+	// `sep = ","`; the name, where one is written, first, and the text as
+	// written last, for a parameter that takes a value (`m = m as isize`
+	// reads as a pattern too).
+	Pattern(String, Vec[Alt], String),
+	// An argument that is Rust: `fold(p, || 0, |a, b| a + b)`, `min = n`.
+	Value(String, String),
 }
 
 pub fn is_lexical(name: String) -> bool {
@@ -171,8 +178,10 @@ pub fn show_pat(p: ref Pat) -> String {
 					}
 					first = false
 					out.push_str(match a {
-						Arg::Pattern(alts) => show_alts(alts)
-						Arg::Value(v) => f"`{v}`"
+						Arg::Pattern(n, alts, _) => if n.is_empty() { show_alts(alts) } else {
+							f"{n} = {show_alts(alts)}"
+						}
+						Arg::Value(n, v) => if n.is_empty() { f"`{v}`" } else { f"{n} = `{v}`" }
 					})
 				}
 				out.push_str(")")

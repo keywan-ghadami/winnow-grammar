@@ -562,8 +562,8 @@ fn arg_alts(args: ref Vec[Arg], i: i64) -> Vec[Alt]? {
 		return null
 	}
 	return match args[i] {
-		Arg::Pattern(alts) => alts.clone()
-		Arg::Value(_) => null
+		Arg::Pattern(_, alts, _) => alts.clone()
+		Arg::Value(_, _) => null
 	}
 }
 

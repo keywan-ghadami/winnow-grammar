@@ -1,10 +1,16 @@
 // winnow-grammar, written in Nikaia: an experiment.
 //
 //     nikaia run -- show  FILE              the grammar as the model reads it
+//     nikaia run -- rust  FILE              the grammar as Rust over `winnow`
 //     nikaia run -- check FILE...           what winnow-grammar would refuse
 //     nikaia run -- parse FILE RULE INPUT...
 //                                           run RULE on each INPUT (`-`: standard
 //                                           input), print each tree
+//     nikaia run -- transplant FILE.rs      FILE with each `grammar! { }` replaced
+//                                           by the Rust generated from it, and its
+//                                           tests left out: what rustc then builds
+//                                           is the generated code with the file's
+//                                           own types and actions
 //     nikaia run -- corpus FILE.rs...       read every `grammar! { }` in Rust
 //                                           files, and say which ones `Meta` reads
 //
@@ -26,9 +32,15 @@ fn main() throws {
 		corpus()
 		return
 	}
+	if command == "transplant" {
+		let file = cli::args().nth(2) ?? ""
+		let text = fs::read_to_string(file, fs::Root::Anywhere)
+		print(transplant(text))
+		return
+	}
 	let path = cli::args().nth(2) ?? ""
 	if command == "" || path == "" {
-		eprintln("usage: winnow_grammar show FILE | check FILE... | parse FILE RULE INPUT... | corpus FILE.rs...")
+		eprintln("usage: winnow_grammar show FILE | rust FILE | check FILE... | parse FILE RULE INPUT... | corpus FILE.rs... | transplant FILE.rs")
 		return
 	}
 	if command == "check" {
@@ -60,6 +72,11 @@ fn main() throws {
 	}
 	if command == "show" {
 		println(show_grammar(g))
+	} else if command == "rust" {
+		for p in rust_problems(g) {
+			eprintln(f"{path}: not generated: {p}")
+		}
+		print(rust_of(g))
 	} else if command == "parse" {
 		// One line per input after the rule.
 		let rule = cli::args().nth(3) ?? ""
@@ -89,6 +106,7 @@ fn main() throws {
 fn corpus() throws {
 	let mut total = 0
 	let mut read = 0
+	let mut generated = 0
 	let mut i = 2
 	while true {
 		let path = cli::args().nth(i) ?? ""
@@ -104,13 +122,20 @@ fn corpus() throws {
 				continue
 			}
 			read += 1
+			let problems = rust_problems(g)
+			if problems.len() == 0 {
+				generated += 1
+			}
+			for p in problems {
+				println(f"{path}: {g.name}: not generated: {p}")
+			}
 			let findings = check(g)
 			for f in findings {
 				println(f"{path}: {g.name}: {f}")
 			}
 		}
 	}
-	println(f"read {read} of {total} grammars")
+	println(f"read {read} of {total} grammars; {generated} generated without a `compile_error!`")
 }
 
 // The text of each `grammar! { ... }`: from the macro's name to its closing
@@ -173,6 +198,77 @@ fn macro_blocks(text: String) -> Vec[String] {
 		}
 		out.push(bs[start..<j + 1].text_lossy())
 		i = j + 1
+	}
+	return out
+}
+
+// `text` with each `grammar! { ... }` replaced by the module generated from it
+// (a block `Meta` cannot read stays as it was), the items behind `#[test]` and
+// `#[cfg(test)]` and the `use winnow_grammar...;` lines left out, and an empty
+// `main` added.
+fn transplant(text: String) -> String {
+	let blocks = macro_blocks(text)
+	let mut out = String()
+	let mut rest = text.clone()
+	for block in blocks {
+		let parts = rest.split_once(block)
+		if parts == null {
+			continue
+		}
+		let (before, after) = parts ?? ("", "")
+		out.push_str(before)
+		// A copy: `Meta::file(block)` here is an internal compiler error
+		// (README, finding 5).
+		let source: String = block.clone()
+		let g = Meta::file(source) catch {
+			out.push_str(block)
+			rest = after.clone()
+			continue
+		}
+		out.push_str(rust_of(g))
+		rest = after.clone()
+	}
+	out.push_str(rest)
+	// `ident` and `intern` hand back a `String` here, where the crate's
+	// hand back a `Symbol`.
+	return f"{drop_tests(out)}\n#[allow(dead_code)]\ntype Symbol = String;\n\nfn main() {{}}\n"
+}
+
+// The text without the items marked `#[test]` or `#[cfg(test)]` and without
+// `use winnow_grammar` lines. An item ends at its first `;` outside braces or
+// at the brace that closes its first `{`.
+fn drop_tests(text: String) -> String {
+	let mut out = String()
+	let mut skipping = false
+	let mut depth = 0
+	let mut opened = false
+	for line in text.lines() {
+		let t = line.trim()
+		if !skipping && (t.starts_with("#[test]") || t.starts_with("#[cfg(test)]")) {
+			skipping = true
+			depth = 0
+			opened = false
+			continue
+		}
+		if !skipping && t.starts_with("use winnow_grammar") {
+			continue
+		}
+		if !skipping {
+			out.push_str(line)
+			out.push_str("\n")
+			continue
+		}
+		for c in line.bytes {
+			if c == '{' {
+				depth += 1
+				opened = true
+			} else if c == '}' {
+				depth -= 1
+			}
+		}
+		if (opened && depth <= 0) || (!opened && t.ends_with(";")) {
+			skipping = false
+		}
 	}
 	return out
 }

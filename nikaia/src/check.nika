@@ -205,12 +205,12 @@ fn calls_in(g: ref Grammar, p: ref Pat, mut out: Vec[String]) {
 				let is_value = (i < values.len() && values[i])
 					|| ((name == "fold" || name == "par_fold") && i > 0)
 				match a {
-					Arg::Pattern(alts) => {
+					Arg::Pattern(_, alts, _) => {
 						if !is_value {
 							calls_in_alts(g, alts, out)
 						}
 					}
-					Arg::Value(_) => {}
+					Arg::Value(_, _) => {}
 				}
 				i += 1
 			}
@@ -331,8 +331,8 @@ fn pat_nullable(p: ref Pat, nullable: ref Vec[String]) -> bool {
 				} else if name == "text" || name == "dec" || name == "lexical" || name == "spaced" {
 					match args.len() > 0 {
 						true => match args[0] {
-							Arg::Pattern(alts) => alts_nullable(alts, nullable)
-							Arg::Value(_) => false
+							Arg::Pattern(_, alts, _) => alts_nullable(alts, nullable)
+							Arg::Value(_, _) => false
 						}
 						false => false
 					}
@@ -375,12 +375,12 @@ fn left_of(p: ref Pat, nullable: ref Vec[String], mut out: Vec[String]) {
 				out.push(name.clone())
 			} else if name == "text" || name == "dec" || name == "list" || name == "count" || name == "lexical" || name == "spaced" || name == "recover" || name == "fold" {
 				match args[0] {
-					Arg::Pattern(alts) => {
+					Arg::Pattern(_, alts, _) => {
 						for a in alts {
 							left_calls(a.items, 0, nullable, out)
 						}
 					}
-					Arg::Value(_) => {}
+					Arg::Value(_, _) => {}
 				}
 			} else {
 				out.push(name.clone())

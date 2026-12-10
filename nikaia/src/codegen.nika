@@ -1,0 +1,988 @@
+// Code generation: a `Grammar` (model.nika) written as Rust over `winnow`.
+//
+// This is what `winnow-grammar-macros` does at compile time, as a program
+// that writes a `.rs` file. The output is one module named after the grammar,
+// with a function per rule (`fn expr<'a>(input: &mut &'a str) -> R<Expr>`)
+// and, for each `pub` rule, the crate's entry `parse_expr()` (a `winnow`
+// parser) and `parse_expr_text(text)` (the whole text, with a rendered
+// message). The helpers those functions call (`__rt`, codegen_rt.nika) are
+// copied into the module, so the file needs nothing but `winnow`.
+//
+// The meaning is the interpreter's (run.nika) and the crate's: ordered choice,
+// the cut, whitespace before every element of a syntactic rule, direct left
+// recursion grown from its seed (the rule's type must be `Clone`, as in the
+// crate), `# "label"`, and the furthest failure as the message. Actions,
+// guards, bounds and value arguments are the Rust written in the grammar.
+//
+// What cannot be written is not left out silently: it becomes a
+// `compile_error!` in the module, naming the rule and the form, so the
+// generated file does not build until the grammar avoids it.
+
+pub fn rust_of(g: ref Grammar) -> String {
+	let mut problems: Vec[String] = []
+	let mut rules = String()
+	for r in g.rules {
+		rules.push_str(rule_fn(g, r, problems))
+	}
+	let mut out = String()
+	out.push_str("// Generated from the grammar `")
+	out.push_str(g.name)
+	out.push_str("` by winnow-grammar in Nikaia (`nikaia run -- rust FILE`).\n")
+	out.push_str("// Do not edit: change the grammar and generate again.\n\n")
+	out.push_str("#[allow(non_snake_case, non_camel_case_types, unused, clippy::all)]\n")
+	out.push_str(f"pub mod {g.name} {{\n")
+	out.push_str("    use super::*;\n")
+	for u in g.uses {
+		out.push_str(f"    {u}\n")
+	}
+	out.push_str("    use winnow::stream::Stream as _;\n\n")
+	for p in problems {
+		out.push_str(f"    compile_error!({rust_str(p)});\n")
+	}
+	if problems.len() > 0 {
+		out.push_str("\n")
+	}
+	for r in g.rules {
+		if r.public && !r.external && r.params.is_empty() && r.generics.is_empty() {
+			out.push_str(entry_fns(r))
+		}
+	}
+	out.push_str(ws_fn(g))
+	out.push_str(rules)
+	out.push_str("\n")
+	out.push_str(indent(rt_source()))
+	out.push_str("}\n")
+	return out
+}
+
+// The problems `rust_of` turned into `compile_error!`s, for the command line.
+pub fn rust_problems(g: ref Grammar) -> Vec[String] {
+	let mut problems: Vec[String] = []
+	for r in g.rules {
+		rule_fn(g, r, problems)
+	}
+	return problems
+}
+
+fn indent(text: String) -> String {
+	let mut out = String()
+	for line in text.lines() {
+		if line.is_empty() {
+			out.push_str("\n")
+		} else {
+			out.push_str(f"    {line}\n")
+		}
+	}
+	return out
+}
+
+// A Rust string literal holding `t`.
+fn rust_str(t: String) -> String {
+	let mut out = String()
+	out.push('"')
+	for c in t.scalars {
+		if c == '"' {
+			out.push_str("\\\"")
+		} else if c == '\\' {
+			out.push_str("\\\\")
+		} else if c == '\n' {
+			out.push_str("\\n")
+		} else if c == '\r' {
+			out.push_str("\\r")
+		} else if c == '\t' {
+			out.push_str("\\t")
+		} else {
+			out.push(c)
+		}
+	}
+	out.push('"')
+	return out
+}
+
+// --- The module's own functions ---
+
+fn entry_fns(r: ref Rule) -> String {
+	let n = r.name.clone()
+	let t = r.ret.clone()
+	let mut out = String()
+	out.push_str(f"    /// `{n}` as a `winnow` parser; whitespace after it is skipped.\n")
+	out.push_str(f"    pub fn parse_{n}<'a>() -> impl winnow::Parser<&'a str, {t}, winnow::error::ErrMode<winnow::error::ContextError>> {{\n")
+	out.push_str(f"        |input: &mut &'a str| -> __rt::R<{t}> {{\n")
+	out.push_str("            __rt::start(input);\n")
+	out.push_str(f"            let v = {n}(input)?;\n")
+	out.push_str("            __ws(input)?;\n")
+	out.push_str("            Ok(v)\n")
+	out.push_str("        }\n")
+	out.push_str("    }\n\n")
+	out.push_str(f"    /// `{n}` over the whole of `text`; a failure is the rendered message.\n")
+	out.push_str(f"    pub fn parse_{n}_text<'a>(text: &'a str) -> Result<{t}, String> {{\n")
+	out.push_str(f"        __rt::run(text, {n}, __ws)\n")
+	out.push_str("    }\n\n")
+	return out
+}
+
+fn ws_fn(g: ref Grammar) -> String {
+	let mut out = String()
+	out.push_str("    /// What a syntactic rule skips before each of its elements.\n")
+	out.push_str("    fn __ws<'a>(input: &mut &'a str) -> __rt::R<()> {\n")
+	if rule_index(g, "WS") >= 0 {
+		out.push_str("        __rt::quiet(input, |input: &mut &'a str| WS(input).map(|_| ()))\n")
+	} else {
+		out.push_str("        __rt::default_ws(input)\n")
+	}
+	out.push_str("    }\n\n")
+	return out
+}
+
+// --- Rules ---
+
+fn rule_fn(g: ref Grammar, r: ref Rule, mut problems: Vec[String]) -> String {
+	let name = r.name.clone()
+	if r.external {
+		problems.push(f"rule `{name}`: an `extern rule` is written by hand; this generator writes none")
+		return ""
+	}
+	let params = rust_params(r)
+	let generics = rust_generics(r)
+	let lexical = is_lexical(name)
+	let ret = r.ret.clone()
+
+	let mut seeds: Vec[Alt] = []
+	let mut grows: Vec[Alt] = []
+	for a in r.alts {
+		if a.items.len() > 0 && calls_rule(a.items[0].pat, name) {
+			grows.push(a.clone())
+		} else {
+			seeds.push(a.clone())
+		}
+	}
+	let mut body = String()
+	if grows.len() == 0 {
+		body = choice(g, r.alts, lexical, ret, r.span, false, problems)
+	} else if seeds.len() == 0 {
+		problems.push(f"rule `{name}`: every alternative begins with `{name}`, so none can start it")
+		return ""
+	} else {
+		// Direct left recursion, as a loop: the seed, then as long as a
+		// growing alternative goes on, its result is the new seed.
+		let seed = choice(g, seeds, lexical, ret, r.span, false, problems)
+		let grow = choice(g, grows, lexical, ret, r.span, true, problems)
+		body = f"{{
+            let mut __acc: {ret} = {seed}?;
+            loop {{
+                let __left = input.len();
+                let __cp = input.checkpoint();
+                let __r = {grow};
+                match __r {{
+                    Ok(v) if input.len() < __left => __acc = v,
+                    Ok(_) | Err(winnow::error::ErrMode::Backtrack(_)) => {{
+                        input.reset(&__cp);
+                        break;
+                    }}
+                    Err(e) => return Err(e),
+                }}
+            }}
+            Ok(__acc)
+        }}"
+	}
+	if !r.label.is_empty() {
+		body = f"__rt::labeled(input, {rust_str(r.label)}, |input: &mut &'a str| -> __rt::R<{ret}> {{ {body} }})"
+	}
+	return f"    fn {name}<{generics}>(input: &mut &'a str{params}) -> __rt::R<{ret}> {{\n        {body}\n    }}\n\n"
+}
+
+// A rule's parameters as name and type (the type empty where none is
+// written): `(item: Rule<T>, sep, n: usize)`.
+fn param_list(params: String) -> Vec[(String, String)] {
+	let mut out: Vec[(String, String)] = []
+	let bs = params.bytes
+	let mut depth = 0
+	let mut from = 1
+	let mut i = 0
+	while i < bs.len() {
+		let c = bs[i]
+		if c == '(' || c == '<' || c == '[' {
+			depth += 1
+		} else if c == ')' || c == '>' || c == ']' {
+			depth -= 1
+		}
+		if (c == ',' && depth == 1) || (c == ')' && depth == 0) {
+			let part = bs[from..<i].text_lossy().trim().clone()
+			if !part.is_empty() {
+				let pb = part.bytes
+				let mut k = 0
+				while k < pb.len() && pb[k] != ':' {
+					k += 1
+				}
+				if k < pb.len() {
+					out.push((
+						pb[0..<k].text_lossy().trim().clone(),
+						pb[k + 1..<pb.len()].text_lossy().trim().clone(),
+					))
+				} else {
+					out.push((part.clone(), ""))
+				}
+			}
+			from = i + 1
+		}
+		i += 1
+	}
+	return out
+}
+
+// A parameter that takes a pattern: of type `Rule<T>`, or with no type.
+fn takes_pattern(ty: String) -> bool {
+	return ty.is_empty() || ty.starts_with("Rule<")
+}
+
+// `(n: usize, item: Rule<T>, sep)` as `, n: usize, item: impl Fn(..) ->
+// R<T>, sep: impl Fn(..) -> R<__P2>`: a pattern is handed over as a parser.
+fn rust_params(r: ref Rule) -> String {
+	let mut out = String()
+	let mut i = 0
+	for (n, t) in param_list(r.params) {
+		if t.is_empty() {
+			out.push_str(f", {n}: impl Fn(&mut &'a str) -> __rt::R<{untyped_of(r, i)}>")
+		} else if t.starts_with("Rule<") {
+			let inner = t.trim_start_matches("Rule<").trim_end_matches(">").trim()
+			out.push_str(f", {n}: impl Fn(&mut &'a str) -> __rt::R<{inner}>")
+		} else {
+			out.push_str(f", {n}: {t}")
+		}
+		i += 1
+	}
+	return out
+}
+
+// The function's generics: `'a`, the rule's own, and one per parameter
+// that takes a pattern without saying of what type.
+fn rust_generics(r: ref Rule) -> String {
+	let mut out = "'a"
+	let own = own_generics(r)
+	if !own.is_empty() {
+		out = f"{out}, {own}"
+	}
+	let mut i = 0
+	for (_, t) in param_list(r.params) {
+		if t.is_empty() && untyped_of(r, i).starts_with("__P") {
+			out = f"{out}, __P{i}"
+		}
+		i += 1
+	}
+	return out
+}
+
+// The rule's own generics, without the outer `<` and `>`.
+fn own_generics(r: ref Rule) -> String {
+	let t = r.generics.trim()
+	if t.bytes.len() < 2 {
+		return String()
+	}
+	return t.bytes[1..<t.bytes.len() - 1].text_lossy().trim().clone()
+}
+
+// What parameter `i`, written without a type, yields: the rule's type
+// parameter where it has exactly one and this is its only such parameter
+// (`list<T>(item) -> Vec<T>`), as the crate's inlining of the template
+// makes it; otherwise a type parameter of its own.
+fn untyped_of(r: ref Rule, i: i64) -> String {
+	let mut untyped = 0
+	for (_, t) in param_list(r.params) {
+		if t.is_empty() {
+			untyped += 1
+		}
+	}
+	let mut types: Vec[String] = []
+	for part in own_generics(r).split(",") {
+		let name = match part.split_once(":") {
+			(a, _) => a.trim().clone()
+			null => part.trim().clone()
+		}
+		if !name.is_empty() && !name.starts_with("'") && !name.starts_with("const ") {
+			types.push(name)
+		}
+	}
+	if untyped == 1 && types.len() == 1 {
+		return types[0].clone()
+	}
+	return f"__P{i}"
+}
+
+// --- Choices and sequences ---
+
+// The alternatives as one expression of type `R<ty>` on `input`. `grow`:
+// these are the growing alternatives of a left-recursive rule, whose first
+// element is the rule itself, already read into `__acc`.
+fn choice(
+	g: ref Grammar,
+	alts: ref Vec[Alt],
+	lexical: bool,
+	ty: String,
+	span: bool,
+	grow: bool,
+	mut problems: Vec[String],
+) -> String {
+	if alts.len() == 0 {
+		return "__rt::fail(input, \"nothing\")"
+	}
+	let mut closures: Vec[String] = []
+	for a in alts {
+		closures.push(seq_closure(g, a, lexical, ty, span, grow, "", "", problems))
+	}
+	if closures.len() == 1 {
+		return f"({closures[0]})(input)"
+	}
+	// `or(a, |i| or(b, c))`, from the last two out.
+	let last = closures.len() - 1
+	let mut chain = closures[last].clone()
+	let mut i = last - 1
+	while i >= 1 {
+		chain = f"|input: &mut &'a str| -> __rt::R<{ty}> {{ __rt::or(input, {closures[i]}, {chain}) }}"
+		i -= 1
+	}
+	return f"__rt::or(input, {closures[0]}, {chain})"
+}
+
+// The names an alternative binds for its action: its elements' bindings,
+// and those inside a delimiter it reads in place (`paren(e:expr)`, `[ .. ]`).
+fn bindings(items: ref Vec[Item]) -> Vec[String] {
+	let mut out: Vec[String] = []
+	for it in items {
+		if !it.bind.is_empty() {
+			out.push(it.bind.clone())
+		} else {
+			let inner = inlined(it.pat)
+			if inner != null {
+				for b in bindings((inner ?? Inline { open: "", close: "", items: [] }).items) {
+					out.push(b.clone())
+				}
+			}
+		}
+	}
+	return out
+}
+
+// A delimiter around elements: read in place, so that their bindings are
+// the alternative's, as the crate reads `paren(e:expr) -> { e }`.
+struct Inline {
+	open: String,
+	close: String,
+	items: Vec[Item],
+}
+
+fn inlined(p: ref Pat) -> Inline? {
+	return match p {
+		Pat::Bracketed(items) => Inline { open: "[", close: "]", items: items.clone() }
+		Pat::Braced(items) => Inline { open: "{", close: "}", items: items.clone() }
+		Pat::Call(name, gs, args) => {
+			if (name == "paren" || name == "brace") && gs.is_empty() && args.len() == 1 {
+				match args[0] {
+					Arg::Pattern(_, alts, _) => {
+						if alts.len() == 1 && alts[0].action == null {
+							let open = if name == "paren" { "(" } else { "{" }
+							let close = if name == "paren" { ")" } else { "}" }
+							Inline { open: open, close: close, items: alts[0].items.clone() }
+						} else {
+							null
+						}
+					}
+					Arg::Value(_, _) => null
+				}
+			} else {
+				null
+			}
+		}
+		else => null
+	}
+}
+
+// One alternative as a closure `|input| -> R<ty> { ... }`: its elements (see
+// `emit_items`), then the action, or where there is none the bindings:
+// nothing, the one, or a tuple, as the crate's parser makes it. In a group
+// or an argument (`ty` is `_`), an alternative of one element without a
+// binding hands back that element's value (`list(member, ",")`). `open` and
+// `close` are delimiters around the elements.
+fn seq_closure(
+	g: ref Grammar,
+	a: ref Alt,
+	lexical: bool,
+	ty: String,
+	span: bool,
+	grow: bool,
+	open: String,
+	close: String,
+	mut problems: Vec[String],
+) -> String {
+	let ws = if lexical { "" } else { "__ws(input)?; " }
+	let mut out = f"|input: &mut &'a str| -> __rt::R<{ty}> {{ "
+	if (ty == "_" || ty == "()")
+		&& a.action == null
+		&& a.items.len() == 1
+		&& a.items[0].bind.is_empty()
+		&& open.is_empty()
+		&& inlined(a.items[0].pat) == null {
+			match a.items[0].pat {
+				Pat::Cut => {}
+				Pat::Spanned(_, _) => {}
+				else => {
+					let e = pat_expr(g, a.items[0].pat, lexical, ty == "()", problems)
+					if ty == "()" {
+						out.push_str(f"{ws}{e}.map(|_| ()) }}")
+					} else {
+						out.push_str(f"{ws}{e} }}")
+					}
+					return out
+				}
+			}
+		}
+	if span {
+		out.push_str("let __rule_st = __rt::pos(input); ")
+	}
+	let mut cut = false
+	if !open.is_empty() {
+		out.push_str(f"__rt::lit(input, {rust_str(open)})?; ")
+	}
+	cut = emit_items(g, a.items, lexical, grow, cut, out, problems)
+	if !close.is_empty() {
+		let mut e = f"__rt::lit(input, {rust_str(close)})"
+		if cut {
+			e = f"__rt::cut({e})"
+		}
+		out.push_str(f"{ws}{e}?; ")
+	}
+	if span {
+		out.push_str("let _span = __rule_st..__rt::pos(input); ")
+	}
+	if a.action != null {
+		if ty == "()" {
+			out.push_str(f"let _ = {{ {a.action ?? ""} }}; Ok(()) }}")
+		} else {
+			out.push_str(f"Ok({{ {a.action ?? ""} }}) }}")
+		}
+		return out
+	}
+	let bs = bindings(a.items)
+	if bs.len() == 0 || ty == "()" {
+		out.push_str("Ok(()) }")
+	} else if bs.len() == 1 {
+		out.push_str(f"Ok({bs[0]}) }}")
+	} else {
+		out.push_str("Ok((")
+		let mut sep = ""
+		for b in bs {
+			out.push_str(f"{sep}{b}")
+			sep = ", "
+		}
+		out.push_str(")) }")
+	}
+	return out
+}
+
+// The elements in turn, written onto `out`: whitespace before each in a
+// syntactic rule, `__rt::cut` around each after a `=>`, a delimiter read in
+// place. `grow`: the first element is the rule itself, read into `__acc`.
+// Hands back whether a cut was passed.
+fn emit_items(
+	g: ref Grammar,
+	items: ref Vec[Item],
+	lexical: bool,
+	grow: bool,
+	cut_before: bool,
+	mut out: String,
+	mut problems: Vec[String],
+) -> bool {
+	let ws = if lexical { "" } else { "__ws(input)?; " }
+	let mut cut = cut_before
+	let mut first = true
+	for it in items {
+		if grow && first {
+			first = false
+			if !it.bind.is_empty() {
+				out.push_str(f"let {it.bind} = __acc.clone(); ")
+			}
+			continue
+		}
+		first = false
+		match it.pat {
+			Pat::Cut => {
+				cut = true
+				continue
+			}
+			else => {}
+		}
+		if it.bind.is_empty() {
+			let inner = inlined(it.pat)
+			if inner != null {
+				let d = inner ?? Inline { open: "", close: "", items: [] }
+				let mut o = f"__rt::lit(input, {rust_str(d.open)})"
+				if cut {
+					o = f"__rt::cut({o})"
+				}
+				out.push_str(f"{ws}{o}?; ")
+				cut = emit_items(g, d.items, lexical, false, cut, out, problems)
+				let mut c = f"__rt::lit(input, {rust_str(d.close)})"
+				if cut {
+					c = f"__rt::cut({c})"
+				}
+				out.push_str(f"{ws}{c}?; ")
+				continue
+			}
+		}
+		out.push_str(ws)
+		let mut spanned = String()
+		let mut e = match it.pat {
+			Pat::Spanned(q, s) => {
+				spanned = s.clone()
+				out.push_str("let __st = __rt::pos(input); ")
+				pat_expr(g, q, lexical, it.bind.is_empty(), problems)
+			}
+			else => pat_expr(g, it.pat, lexical, it.bind.is_empty(), problems)
+		}
+		if cut {
+			e = f"__rt::cut({e})"
+		}
+		if it.bind.is_empty() {
+			out.push_str(f"{e}?; ")
+		} else {
+			out.push_str(f"let {it.bind} = {e}?; ")
+		}
+		if !spanned.is_empty() {
+			out.push_str(f"let {spanned} = __st..__rt::pos(input); ")
+		}
+	}
+	return cut
+}
+
+// --- Elements ---
+
+// A closure around `p`; `ws`: skip whitespace first, for the repetitions of
+// a syntactic rule.
+fn gen_closure(
+	g: ref Grammar,
+	p: ref Pat,
+	lexical: bool,
+	ws: bool,
+	discard: bool,
+	mut problems: Vec[String],
+) -> String {
+	let skip = if ws && !lexical { "__ws(input)?; " } else { "" }
+	return f"|input: &mut &'a str| -> __rt::R<_> {{ {skip}{pat_expr(g, p, lexical, discard, problems)} }}"
+}
+
+fn alts_closure(
+	g: ref Grammar,
+	alts: ref Vec[Alt],
+	lexical: bool,
+	ws: bool,
+	discard: bool,
+	mut problems: Vec[String],
+) -> String {
+	let gty = if discard { "()" } else { "_" }
+	let skip = if ws && !lexical { "__ws(input)?; " } else { "" }
+	return f"|input: &mut &'a str| -> __rt::R<_> {{ {skip}{choice(g, alts, lexical, gty, false, false, problems)} }}"
+}
+
+// `p` as an expression of type `R<V>` that reads from `input`.
+// `discard`: nobody takes the value (no binding), so the alternatives of a
+// group may yield unlike values; each is voided, as the crate's
+// `is_discarded` does it.
+fn pat_expr(
+	g: ref Grammar,
+	p: ref Pat,
+	lexical: bool,
+	discard: bool,
+	mut problems: Vec[String],
+) -> String {
+	let gty = if discard { "()" } else { "_" }
+	return match p {
+		Pat::Cut => "Ok(())"
+		Pat::Lit(t) => f"__rt::lit(input, {rust_str(t)})"
+		Pat::Call(name, gs, args) => {
+			let k = rule_index(g, name)
+			if k >= 0 {
+				rule_call(g, k, args, lexical, problems)
+			} else {
+				gen_builtin(g, name, gs, args, lexical, discard, problems)
+			}
+		}
+		Pat::Group(alts) => choice(g, alts, lexical, gty, false, false, problems)
+		Pat::Bracketed(items) => {
+			let a = Alt { items: items.clone(), label: "", action: null }
+			f"({seq_closure(g, a, lexical, "_", false, false, "[", "]", problems)})(input)"
+		}
+		Pat::Braced(items) => {
+			let a = Alt { items: items.clone(), label: "", action: null }
+			f"({seq_closure(g, a, lexical, "_", false, false, "{", "}", problems)})(input)"
+		}
+		Pat::Opt(q) => f"__rt::opt(input, {gen_closure(g, q, lexical, false, discard, problems)})"
+		Pat::Star(q) => as_run(
+			g,
+			q,
+			f"__rt::rep(input, 0, None, {gen_closure(g, q, lexical, true, discard, problems)})",
+		)
+		Pat::Plus(q) => as_run(
+			g,
+			q,
+			f"__rt::rep(input, 1, None, {gen_closure(g, q, lexical, true, discard, problems)})",
+		)
+		Pat::Bounded(q, lo, hi) => {
+			let max = if hi.is_empty() { "None" } else { f"Some(({hi}) as usize)" }
+			as_run(
+				g,
+				q,
+				f"__rt::rep(input, ({lo}) as usize, {max}, {gen_closure(g, q, lexical, true, discard, problems)})",
+			)
+		}
+		Pat::Peek(q) => f"__rt::peek(input, {gen_closure(g, q, lexical, false, discard, problems)})"
+		Pat::Not(q) => f"__rt::not(input, {gen_closure(g, q, lexical, false, true, problems)}, {rust_str(f"not {show_pat(q)}")})"
+		Pat::Guard(c, what) => {
+			let w = if what.is_empty() { c.clone() } else { what.clone() }
+			f"__rt::guard(input, {c}, {rust_str(w)})"
+		}
+		Pat::Spanned(q, _) => {
+			problems.push(f"`{show_pat(p)}`: a span is bound only on an element of a sequence")
+			pat_expr(g, q, lexical, discard, problems)
+		}
+	}
+}
+
+// A repetition of a character class yields the text it matched, not a
+// list of characters (SYNTAX.md, *What a repetition yields*); a grammar's
+// own rule of that name is a rule like any other.
+fn as_run(g: ref Grammar, q: ref Pat, rep: String) -> String {
+	let run = match q {
+		Pat::Call(name, gs, args) => {
+			gs.is_empty()
+				&& args.is_empty()
+				&& rule_index(g, name) < 0
+				&& (name == "digit" || name == "hex_digit" || name == "any" || name == "byte")
+		}
+		else => false
+	}
+	if run {
+		return f"__rt::text(input, |input| {rep})"
+	}
+	return rep
+}
+
+// A call of rule `k`: each argument in its parameter's place (by name where
+// one is written), a value as the Rust it is, a pattern as a parser.
+fn rule_call(
+	g: ref Grammar,
+	k: i64,
+	args: ref Vec[Arg],
+	lexical: bool,
+	mut problems: Vec[String],
+) -> String {
+	let name = g.rules[k].name.clone()
+	let params = param_list(g.rules[k].params)
+	let mut slots: Vec[String] = []
+	for _ in params {
+		slots.push(String())
+	}
+	let mut next = 0
+	for a in args {
+		let given = match a {
+			Arg::Value(n, _) => n.clone()
+			Arg::Pattern(n, _, _) => n.clone()
+		}
+		let mut at = next
+		if !given.is_empty() {
+			let mut j = 0
+			for (pn, _) in params {
+				if pn == given {
+					at = j
+				}
+				j += 1
+			}
+		} else {
+			next += 1
+		}
+		if at >= params.len() {
+			problems.push(f"a call of `{name}`: more arguments than parameters")
+			continue
+		}
+		let pattern = takes_pattern(params[at].1)
+		let v = match a {
+			Arg::Value(_, text) => text.clone()
+			Arg::Pattern(_, alts, text) => {
+				if pattern {
+					alts_closure(g, alts, lexical, false, false, problems)
+				} else {
+					text.clone()
+				}
+			}
+		}
+		if v.is_empty() {
+			problems.push(f"a call of `{name}`: the argument for `{params[at].0}` is neither a value nor a pattern")
+		}
+		slots[at] = v
+	}
+	let mut out = f"{name}(input"
+	for v in slots {
+		out.push_str(f", {v}")
+	}
+	out.push_str(")")
+	return out
+}
+
+fn arg_alts_of(args: ref Vec[Arg], i: i64) -> Vec[Alt] {
+	if i >= args.len() {
+		return []
+	}
+	return match args[i] {
+		Arg::Pattern(_, alts, _) => alts.clone()
+		Arg::Value(_, _) => []
+	}
+}
+
+fn gen_builtin(
+	g: ref Grammar,
+	name: String,
+	gs: String,
+	args: ref Vec[Arg],
+	lexical: bool,
+	discard: bool,
+	mut problems: Vec[String],
+) -> String {
+	// Without an interner, `ident` hands back the name as a `String` of its
+	// own, where the crate hands back a `Symbol`; `raw_ident` is the text.
+	if name == "ident" {
+		return "__rt::ident(input).map(str::to_string)"
+	}
+	if name == "raw_ident" {
+		return "__rt::ident(input)"
+	}
+	if name == "i8"
+		|| name == "i16"
+		|| name == "i32"
+		|| name == "i64"
+		|| name == "i128"
+		|| name == "isize" {
+			return f"__rt::number::<{name}>(input, true, false, \"integer\")"
+		}
+	if name == "u8"
+		|| name == "u16"
+		|| name == "u32"
+		|| name == "u64"
+		|| name == "u128"
+		|| name == "usize" {
+			return f"__rt::number::<{name}>(input, false, false, \"integer\")"
+		}
+	if name == "f32" || name == "f64" {
+		return f"__rt::number::<{name}>(input, true, true, \"number\")"
+	}
+	let class = class_of(name)
+	if !class.is_empty() {
+		if name == "digit" || name == "alpha" || name == "hex_digit" {
+			return f"__rt::one_of(input, {rust_str(name)}, {class})"
+		}
+		let min = if name.ends_with("1") { 1 } else { 0 }
+		return f"__rt::run_of(input, {min}, {rust_str(name)}, {class})"
+	}
+	if name == "any"
+		|| name == "eof"
+		|| name == "empty"
+		|| name == "line_ending"
+		|| name == "string" {
+			return f"__rt::{name}(input)"
+		}
+	let first = arg_alts_of(args, 0)
+	if name == "list" {
+		let sep = arg_alts_of(args, 1)
+		return f"__rt::list(input, {alts_closure(g, first, lexical, false, discard, problems)}, {alts_closure(g, sep, lexical, true, true, problems)})"
+	}
+	if name == "fold" || name == "par_fold" {
+		// `par_fold` runs its pieces in sequence, as the crate does without
+		// `rayon`: a `fold` over its frame rule, the merge unused.
+		let init = positional_value(args, 1)
+		let step = positional_value(args, 2)
+		if init.is_empty() || step.is_empty() {
+			problems.push(f"`{name}` needs `init` and `step`")
+		}
+		let mut min = "0"
+		let mut max = "None"
+		let mut sep = f"None::<fn(&mut &'a str) -> __rt::R<()>>"
+		if name == "fold" {
+			let lo = named_value(args, "min")
+			let hi = named_value(args, "max")
+			if !lo.is_empty() {
+				min = f"({lo}) as usize"
+			}
+			if !hi.is_empty() {
+				max = f"Some(({hi}) as usize)"
+			}
+			let sp = named_alts(args, "sep")
+			if sp.len() > 0 {
+				sep = f"Some({alts_closure(g, sp, lexical, true, true, problems)})"
+			}
+		}
+		// A step whose accumulator is written `&mut` changes it in place
+		// (ADR 24 §11): it is wrapped into one that takes and returns it.
+		let mut by = step.clone()
+		if in_place(step) {
+			by = f"{{ let mut __step = {step}; move |mut __a, __t| {{ __step(&mut __a, __t); __a }} }}"
+		}
+		return f"__rt::fold(input, {min}, {max}, {alts_closure(g, first, lexical, true, false, problems)}, {sep}, {init}, {by})"
+	}
+	if name == "frame_end" {
+		for r in g.rules {
+			if !r.frame.is_empty() {
+				return f"__rt::lit(input, {rust_str(r.frame)})"
+			}
+		}
+		problems.push("`frame_end` with no `#[frame(boundary = ..)]` in the grammar")
+		return "__rt::fail(input, \"frame_end\")"
+	}
+	if name == "intern" {
+		// No interner: the text as a `String` of its own.
+		return f"__rt::text(input, {alts_closure(g, first, lexical, false, true, problems)}).map(str::to_string)"
+	}
+	if name == "recover" {
+		let syn = arg_alts_of(args, 1)
+		return f"__rt::recover(input, {alts_closure(g, first, lexical, false, false, problems)}, {alts_closure(g, syn, lexical, true, true, problems)})"
+	}
+	if name == "char" {
+		return "__rt::char_lit(input)"
+	}
+	if name == "bool" {
+		return "__rt::boolean(input)"
+	}
+	if name == "fail" {
+		let msg = positional_value(args, 0)
+		let m = if msg.is_empty() { "\"fail\"" } else { msg }
+		return f"__rt::fail::<()>(input, {m})"
+	}
+	if name == "paren" || name == "brace" {
+		let ws = if lexical { "" } else { "__ws(input)?; " }
+		let open = if name == "paren" { "(" } else { "{" }
+		let close = if name == "paren" { ")" } else { "}" }
+		let inner = choice(
+			g,
+			first,
+			lexical,
+			if discard { "()" } else { "_" },
+			false,
+			false,
+			problems,
+		)
+		return f"(|input: &mut &'a str| -> __rt::R<_> {{ __rt::lit(input, {rust_str(open)})?; {ws}let __v = {inner}?; {ws}__rt::lit(input, {rust_str(close)})?; Ok(__v) }})(input)"
+	}
+	if name == "text" {
+		return f"__rt::text(input, {alts_closure(g, first, lexical, false, true, problems)})"
+	}
+	if name == "dec" {
+		let t = gs.trim_start_matches("<").trim_end_matches(">").trim()
+		return f"__rt::dec::<{t}, _>(input, {alts_closure(g, first, lexical, false, true, problems)})"
+	}
+	if name == "count" {
+		return f"__rt::rep(input, 0, None, {alts_closure(g, first, lexical, true, true, problems)}).map(|v| v.len())"
+	}
+	if name == "until" {
+		return f"__rt::until(input, {alts_closure(g, first, lexical, false, true, problems)})"
+	}
+	if name.contains("::") {
+		problems.push(f"`{name}` is a parser written in Rust for the crate's input type; this generator's functions take `&mut &str`")
+		return "__rt::fail(input, \"a parser written in Rust\")"
+	}
+	if !builtins().contains(name) {
+		// A parameter of the rule that takes a pattern (`item: Rule<T>`).
+		return f"{name}(input)"
+	}
+	problems.push(f"the built-in `{name}` is not generated")
+	return "__rt::fail(input, \"a built-in this generator does not write\")"
+}
+
+// The `i`-th argument without a name, as Rust; empty where it is none.
+fn positional_value(args: ref Vec[Arg], i: i64) -> String {
+	let mut k = 0
+	for a in args {
+		let named = match a {
+			Arg::Value(n, _) => !n.is_empty()
+			Arg::Pattern(n, _, _) => !n.is_empty()
+		}
+		if named {
+			continue
+		}
+		if k == i {
+			return match a {
+				Arg::Value(_, v) => v.clone()
+				Arg::Pattern(_, _, t) => t.clone()
+			}
+		}
+		k += 1
+	}
+	return ""
+}
+
+// The argument named `name`, as Rust; empty where there is none.
+fn named_value(args: ref Vec[Arg], name: String) -> String {
+	for a in args {
+		let v = match a {
+			Arg::Value(n, v) => if n == name { v.clone() } else { "" }
+			Arg::Pattern(n, _, t) => if n == name { t.clone() } else { "" }
+		}
+		if !v.is_empty() {
+			return v
+		}
+	}
+	return ""
+}
+
+// The pattern of the argument named `name`; none where there is none.
+fn named_alts(args: ref Vec[Arg], name: String) -> Vec[Alt] {
+	for a in args {
+		match a {
+			Arg::Pattern(n, alts, _) => {
+				if n == name {
+					return alts.clone()
+				}
+			}
+			Arg::Value(_, _) => {}
+		}
+	}
+	return []
+}
+
+// Is `step` a closure whose first parameter is typed `&mut ..`?
+fn in_place(step: ref String) -> bool {
+	let t = step.trim()
+	if !t.starts_with("|") {
+		return false
+	}
+	let rest = t.bytes[1..<t.bytes.len()].text_lossy()
+	let first = match rest.split_once(",") {
+		(a, _) => a.clone()
+		null => rest.clone()
+	}
+	return match first.split_once(":") {
+		(_, ty) => ty.trim().starts_with("&mut")
+		null => false
+	}
+}
+
+// The class of a character built-in, as a Rust closure; empty for others.
+fn class_of(name: String) -> String {
+	if name == "digit" || name == "digit1" {
+		return "|c: char| c.is_ascii_digit()"
+	}
+	if name == "alpha" || name == "alpha1" {
+		return "|c: char| c.is_ascii_alphabetic()"
+	}
+	if name == "hex_digit" || name == "hex_digit0" || name == "hex_digit1" {
+		return "|c: char| c.is_ascii_hexdigit()"
+	}
+	if name == "oct_digit0" || name == "oct_digit1" {
+		return "|c: char| ('0'..='7').contains(&c)"
+	}
+	if name == "binary_digit0" || name == "binary_digit1" {
+		return "|c: char| c == '0' || c == '1'"
+	}
+	if name == "multispace0" || name == "multispace1" {
+		return "|c: char| c == ' ' || c == '\\t' || c == '\\r' || c == '\\n'"
+	}
+	if name == "space0" || name == "space1" {
+		return "|c: char| c == ' ' || c == '\\t'"
+	}
+	return ""
+}

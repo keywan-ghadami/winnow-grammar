@@ -1,0 +1,14 @@
+# The Rust that `nikaia run -- rust FILE` writes, compiled and run: one module
+# per grammar in `examples/`, generated into `src/generated/` by
+# `regenerate.sh`, and tests in `src/main.rs` that parse with them.
+[package]
+name = "rust-check"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Not a member of winnow-grammar's workspace.
+[workspace]
+
+[dependencies]
+winnow = "1.0.4"

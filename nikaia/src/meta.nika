@@ -7,8 +7,8 @@
 // result types, the actions, guards and value arguments - is cut out as
 // balanced text and kept as it is written.
 //
-// What it reads: `use ...;` and the other declarations ending in `;` (kept
-// out of the model), attributes, `pub`, the optional `rule` keyword, generics,
+// What it reads: `use ...;` (kept for the generated module) and the other
+// declarations ending in `;` (dropped), attributes, `pub`, the optional `rule` keyword, generics,
 // parameters, `-> Type`, `# "label"` on a rule and on an alternative, `=`,
 // alternatives with `|`, bindings `x:`, string and character literals,
 // calls with generics and arguments, groups, `[ ]`, `?`, `*`, `+`, `{n,m}`,
@@ -35,12 +35,19 @@ grammar Meta {
 		| g:body -> { g }
 
 	rule body -> Grammar =
-		GrammarKw => name:Ident "{" decl* rules:rule_def* "}" -> {
-			Grammar { name: name.clone(), rules: rules }
+		GrammarKw => name:Ident "{" ds:decl* rules:rule_def* "}" -> {
+			let mut uses: Vec[String] = []
+			for d in ds {
+				if d.starts_with("use") {
+					uses.push(d.clone())
+				}
+			}
+			Grammar { name: name.clone(), uses: uses, rules: rules }
 		}
 
-	// `use a::b;`, `input bytes;`, `state S;` and the like: read and dropped.
-	rule decl = DeclKw until(";") ";" -> { }
+	// `use a::b;`, `input bytes;`, `state S;` and the like, as written; the
+	// `use`s go into the generated module.
+	rule decl -> String = t:text(DeclKw until(";") ";") -> { t.clone() }
 
 	rule rule_def -> Rule =
 		Attr
@@ -49,6 +56,7 @@ grammar Meta {
 			Rule {
 				public: p != null,
 				external: true,
+				frame: "",
 				span: false,
 				name: name.clone(),
 				generics: (gs ?? "").clone(),
@@ -58,18 +66,19 @@ grammar Meta {
 				alts: [],
 			}
 		}
-		| Attr* p:PubKw? RuleKw? name:Ident gs:Generics? params:Parens? ret:ret_type?
+		| at:Attr* p:PubKw? RuleKw? name:Ident gs:Generics? params:Parens? ret:ret_type?
 		label:label? sp:SpanEq? "=" alts:alternatives decl* -> {
 			Rule {
 				public: p != null,
 				external: false,
+				frame: frame_boundary(at, alts),
 				span: sp != null,
 				name: name.clone(),
 				generics: (gs ?? "").clone(),
 				params: (params ?? "").clone(),
 				ret: (ret ?? "()").clone(),
 				label: (label ?? "").clone(),
-				alts: alts,
+				alts: split_calls(alts, scope_of((params ?? "").clone(), alts)),
 			}
 		}
 
@@ -119,9 +128,14 @@ grammar Meta {
 		| "+" -> { Suffix::Plus }
 		| "?" -> { Suffix::Opt }
 		| WS "@" not("=") WS n:Ident -> { Suffix::Span(n.clone()) }
-		| "{" lo:BoundPart hi:BoundHi? "}" -> {
+		| "{" peek(BoundStart) lo:BoundPart hi:BoundHi? "}" -> {
 			Suffix::Bound(lo.trim().clone(), (hi ?? lo.trim()).clone())
 		}
+	// A bound starts with an integer or is a value's name in arithmetic (`{n}`,
+	// `{n,}`); anything else in braces is the braced pattern `{ p }`, as the
+	// crate's `starts_repeat_bounds` decides it.
+	rule BoundStart = WS digit -> { } | WS Ident WS BoundStop -> { }
+	rule BoundStop = x:any if(x == ',' || x == '}' || x == '+' || x == '-' || x == '*' || x == '/') -> { }
 	rule BoundHi -> String = "," h:BoundPart? -> { (h ?? "").trim().clone() }
 
 	rule atom -> Pat =
@@ -146,9 +160,11 @@ grammar Meta {
 	// and Rust otherwise.
 	// `name = ...` before an argument names the parameter it is for.
 	rule arg -> Arg =
-		arg_name? alts:list(arg_alt, "|") peek(arg_end) -> { Arg::Pattern(alts) }
-		| v:Raw -> { Arg::Value(v.trim().clone()) }
-	rule arg_name = Ident Eq -> { }
+		n:arg_name? v:peek(Raw) alts:list(arg_alt, "|") peek(arg_end) -> {
+			Arg::Pattern((n ?? "").clone(), alts, v.trim().clone())
+		}
+		| n:arg_name? v:Raw -> { Arg::Value((n ?? "").clone(), v.trim().clone()) }
+	rule arg_name -> String = n:Ident Eq -> { n.clone() }
 	rule arg_end = "," -> { } | ")" -> { }
 	rule arg_alt -> Alt = items:item+ -> { Alt { items: items, label: "", action: null } }
 
@@ -173,7 +189,7 @@ grammar Meta {
 	rule DeclKw = DeclWord not(IdCh) -> { }
 	rule DeclWord = "use" -> { } | "input" -> { } | "state" -> { } | "interner" -> { } | "import" -> { } | "collect" -> { }
 
-	rule Attr = "#[" Raw "]" -> { }
+	rule Attr -> String = "#[" t:Raw "]" -> { t.trim().clone() }
 
 	rule StrLit -> String = "\"" t:text(StrCh*) "\"" -> { unescape(t) }
 	rule StrCh = "\\" any -> { } | x:any if(x != '"' && x != '\\') -> { }
@@ -214,6 +230,43 @@ grammar Meta {
 	rule RustStr = "\"" StrCh* "\"" -> { }
 	// A character literal, or the quote of a lifetime (`'a`).
 	rule RustChar = "'" CharIn "'" -> { } | "'" -> { }
+}
+
+// The boundary `#[frame(boundary = "\n")]` names, unescaped, or for a bare
+// `#[frame]` the literal the rule ends with; empty where
+// the attributes name none.
+fn frame_boundary(attrs: ref Vec[String], alts: ref Vec[Alt]) -> String {
+	for a in attrs {
+		if a.starts_with("frame") {
+			let bs = a.bytes
+			let mut first = -1
+			let mut last = -1
+			let mut i = 0
+			while i < bs.len() {
+				if bs[i] == '"' {
+					if first < 0 {
+						first = i
+					}
+					last = i
+				}
+				i += 1
+			}
+			if first >= 0 && last > first {
+				return unescape(bs[first + 1..<last].text_lossy())
+			}
+			// A bare `#[frame]`: the literal its alternatives end with.
+			for a in alts {
+				let n = a.items.len()
+				if n > 0 {
+					match a.items[n - 1].pat {
+						Pat::Lit(t) => return t.clone()
+						else => {}
+					}
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // The pattern of a `peek(..)` or `not(..)`: one item stands for itself, more
