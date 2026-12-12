@@ -130,6 +130,14 @@ impl<'g> FirstBytes<'g> {
     }
 
     fn sequence(&self, pattern: &[ModelPattern], trivia_skipped: bool) -> Start {
+        self.sequence_in(pattern.iter(), trivia_skipped)
+    }
+
+    fn sequence_in<'p>(
+        &self,
+        pattern: impl Iterator<Item = &'p ModelPattern>,
+        trivia_skipped: bool,
+    ) -> Start {
         let mut maybe = ByteSet::default();
         for p in pattern {
             match self.element(p, trivia_skipped) {
@@ -178,6 +186,21 @@ impl<'g> FirstBytes<'g> {
                         return Start::Unknown;
                     }
                     return self.rule(&name, trivia_skipped);
+                }
+                // `text(p)`, `bytes(p)` and `intern(p)` hand back what `p`
+                // consumed, read from where `p` began (Nikaia #3192): they
+                // begin where `p` does.
+                let captures = match name.as_str() {
+                    "text" | "bytes" => !args.is_empty(),
+                    "intern" => args.len() == 1,
+                    _ => false,
+                };
+                if captures && generics.is_empty() {
+                    if args.iter().any(|a| a.pattern().is_none()) {
+                        return Start::Unknown;
+                    }
+                    let seq = args.iter().filter_map(|a| a.pattern());
+                    return self.sequence_in(seq, trivia_skipped);
                 }
                 if !generics.is_empty() || !args.is_empty() {
                     return Start::Unknown;
@@ -479,6 +502,36 @@ mod tests {
             }
         });
         assert_eq!(sets(&g, "top"), vec![None, None, Some(vec![b'y'])]);
+    }
+
+    #[test]
+    fn a_capture_begins_where_its_pattern_does() {
+        // The probe of Nikaia #3192: yaml's `Tag` is `s:text(TagForm)`, so
+        // its properties' arm was tried before every node.
+        let g = grammar(quote! {
+            grammar test {
+                rule Props = t:text(TagForm) "x" | n:intern(Anchor) | b:text(Flow) | "z"
+                rule TagForm = "!<" ">" | "!"
+                rule Anchor = "&" "a"
+                rule Flow = "[" | "{"
+                rule Open = t:text(MaybeA) "b" | t:text(any) | "c"
+                rule MaybeA = "a"?
+            }
+        });
+        assert_eq!(
+            sets(&g, "Props"),
+            vec![
+                Some(vec![b'!']),
+                Some(vec![b'&']),
+                Some(vec![b'[', b'{']),
+                Some(vec![b'z'])
+            ]
+        );
+        // What its pattern may skip or says nothing of, the capture says too.
+        assert_eq!(
+            sets(&g, "Open"),
+            vec![Some(vec![b'a', b'b']), None, Some(vec![b'c'])]
+        );
     }
 
     #[test]
