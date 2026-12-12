@@ -28,6 +28,10 @@
 //! rule whose parameter is a parser - is different: its patterns are the
 //! call's, substituted, and it has no set of its own.
 //!
+//! **A capture begins where its pattern does.** `text(p)`, `bytes(p)`,
+//! `intern(p)` and `dec<T>(p)` consume what `p` consumes and nothing besides,
+//! so their set is `p`'s - several patterns read as a sequence.
+//!
 //! **What matches nothing says nothing.** `empty`, and a rule all of whose
 //! alternatives consume nothing (Nikaia's `here`, `empty @ at`), are passed
 //! over like a lookahead: the element after them decides.
@@ -130,6 +134,14 @@ impl<'g> FirstBytes<'g> {
     }
 
     fn sequence(&self, pattern: &[ModelPattern], trivia_skipped: bool) -> Start {
+        self.sequence_in(pattern.iter(), trivia_skipped)
+    }
+
+    fn sequence_in<'p>(
+        &self,
+        pattern: impl Iterator<Item = &'p ModelPattern>,
+        trivia_skipped: bool,
+    ) -> Start {
         let mut maybe = ByteSet::default();
         for p in pattern {
             match self.element(p, trivia_skipped) {
@@ -178,6 +190,24 @@ impl<'g> FirstBytes<'g> {
                         return Start::Unknown;
                     }
                     return self.rule(&name, trivia_skipped);
+                }
+                // `text(p)`, `bytes(p)`, `intern(p)` and `dec<T>(p)` consume
+                // exactly what `p` consumes, from where `p` began (Nikaia
+                // #3192, and see `frame.rs`): they begin where `p` does.
+                // Several patterns are a sequence. Only `dec` takes a type
+                // argument, and a type does not change where it begins.
+                let captures = match name.as_str() {
+                    "text" | "bytes" => !args.is_empty() && generics.is_empty(),
+                    "dec" => !args.is_empty(),
+                    "intern" => args.len() == 1 && generics.is_empty(),
+                    _ => false,
+                };
+                if captures {
+                    if args.iter().any(|a| a.pattern().is_none()) {
+                        return Start::Unknown;
+                    }
+                    let seq = args.iter().filter_map(|a| a.pattern());
+                    return self.sequence_in(seq, trivia_skipped);
                 }
                 if !generics.is_empty() || !args.is_empty() {
                     return Start::Unknown;
@@ -479,6 +509,48 @@ mod tests {
             }
         });
         assert_eq!(sets(&g, "top"), vec![None, None, Some(vec![b'y'])]);
+    }
+
+    #[test]
+    fn a_capture_begins_where_its_pattern_does() {
+        // The probe of Nikaia #3192: yaml's `Tag` is `s:text(TagForm)`, so
+        // its properties' arm was tried before every node.
+        let g = grammar(quote! {
+            grammar test {
+                rule Props = t:text(TagForm) "x" | n:intern(Anchor) | b:text(Flow) | "z"
+                rule TagForm = "!<" ">" | "!"
+                rule Anchor = "&" "a"
+                rule Flow = "[" | "{"
+                rule Open = t:text(MaybeA) "b" | t:text(any) | "c"
+                rule MaybeA = "a"?
+                rule Num = n:dec<u32>(digit{1,3}) | n:dec("+" digit1) | n:text(cut "q") | "z"
+            }
+        });
+        assert_eq!(
+            sets(&g, "Props"),
+            vec![
+                Some(vec![b'!']),
+                Some(vec![b'&']),
+                Some(vec![b'[', b'{']),
+                Some(vec![b'z'])
+            ]
+        );
+        // What its pattern may skip or says nothing of, the capture says too.
+        assert_eq!(
+            sets(&g, "Open"),
+            vec![Some(vec![b'a', b'b']), None, Some(vec![b'c'])]
+        );
+        // `dec`, with its type or without, and several patterns as a
+        // sequence; a cut inside the capture still means no set.
+        assert_eq!(
+            sets(&g, "Num"),
+            vec![
+                Some((b'0'..=b'9').collect()),
+                Some(vec![b'+']),
+                None,
+                Some(vec![b'z'])
+            ]
+        );
     }
 
     #[test]
