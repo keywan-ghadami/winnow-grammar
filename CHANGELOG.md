@@ -7,10 +7,11 @@
 
 - **A capture begins where its pattern does (Nikaia #3192).** The fast
   pass's first-byte guard (`first_bytes`) gave no set to `text(p)`,
-  `bytes(p)` and `intern(p)`, since a builtin called with arguments said
-  nothing; an alternative beginning with one, or with a rule that does, was
-  called at every position. They hand back what `p` consumed from where `p`
-  began, so their set is `p`'s. Nikaia's yaml package reads a tag as
+  `bytes(p)`, `intern(p)` and `dec<T>(p)`, since a builtin called with
+  arguments said nothing; an alternative beginning with one, or with a rule
+  that does, was called at every position. Each consumes exactly what `p`
+  consumes, from where `p` began, so its set is `p`'s (several patterns are
+  a sequence; a cut inside still means no set). Nikaia's yaml package reads a tag as
   `s:text(TagForm)`, so its properties were tried before every key: on its
   10 MB bench input `Props` was called 551,589 times and is now called 733
   times, where a `!` or `&` stands. Callgrind, checks off, outputs
@@ -18,8 +19,6 @@
   deep 62.84 to 60.20, scalars 93.24 to 93.08, small 0.634 to 0.624;
   `yaml::load` large 3,874.0 to 3,755.1, deep 87.29 to 84.84, scalars 95.95
   to 95.54, small 0.749 to 0.742.
-
-### Changed
 
 - **A cut's cold pop no longer lets a fold's local input escape (Nikaia
   #3504).** `cut_end_pop` took `&mut ParseContext`, a pointer into the input

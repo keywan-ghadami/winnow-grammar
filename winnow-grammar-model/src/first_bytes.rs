@@ -28,6 +28,10 @@
 //! rule whose parameter is a parser - is different: its patterns are the
 //! call's, substituted, and it has no set of its own.
 //!
+//! **A capture begins where its pattern does.** `text(p)`, `bytes(p)`,
+//! `intern(p)` and `dec<T>(p)` consume what `p` consumes and nothing besides,
+//! so their set is `p`'s - several patterns read as a sequence.
+//!
 //! **What matches nothing says nothing.** `empty`, and a rule all of whose
 //! alternatives consume nothing (Nikaia's `here`, `empty @ at`), are passed
 //! over like a lookahead: the element after them decides.
@@ -187,15 +191,18 @@ impl<'g> FirstBytes<'g> {
                     }
                     return self.rule(&name, trivia_skipped);
                 }
-                // `text(p)`, `bytes(p)` and `intern(p)` hand back what `p`
-                // consumed, read from where `p` began (Nikaia #3192): they
-                // begin where `p` does.
+                // `text(p)`, `bytes(p)`, `intern(p)` and `dec<T>(p)` consume
+                // exactly what `p` consumes, from where `p` began (Nikaia
+                // #3192, and see `frame.rs`): they begin where `p` does.
+                // Several patterns are a sequence. Only `dec` takes a type
+                // argument, and a type does not change where it begins.
                 let captures = match name.as_str() {
-                    "text" | "bytes" => !args.is_empty(),
-                    "intern" => args.len() == 1,
+                    "text" | "bytes" => !args.is_empty() && generics.is_empty(),
+                    "dec" => !args.is_empty(),
+                    "intern" => args.len() == 1 && generics.is_empty(),
                     _ => false,
                 };
-                if captures && generics.is_empty() {
+                if captures {
                     if args.iter().any(|a| a.pattern().is_none()) {
                         return Start::Unknown;
                     }
@@ -516,6 +523,7 @@ mod tests {
                 rule Flow = "[" | "{"
                 rule Open = t:text(MaybeA) "b" | t:text(any) | "c"
                 rule MaybeA = "a"?
+                rule Num = n:dec<u32>(digit{1,3}) | n:dec("+" digit1) | n:text(cut "q") | "z"
             }
         });
         assert_eq!(
@@ -531,6 +539,17 @@ mod tests {
         assert_eq!(
             sets(&g, "Open"),
             vec![Some(vec![b'a', b'b']), None, Some(vec![b'c'])]
+        );
+        // `dec`, with its type or without, and several patterns as a
+        // sequence; a cut inside the capture still means no set.
+        assert_eq!(
+            sets(&g, "Num"),
+            vec![
+                Some((b'0'..=b'9').collect()),
+                Some(vec![b'+']),
+                None,
+                Some(vec![b'z'])
+            ]
         );
     }
 

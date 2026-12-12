@@ -144,3 +144,61 @@ fn a_repetition_counted_by_a_parameter_may_match_nothing() {
     Bound::parse_then(1).parse_test("ab").assert_success_is(1);
     Bound::parse_then(1).parse_test("q").assert_success_is(99);
 }
+
+grammar! {
+    grammar Captures {
+        // The probe of Nikaia #3192: yaml's `Tag` is `s:text(TagForm)`, and
+        // the alternative it leads was entered before every node.
+        pub props -> String =
+            if(enter()) t:text(TAG) -> { t.to_string() }
+          | if(enter()) a:intern(text(ANCHOR)) -> { let _ = a; "&".to_string() }
+          | if(enter()) n:dec<u32>(digit1) -> { n.to_string() }
+          | if(enter()) p:text(pair) -> { p.to_string() }
+          | w:ident -> { let _ = w; "ident".to_string() }
+        TAG = "!" ident?
+        ANCHOR = "&" ident
+        // Syntactic: the skip before it comes first, and between its tokens.
+        pair = "(" ident ")"
+    }
+}
+
+#[test]
+fn a_capture_is_not_entered_at_a_byte_its_pattern_cannot_begin_with() {
+    entered();
+    Captures::parse_props()
+        .parse_test("  key")
+        .assert_success_is("ident".to_string());
+    assert_eq!(entered(), 0, "an alternative led by a capture was entered");
+    Captures::parse_props()
+        .parse_test(" !t")
+        .assert_success_is("!t".to_string());
+    assert_eq!(
+        entered(),
+        1,
+        "only the alternative that matched was entered"
+    );
+    Captures::parse_props()
+        .parse_test("&a")
+        .assert_success_is("&".to_string());
+    assert_eq!(
+        entered(),
+        1,
+        "only the alternative that matched was entered"
+    );
+    Captures::parse_props()
+        .parse_test(" 42")
+        .assert_success_is("42".to_string());
+    assert_eq!(
+        entered(),
+        1,
+        "only the alternative that matched was entered"
+    );
+    Captures::parse_props()
+        .parse_test(" ( x )")
+        .assert_success_is("( x )".to_string());
+    assert_eq!(
+        entered(),
+        1,
+        "only the alternative that matched was entered"
+    );
+}
