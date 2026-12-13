@@ -9,307 +9,438 @@
 # something this compiler cannot name.
 version = 4
 
-[fn."Meta::file"]
-sync = true
-throws = ["grammar::ParseError"]
-touches = []
-signature = "(input: ?) -> Grammar"
-
-[fn."ParseError::message"]
+[fn."Argument::pattern"]
+pub = true
 sync = "inferred"
 panics = false
 touches = []
+signature = "(ref self) -> ModelPattern?"
+
+[fn."GrammarError::message"]
+sync = "inferred"
+panics = false
+touches = []
+views = ["self: borrowed"]
 signature = "(ref self) -> String"
 
-[fn."action_may_fail"]
-sync = "inferred"
-panics = false
-touches = []
-signature = "(action: String?) -> bool"
-
-[fn."alts_closure"]
-sync = "inferred"
-panics = true
-places = true
-touches = []
-views = ["g: borrowed", "alts: borrowed"]
-signature = "(g: ref Grammar, alts: ref Vec[Alt], lexical: bool, ws: bool, discard: bool, mut problems: Vec[String]) -> String"
-
-[fn."alts_nullable"]
+[fn."Lexer::at"]
 sync = "inferred"
 panics = true
 touches = []
-views = ["alts: borrowed", "nullable: borrowed"]
-signature = "(alts: ref Vec[Alt], nullable: ref Vec[String]) -> bool"
+signature = "(ref self, k: i64) -> u8"
 
-[fn."arg_alts"]
-sync = "inferred"
-panics = false
-touches = []
-views = ["args: borrowed"]
-signature = "(args: ref Vec[Arg], i: i64) -> Vec[Alt]?"
-
-[fn."arg_alts_of"]
-sync = "inferred"
-panics = false
-touches = []
-views = ["args: borrowed"]
-signature = "(args: ref Vec[Arg], i: i64) -> Vec[Alt]"
-
-[fn."as_run"]
-sync = "inferred"
-keeps = ["rep"]
-panics = false
-touches = []
-views = ["g: borrowed", "q: borrowed"]
-signature = "(g: ref Grammar, q: ref Pat, keep rep: String) -> String"
-
-[fn."at"]
+[fn."Lexer::char_then_quote"]
 sync = "inferred"
 panics = true
 touches = []
-views = ["m: borrowed"]
-signature = "(m: Machine) -> u8"
+signature = "(ref self) -> bool"
 
-[fn."begins_with"]
+[fn."Lexer::list"]
 sync = "inferred"
-panics = false
+panics = true
 touches = []
-views = ["long: borrowed", "short: borrowed"]
-signature = "(long: ref Vec[Item], short: ref Vec[Item]) -> bool"
+views = ["close: borrowed"]
+signature = "(ref mut self, close: String) -> Vec[Tok]"
 
-[fn."bindings"]
+[fn."Lexer::literal_prefix"]
 sync = "inferred"
-panics = false
+panics = true
 touches = []
-views = ["items: borrowed"]
-signature = "(items: ref Vec[Item]) -> Vec[String]"
+signature = "(ref self) -> bool"
 
-[fn."binds_of_alts"]
+[fn."Lexer::number"]
 sync = "inferred"
-panics = false
+panics = true
 touches = []
-views = ["alts: borrowed"]
-signature = "(alts: ref Vec[Alt], mut out: Vec[String])"
+signature = "(ref mut self) -> String"
 
-[fn."binds_of_items"]
+[fn."Lexer::prefixed"]
 sync = "inferred"
-panics = false
+panics = true
 touches = []
-views = ["items: borrowed"]
-signature = "(items: ref Vec[Item], mut out: Vec[String])"
+signature = "(ref mut self, start: i64) -> String"
 
-[fn."binds_of_pat"]
+[fn."Lexer::quote"]
+sync = "inferred"
+panics = true
+touches = []
+signature = "(ref mut self, mut out: Vec[Tok])"
+
+[fn."Lexer::skip_blank"]
+sync = "inferred"
+panics = true
+touches = []
+signature = "(ref mut self, mut out: Vec[Tok])"
+
+[fn."Lexer::string"]
+sync = "inferred"
+panics = true
+touches = []
+signature = "(ref mut self, start: i64) -> String"
+
+[fn."Lexer::suffix"]
+sync = "inferred"
+panics = true
+touches = []
+signature = "(ref mut self)"
+
+[fn."Scope::bind"]
 sync = "inferred"
 panics = false
 touches = []
 views = ["p: borrowed"]
-signature = "(p: ref Pat, mut out: Vec[String])"
+signature = "(ref mut self, p: ref ModelPattern)"
 
-[fn."builtin"]
-sync = "inferred"
-keeps = ["name"]
-panics = true
-touches = []
-views = ["g: borrowed", "m: borrowed", "args: borrowed"]
-signature = "(g: ref Grammar, mut m: Machine, keep name: String, args: ref Vec[Arg], lexical: bool, mut out: Vec[Node]) -> bool"
-
-[fn."builtins"]
-pub = true
-sync = "inferred"
-panics = false
-touches = []
-signature = "() -> Vec[String]"
-
-[fn."call_rule"]
-sync = "inferred"
-panics = true
-touches = []
-views = ["g: borrowed", "m: borrowed"]
-signature = "(g: ref Grammar, mut m: Machine, idx: i64, mut out: Vec[Node]) -> bool"
-
-[fn."calls_in"]
-sync = "inferred"
-panics = true
-touches = []
-views = ["g: borrowed", "p: borrowed"]
-signature = "(g: ref Grammar, p: ref Pat, mut out: Vec[String])"
-
-[fn."calls_in_alts"]
-sync = "inferred"
-panics = true
-touches = []
-views = ["g: borrowed", "alts: borrowed"]
-signature = "(g: ref Grammar, alts: ref Vec[Alt], mut out: Vec[String])"
-
-[fn."calls_rule"]
-sync = "inferred"
-panics = false
-touches = []
-views = ["p: borrowed", "name: borrowed"]
-signature = "(p: ref Pat, name: String) -> bool"
-
-[fn."check"]
-pub = true
-sync = "inferred"
-panics = true
-places = true
-touches = []
-views = ["g: borrowed"]
-signature = "(g: ref Grammar) -> Vec[String]"
-
-[fn."choice"]
-sync = "inferred"
-panics = true
-places = true
-touches = []
-views = ["g: borrowed", "alts: borrowed", "ty: borrowed"]
-signature = "(g: ref Grammar, alts: ref Vec[Alt], lexical: bool, ty: String, span: bool, grow: bool, mut problems: Vec[String]) -> String"
-
-[fn."class_of"]
+[fn."Scope::contains"]
 sync = "inferred"
 panics = false
 touches = []
 views = ["name: borrowed"]
-signature = "(name: String) -> ref String"
+signature = "(ref self, name: String) -> bool"
 
-[fn."corpus"]
-throws = ["io::IoError"]
-locks = true
-panics = true
-places = true
-signature = "()"
-
-[fn."cycle_from"]
-sync = "inferred"
-panics = true
-places = true
-touches = []
-views = ["names: borrowed", "edges: borrowed"]
-signature = "(names: ref Vec[String], edges: ref Vec[Vec[String]], start: i64) -> Vec[String]"
-
-[fn."digits"]
-sync = "inferred"
-panics = true
-touches = []
-views = ["m: borrowed"]
-signature = "(mut m: Machine) -> i64"
-
-[fn."drop_tests"]
+[fn."Scope::enter_rule"]
 sync = "inferred"
 panics = false
 touches = []
-views = ["text: borrowed"]
-signature = "(text: String) -> String"
+views = ["params: borrowed"]
+signature = "(ref mut self, params: ref Vec[RuleParameter])"
 
-[fn."emit_items"]
-sync = "inferred"
-panics = true
-places = true
-touches = []
-views = ["g: borrowed", "items: borrowed"]
-signature = "(g: ref Grammar, items: ref Vec[Item], lexical: bool, grow: bool, cut_before: bool, mut out: String, mut problems: Vec[String]) -> bool"
-
-[fn."entry_fns"]
+[fn."Scope::mark"]
 sync = "inferred"
 panics = false
 touches = []
-views = ["r: borrowed"]
-signature = "(r: ref Rule) -> String"
+signature = "(ref self) -> i64"
 
-[fn."expect"]
-sync = "inferred"
-keeps = ["what"]
-panics = false
-touches = []
-views = ["m: borrowed"]
-signature = "(mut m: Machine, keep what: String)"
-
-[fn."failure"]
-sync = "inferred"
-panics = true
-places = true
-touches = []
-views = ["m: borrowed"]
-signature = "(m: Machine) -> String"
-
-[fn."frame_boundary"]
+[fn."Scope::reset"]
 sync = "inferred"
 panics = false
 touches = []
-views = ["attrs: borrowed", "alts: borrowed"]
-signature = "(attrs: ref Vec[String], alts: ref Vec[Alt]) -> String"
+signature = "(ref mut self, mark: i64)"
 
-[fn."gen_builtin"]
+[fn."Stream::error"]
+pub = true
 sync = "inferred"
-panics = true
-places = true
+returns = "message: ref(message)"
+panics = false
 touches = []
-views = ["g: borrowed", "name: borrowed", "gs: borrowed", "args: borrowed"]
-signature = "(g: ref Grammar, name: String, gs: String, args: ref Vec[Arg], lexical: bool, discard: bool, mut problems: Vec[String]) -> String"
+views = ["message: borrowed", "<result>: tethered"]
+signature = "(ref self, message: String) -> GrammarError"
 
-[fn."gen_closure"]
+[fn."Stream::group"]
+pub = true
 sync = "inferred"
-panics = true
-places = true
-touches = []
-views = ["g: borrowed", "p: borrowed"]
-signature = "(g: ref Grammar, p: ref Pat, lexical: bool, ws: bool, discard: bool, mut problems: Vec[String]) -> String"
-
-[fn."hidden_self_call"]
-sync = "inferred"
+throws = ["?"]
 panics = true
 touches = []
-views = ["items: borrowed", "name: borrowed", "nullable: borrowed"]
-signature = "(items: ref Vec[Item], name: String, nullable: ref Vec[String]) -> bool"
+views = ["d: borrowed"]
+signature = "(ref mut self, d: String) -> Stream"
 
-[fn."in_class"]
+[fn."Stream::ident"]
+pub = true
+sync = "inferred"
+throws = ["?"]
+panics = true
+touches = []
+signature = "(ref mut self) -> String"
+
+[fn."Stream::ident_any"]
+pub = true
+sync = "inferred"
+throws = ["?"]
+panics = true
+touches = []
+signature = "(ref mut self) -> String"
+
+[fn."Stream::is_empty"]
+pub = true
 sync = "inferred"
 panics = false
 touches = []
-views = ["class: borrowed"]
-signature = "(class: String, c: u8) -> bool"
+signature = "(ref self) -> bool"
 
-[fn."in_place"]
+[fn."Stream::lit"]
+pub = true
+sync = "inferred"
+throws = ["?"]
+panics = true
+touches = []
+signature = "(ref mut self) -> Tok"
+
+[fn."Stream::lit_str"]
+pub = true
+sync = "inferred"
+throws = ["?"]
+panics = true
+touches = []
+signature = "(ref mut self) -> String"
+
+[fn."Stream::next"]
+pub = true
 sync = "inferred"
 panics = true
 touches = []
-views = ["step: borrowed"]
-signature = "(step: ref String) -> bool"
+signature = "(ref mut self) -> Tok?"
 
-[fn."indent"]
+[fn."Stream::nth"]
+pub = true
+sync = "inferred"
+panics = true
+touches = []
+signature = "(ref self, k: i64) -> Tok?"
+
+[fn."Stream::peek_group"]
+pub = true
+sync = "inferred"
+panics = true
+touches = []
+views = ["d: borrowed"]
+signature = "(ref self, d: String) -> bool"
+
+[fn."Stream::peek_group_at"]
+pub = true
+sync = "inferred"
+panics = true
+touches = []
+views = ["d: borrowed"]
+signature = "(ref self, k: i64, d: String) -> bool"
+
+[fn."Stream::peek_ident"]
+pub = true
+sync = "inferred"
+panics = true
+touches = []
+signature = "(ref self, k: i64) -> bool"
+
+[fn."Stream::peek_lit"]
+pub = true
+sync = "inferred"
+panics = true
+touches = []
+signature = "(ref self) -> bool"
+
+[fn."Stream::peek_lit_int"]
+pub = true
+sync = "inferred"
+panics = true
+touches = []
+signature = "(ref self) -> bool"
+
+[fn."Stream::peek_lit_str_at"]
+pub = true
+sync = "inferred"
+panics = true
+touches = []
+signature = "(ref self, k: i64) -> bool"
+
+[fn."Stream::peek_punct"]
+pub = true
+sync = "inferred"
+panics = true
+touches = []
+views = ["p: borrowed"]
+signature = "(ref self, p: String) -> bool"
+
+[fn."Stream::peek_punct_at"]
+pub = true
+sync = "inferred"
+panics = true
+touches = []
+views = ["p: borrowed"]
+signature = "(ref self, k: i64, p: String) -> bool"
+
+[fn."Stream::peek_word"]
+pub = true
+sync = "inferred"
+panics = true
+touches = []
+views = ["word: borrowed"]
+signature = "(ref self, k: i64, word: String) -> bool"
+
+[fn."Stream::punct"]
+pub = true
+sync = "inferred"
+throws = ["?"]
+panics = true
+touches = []
+views = ["p: borrowed"]
+signature = "(ref mut self, p: String)"
+
+[fn."Stream::rest"]
+pub = true
+sync = "inferred"
+panics = true
+touches = []
+signature = "(ref self) -> Vec[Tok]"
+
+[fn."Stream::since"]
+pub = true
+sync = "inferred"
+panics = true
+touches = []
+signature = "(ref self, start: i64) -> Vec[Tok]"
+
+[fn."Stream::word"]
+pub = true
+sync = "inferred"
+throws = ["?"]
+panics = true
+touches = []
+views = ["w: borrowed"]
+signature = "(ref mut self, w: String)"
+
+[fn."all_tokens"]
 sync = "inferred"
 panics = false
 touches = []
-views = ["text: borrowed"]
-signature = "(text: String) -> String"
+views = ["ps: borrowed"]
+signature = "(ps: ref Vec[ModelPattern]) -> Vec[Tok]"
 
-[fn."index_in"]
+[fn."any_bound"]
 sync = "inferred"
 panics = false
 touches = []
-views = ["names: borrowed", "name: borrowed"]
-signature = "(names: ref Vec[String], name: String) -> i64"
+views = ["ps: borrowed"]
+signature = "(ps: ref Vec[ModelPattern]) -> bool"
 
-[fn."inlined"]
+[fn."append"]
+pub = true
+sync = "inferred"
+panics = false
+touches = []
+views = ["ts: borrowed"]
+signature = "(mut out: Vec[Tok], ts: ref Vec[Tok])"
+
+[fn."binding_tokens"]
+sync = "inferred"
+panics = false
+touches = []
+signature = "(mut out: Vec[Tok], b: String?)"
+
+[fn."bindings_of"]
+pub = true
 sync = "inferred"
 panics = false
 touches = []
 views = ["p: borrowed"]
-signature = "(p: ref Pat) -> Inline?"
+signature = "(p: ref ModelPattern) -> Vec[String]"
 
-[fn."is_alpha"]
+[fn."bounds"]
+sync = "inferred"
+throws = ["?"]
+panics = true
+touches = []
+signature = "(mut s: Stream)"
+
+[fn."closing"]
 sync = "inferred"
 panics = false
 touches = []
-signature = "(c: u8) -> bool"
+views = ["open: borrowed"]
+signature = "(open: String) -> String"
 
-[fn."is_cut"]
+[fn."collect_bindings"]
+pub = true
 sync = "inferred"
 panics = false
 touches = []
 views = ["p: borrowed"]
-signature = "(p: ref Pat) -> bool"
+signature = "(p: ref ModelPattern, mut acc: Vec[String])"
+
+[fn."collect_blocks"]
+sync = "inferred"
+panics = true
+touches = []
+views = ["ts: borrowed"]
+signature = "(ts: ref Vec[Tok], mut out: Vec[Vec[Tok]])"
+
+[fn."determine_return_type_kind"]
+pub = true
+sync = "inferred"
+panics = false
+touches = []
+views = ["ty: borrowed"]
+signature = "(ty: ref Vec[Tok]) -> ReturnTypeKind"
+
+[fn."doc"]
+sync = "inferred"
+panics = false
+touches = []
+views = ["text: borrowed"]
+signature = "(mut out: Vec[Tok], inner: bool, text: String)"
+
+[fn."expr_to_end"]
+sync = "inferred"
+panics = true
+touches = []
+signature = "(mut g: Stream) -> bool"
+
+[fn."fail"]
+sync = "inferred"
+returns = "message: ref(message)"
+mixed = ["message"]
+panics = false
+touches = []
+views = ["message: borrowed", "<result>: borrowed"]
+signature = "(message: String) -> GrammarError"
+
+[fn."for_each_bound"]
+sync = "inferred"
+panics = false
+touches = []
+views = ["ps: borrowed"]
+signature = "(ps: ref Vec[ModelPattern], mut acc: Vec[String])"
+
+[fn."grammar_tokens"]
+pub = true
+sync = "inferred"
+panics = false
+touches = []
+views = ["g: borrowed"]
+signature = "(g: ref GrammarDefinition) -> Vec[Tok]"
+
+[fn."group_expectation"]
+sync = "inferred"
+panics = false
+touches = []
+views = ["d: borrowed"]
+signature = "(d: String) -> String"
+
+[fn."has_binding"]
+pub = true
+sync = "inferred"
+panics = false
+touches = []
+views = ["p: borrowed"]
+signature = "(p: ref ModelPattern) -> bool"
+
+[fn."hex"]
+sync = "inferred"
+panics = false
+touches = []
+signature = "(c: scalar) -> i64"
+
+[fn."int_literal"]
+sync = "inferred"
+panics = false
+touches = []
+views = ["t: borrowed"]
+signature = "(t: ref Tok) -> bool"
+
+[fn."int_value"]
+pub = true
+sync = "inferred"
+panics = true
+touches = []
+views = ["s: borrowed"]
+signature = "(s: String) -> i64"
+
+[fn."is_char_lit"]
+pub = true
+sync = "inferred"
+panics = false
+touches = []
+views = ["s: borrowed"]
+signature = "(s: String) -> bool"
 
 [fn."is_digit"]
 sync = "inferred"
@@ -317,87 +448,113 @@ panics = false
 touches = []
 signature = "(c: u8) -> bool"
 
-[fn."is_group_call"]
-sync = "inferred"
-panics = false
-touches = []
-views = ["name: borrowed", "gs: borrowed", "args: borrowed", "values: borrowed"]
-signature = "(name: String, gs: String, args: ref Vec[Arg], values: ref Vec[String]) -> bool"
-
-[fn."is_hex"]
+[fn."is_id_char"]
 sync = "inferred"
 panics = false
 touches = []
 signature = "(c: u8) -> bool"
 
-[fn."is_ident_byte"]
+[fn."is_id_start"]
 sync = "inferred"
 panics = false
 touches = []
-signature = "(b: u8) -> bool"
+signature = "(c: u8) -> bool"
 
-[fn."is_lexical"]
+[fn."is_ident"]
 pub = true
 sync = "inferred"
 panics = false
 touches = []
-views = ["name: borrowed"]
-signature = "(name: String) -> bool"
+views = ["t: borrowed", "word: borrowed"]
+signature = "(t: ref Tok, word: String) -> bool"
 
-[fn."is_space"]
+[fn."is_int_lit"]
+pub = true
+sync = "inferred"
+panics = false
+touches = []
+views = ["s: borrowed"]
+signature = "(s: String) -> bool"
+
+[fn."is_keyword"]
+pub = true
+sync = "inferred"
+panics = false
+touches = []
+views = ["s: borrowed"]
+signature = "(s: String) -> bool"
+
+[fn."is_punct"]
 sync = "inferred"
 panics = false
 touches = []
 signature = "(c: u8) -> bool"
 
-[fn."items_nullable"]
+[fn."is_punct_tok"]
+pub = true
+sync = "inferred"
+panics = false
+touches = []
+views = ["t: borrowed", "p: borrowed"]
+signature = "(t: ref Tok, p: String) -> bool"
+
+[fn."is_rule_type"]
+pub = true
+sync = "inferred"
+panics = false
+touches = []
+views = ["ty: borrowed"]
+signature = "(ty: ref Vec[Tok]) -> bool"
+
+[fn."is_str_lit"]
+pub = true
+sync = "inferred"
+panics = false
+touches = []
+views = ["s: borrowed"]
+signature = "(s: String) -> bool"
+
+[fn."keyword_call"]
+sync = "inferred"
+keeps = ["word"]
+panics = false
+touches = []
+views = ["inner: borrowed"]
+signature = "(mut out: Vec[Tok], keep word: String, inner: ref ModelPattern)"
+
+[fn."last_quote"]
+sync = "inferred"
+panics = false
+touches = []
+signature = "(bs: Bytes) -> i64"
+
+[fn."lifetime_opt"]
 sync = "inferred"
 panics = true
 touches = []
-views = ["items: borrowed", "nullable: borrowed"]
-signature = "(items: ref Vec[Item], from: i64, nullable: ref Vec[String]) -> bool"
+signature = "(mut s: Stream)"
 
-[fn."leaf"]
+[fn."lit_int"]
 sync = "inferred"
-keeps = ["name"]
+throws = ["?"]
 panics = true
 touches = []
-views = ["m: borrowed"]
-signature = "(mut m: Machine, keep name: String, start: i64, mut out: Vec[Node]) -> bool"
+signature = "(mut s: Stream) -> String"
 
-[fn."left_calls"]
-sync = "inferred"
-panics = true
-touches = []
-views = ["items: borrowed", "nullable: borrowed"]
-signature = "(items: ref Vec[Item], from: i64, nullable: ref Vec[String], mut out: Vec[String])"
-
-[fn."left_of"]
+[fn."literal_value"]
+pub = true
 sync = "inferred"
 panics = true
 touches = []
-views = ["p: borrowed", "nullable: borrowed"]
-signature = "(p: ref Pat, nullable: ref Vec[String], mut out: Vec[String])"
-
-[fn."literal"]
-sync = "inferred"
-panics = true
-touches = []
-views = ["m: borrowed", "t: borrowed"]
-signature = "(mut m: Machine, t: String) -> bool"
-
-[fn."load"]
-throws = ["grammar::ParseError", "io::IoError"]
-provenance = "untrusted"
-views = ["path: borrowed"]
-signature = "(path: String) -> Grammar"
+views = ["lit: borrowed"]
+signature = "(lit: String) -> String"
 
 [fn."macro_blocks"]
+pub = true
 sync = "inferred"
 panics = true
 touches = []
-views = ["text: borrowed"]
-signature = "(text: String) -> Vec[String]"
+signature = "(ts: Vec[Tok]) -> Vec[Vec[Tok]]"
 
 [fn."main"]
 throws = ["io::IoError"]
@@ -406,479 +563,543 @@ panics = true
 places = true
 signature = "()"
 
-[fn."match_alts"]
+[fn."mentions_value"]
 sync = "inferred"
 panics = true
 touches = []
-views = ["g: borrowed", "m: borrowed", "alts: borrowed"]
-signature = "(g: ref Grammar, mut m: Machine, alts: ref Vec[Alt], lexical: bool, mut out: Vec[Node]) -> bool"
+views = ["s: borrowed", "cx: borrowed"]
+signature = "(s: ref Stream, cx: ref Scope) -> bool"
 
-[fn."match_pat"]
+[fn."named_arg"]
 sync = "inferred"
-panics = true
-touches = []
-views = ["g: borrowed", "m: borrowed", "p: borrowed"]
-signature = "(g: ref Grammar, mut m: Machine, p: ref Pat, lexical: bool, mut out: Vec[Node]) -> bool"
-
-[fn."match_seq"]
-sync = "inferred"
-panics = true
-touches = []
-views = ["g: borrowed", "m: borrowed", "items: borrowed"]
-signature = "(g: ref Grammar, mut m: Machine, items: ref Vec[Item], lexical: bool, mut out: Vec[Node]) -> bool"
-
-[fn."mentions"]
-sync = "inferred"
+keeps = ["name"]
 panics = false
 touches = []
-views = ["text: borrowed", "names: borrowed"]
-signature = "(text: String, names: ref Vec[String]) -> bool"
+views = ["value: borrowed"]
+signature = "(mut out: Vec[Tok], keep name: String, value: ref Vec[Tok])"
 
-[fn."named_alts"]
-sync = "inferred"
-panics = false
-touches = []
-views = ["args: borrowed", "name: borrowed"]
-signature = "(args: ref Vec[Arg], name: String) -> Vec[Alt]"
-
-[fn."named_value"]
-sync = "inferred"
-panics = false
-touches = []
-views = ["args: borrowed", "name: borrowed"]
-signature = "(args: ref Vec[Arg], name: String) -> String"
-
-[fn."nullable_rules"]
-sync = "inferred"
-panics = true
-touches = []
-views = ["g: borrowed"]
-signature = "(g: ref Grammar) -> Vec[String]"
-
-[fn."one"]
-sync = "inferred"
-keeps = ["alts"]
-panics = true
-touches = []
-signature = "(keep alts: Vec[Alt]) -> Pat"
-
-[fn."own_generics"]
-sync = "inferred"
-panics = false
-touches = []
-views = ["r: borrowed"]
-signature = "(r: ref Rule) -> String"
-
-[fn."param_list"]
-sync = "inferred"
-panics = true
-touches = []
-views = ["params: borrowed"]
-signature = "(params: String) -> Vec[(String, String)]"
-
-[fn."param_names"]
-sync = "inferred"
-panics = true
-touches = []
-views = ["params: borrowed"]
-signature = "(params: String) -> Vec[String]"
-
-[fn."parse"]
+[fn."names"]
 pub = true
 sync = "inferred"
-throws = ["ParseError"]
+panics = false
+touches = []
+views = ["ts: borrowed", "word: borrowed"]
+signature = "(ts: ref Vec[Tok], word: String) -> bool"
+
+[fn."names_lifetime"]
+pub = true
+sync = "inferred"
+panics = false
+touches = []
+views = ["ts: borrowed", "name: borrowed"]
+signature = "(ts: ref Vec[Tok], name: String) -> bool"
+
+[fn."operand"]
+sync = "inferred"
+panics = false
+touches = []
+views = ["t: borrowed", "cx: borrowed"]
+signature = "(t: ref Tok, after_ident: bool, cx: ref Scope) -> bool"
+
+[fn."parse_args"]
+sync = "inferred"
+throws = ["?", "GrammarError"]
+panics = true
+touches = []
+signature = "(mut s: Stream, mut cx: Scope) -> Vec[Argument]"
+
+[fn."parse_argument"]
+sync = "inferred"
+throws = ["?", "GrammarError"]
+panics = true
+touches = []
+signature = "(mut s: Stream, mut cx: Scope) -> Argument"
+
+[fn."parse_atom"]
+sync = "inferred"
+throws = ["?", "GrammarError"]
+panics = true
+touches = []
+signature = "(mut s: Stream, mut cx: Scope) -> ModelPattern"
+
+[fn."parse_attrs"]
+pub = true
+sync = "inferred"
+panics = true
+touches = []
+signature = "(mut s: Stream) -> Vec[Vec[Tok]]"
+
+[fn."parse_delimited"]
+sync = "inferred"
+throws = ["?", "GrammarError"]
+keeps = ["binding"]
+panics = true
+touches = []
+signature = "(mut s: Stream, keep binding: String?, mut cx: Scope) -> ModelPattern"
+
+[fn."parse_expr"]
+pub = true
+sync = "inferred"
+throws = ["?"]
+panics = true
+touches = []
+signature = "(mut s: Stream) -> Vec[Tok]"
+
+[fn."parse_extern_rule"]
+sync = "inferred"
+throws = ["?"]
+panics = true
+touches = []
+views = ["cx: borrowed"]
+signature = "(mut s: Stream, cx: ref Scope) -> ExternRule"
+
+[fn."parse_fold"]
+sync = "inferred"
+throws = ["?", "GrammarError"]
+keeps = ["binding"]
+panics = true
+touches = []
+signature = "(mut s: Stream, keep binding: String?, mut cx: Scope) -> ModelPattern"
+
+[fn."parse_generics"]
+pub = true
+sync = "inferred"
+throws = ["?"]
+panics = true
+touches = []
+signature = "(mut s: Stream) -> Vec[Tok]"
+
+[fn."parse_grammar"]
+pub = true
+sync = "inferred"
+throws = ["?", "GrammarError"]
+keeps = ["ts"]
 panics = true
 places = true
 touches = []
-views = ["g: borrowed", "rule: borrowed", "input: borrowed"]
-signature = "(g: ref Grammar, rule: String, input: String) -> Node"
+signature = "(keep ts: Vec[Tok]) -> GrammarDefinition"
 
-[fn."pat_expr"]
+[fn."parse_group_content"]
 sync = "inferred"
-panics = true
-places = true
-touches = []
-views = ["g: borrowed", "p: borrowed"]
-signature = "(g: ref Grammar, p: ref Pat, lexical: bool, discard: bool, mut problems: Vec[String]) -> String"
-
-[fn."pat_nullable"]
-sync = "inferred"
+throws = ["?", "GrammarError"]
 panics = true
 touches = []
-views = ["p: borrowed", "nullable: borrowed"]
-signature = "(p: ref Pat, nullable: ref Vec[String]) -> bool"
+signature = "(mut s: Stream, mut cx: Scope) -> Vec[GroupAlt]"
 
-[fn."positional_value"]
+[fn."parse_import"]
 sync = "inferred"
-panics = false
-touches = []
-views = ["args: borrowed"]
-signature = "(args: ref Vec[Arg], i: i64) -> String"
-
-[fn."repeat"]
-sync = "inferred"
+throws = ["?"]
 panics = true
 touches = []
-views = ["g: borrowed", "m: borrowed", "q: borrowed"]
-signature = "(g: ref Grammar, mut m: Machine, q: ref Pat, lexical: bool, min: i64, max: i64, mut out: Vec[Node]) -> bool"
+signature = "(mut s: Stream) -> ImportedGrammar"
 
-[fn."rt_source"]
+[fn."parse_mod_path"]
 pub = true
 sync = "inferred"
-panics = false
-touches = []
-signature = "() -> String"
-
-[fn."rule_call"]
-sync = "inferred"
+throws = ["?"]
 panics = true
-places = true
 touches = []
-views = ["g: borrowed", "args: borrowed"]
-signature = "(g: ref Grammar, k: i64, args: ref Vec[Arg], lexical: bool, mut problems: Vec[String]) -> String"
+signature = "(mut s: Stream) -> Vec[Tok]"
 
-[fn."rule_fn"]
+[fn."parse_params"]
 sync = "inferred"
+throws = ["?"]
 panics = true
-places = true
 touches = []
-views = ["g: borrowed", "r: borrowed"]
-signature = "(g: ref Grammar, r: ref Rule, mut problems: Vec[String]) -> String"
+views = ["cx: borrowed"]
+signature = "(mut s: Stream, cx: ref Scope) -> Vec[RuleParameter]"
 
-[fn."rule_index"]
+[fn."parse_path_no_args"]
+sync = "inferred"
+throws = ["?"]
+panics = true
+touches = []
+signature = "(mut s: Stream) -> Vec[Tok]"
+
+[fn."parse_pattern"]
 pub = true
 sync = "inferred"
-panics = false
-touches = []
-views = ["g: borrowed", "name: borrowed"]
-signature = "(g: ref Grammar, name: String) -> i64"
-
-[fn."rule_names"]
-sync = "inferred"
-panics = false
-touches = []
-views = ["g: borrowed"]
-signature = "(g: ref Grammar) -> Vec[String]"
-
-[fn."run_class"]
-sync = "inferred"
-panics = false
-touches = []
-views = ["name: borrowed"]
-signature = "(name: String) -> ref String"
-
-[fn."rust_generics"]
-sync = "inferred"
+throws = ["?", "GrammarError"]
 panics = true
-places = true
 touches = []
-views = ["r: borrowed"]
-signature = "(r: ref Rule) -> String"
+signature = "(mut s: Stream, mut cx: Scope) -> ModelPattern"
 
-[fn."rust_of"]
+[fn."parse_pattern_list"]
+sync = "inferred"
+throws = ["?", "GrammarError"]
+panics = true
+touches = []
+signature = "(mut s: Stream, mut cx: Scope) -> Vec[ModelPattern]"
+
+[fn."parse_repeat_bounds"]
+sync = "inferred"
+throws = ["?", "GrammarError"]
+keeps = ["pat"]
+panics = true
+touches = []
+signature = "(mut s: Stream, keep pat: ModelPattern) -> ModelPattern"
+
+[fn."parse_rule"]
+sync = "inferred"
+throws = ["?", "GrammarError"]
+panics = true
+touches = []
+signature = "(mut s: Stream, mut cx: Scope) -> Rule"
+
+[fn."parse_rule_call"]
+sync = "inferred"
+throws = ["?", "GrammarError"]
+keeps = ["binding"]
+panics = true
+touches = []
+signature = "(mut s: Stream, keep binding: String?, mut cx: Scope) -> ModelPattern"
+
+[fn."parse_type"]
 pub = true
 sync = "inferred"
+throws = ["?"]
 panics = true
-places = true
 touches = []
-views = ["g: borrowed"]
-signature = "(g: ref Grammar) -> String"
+signature = "(mut s: Stream) -> Vec[Tok]"
 
-[fn."rust_params"]
+[fn."parse_use"]
 sync = "inferred"
+throws = ["?"]
 panics = true
-places = true
 touches = []
-views = ["r: borrowed"]
-signature = "(r: ref Rule) -> String"
+signature = "(mut s: Stream) -> Vec[Tok]"
 
-[fn."rust_problems"]
-pub = true
+[fn."parse_variants"]
 sync = "inferred"
+throws = ["?", "GrammarError"]
 panics = true
-places = true
 touches = []
-views = ["g: borrowed"]
-signature = "(g: ref Grammar) -> Vec[String]"
+signature = "(mut s: Stream, capture: bool, mut cx: Scope) -> Vec[RuleVariant]"
 
-[fn."rust_str"]
-sync = "inferred"
-mixed = ["t"]
-panics = false
-touches = []
-views = ["t: borrowed"]
-signature = "(t: String) -> String"
-
-[fn."scope_of"]
+[fn."parse_vis"]
 pub = true
 sync = "inferred"
 panics = true
 touches = []
-views = ["params: borrowed", "alts: borrowed"]
-signature = "(params: String, alts: ref Vec[Alt]) -> Vec[String]"
+signature = "(mut s: Stream) -> Vec[Tok]"
 
-[fn."seq_closure"]
+[fn."parses_to_end"]
 sync = "inferred"
-keeps = ["a"]
 panics = true
-places = true
 touches = []
-views = ["g: borrowed", "a: borrowed", "ty: borrowed"]
-signature = "(g: ref Grammar, keep a: ref Alt, lexical: bool, ty: String, span: bool, grow: bool, open: ref String, close: ref String, mut problems: Vec[String]) -> String"
+signature = "(mut f: Stream, mut cx: Scope) -> bool"
 
-[fn."shadowed"]
+[fn."path_type"]
 sync = "inferred"
-panics = false
+throws = ["?"]
+panics = true
 touches = []
-views = ["rule: borrowed", "alts: borrowed"]
-signature = "(rule: String, alts: ref Vec[Alt], mut out: Vec[String])"
+signature = "(mut s: Stream)"
 
-[fn."show_alts"]
-pub = true
-sync = "inferred"
-panics = false
-touches = []
-views = ["alts: borrowed"]
-signature = "(alts: ref Vec[Alt]) -> String"
-
-[fn."show_grammar"]
-pub = true
-sync = "inferred"
-panics = false
-touches = []
-views = ["g: borrowed"]
-signature = "(g: ref Grammar) -> String"
-
-[fn."show_items"]
-pub = true
-sync = "inferred"
-panics = false
-touches = []
-views = ["items: borrowed"]
-signature = "(items: ref Vec[Item]) -> String"
-
-[fn."show_node"]
-pub = true
-sync = "inferred"
-panics = false
-touches = []
-views = ["n: borrowed"]
-signature = "(n: ref Node) -> String"
-
-[fn."show_pat"]
+[fn."pattern_tokens"]
 pub = true
 sync = "inferred"
 panics = false
 touches = []
 views = ["p: borrowed"]
-signature = "(p: ref Pat) -> String"
+signature = "(p: ref ModelPattern) -> Vec[Tok]"
 
-[fn."show_rule"]
+[fn."peek_collect_decl"]
+sync = "inferred"
+panics = true
+touches = []
+views = ["s: borrowed"]
+signature = "(s: ref Stream) -> bool"
+
+[fn."peek_extern_rule"]
+sync = "inferred"
+panics = true
+touches = []
+views = ["s: borrowed"]
+signature = "(s: ref Stream) -> bool"
+
+[fn."push_code"]
+sync = "inferred"
+touches = []
+signature = "(mut out: String, v: i64)"
+
+[fn."push_some"]
+sync = "inferred"
+panics = false
+touches = []
+signature = "(mut acc: Vec[String], b: String?)"
+
+[fn."reject_inner_binding"]
+sync = "inferred"
+throws = ["GrammarError"]
+panics = false
+touches = []
+views = ["inner: borrowed"]
+signature = "(inner: ref ModelPattern, message: ref String)"
+
+[fn."resolve_all"]
+sync = "inferred"
+throws = ["?"]
+panics = true
+touches = []
+views = ["ps: borrowed", "names: borrowed", "typed: borrowed"]
+signature = "(ps: ref Vec[ModelPattern], names: ref Vec[String], typed: ref Vec[Vec[bool]]) -> Vec[ModelPattern]"
+
+[fn."resolve_value_arguments"]
+sync = "inferred"
+throws = ["?"]
+panics = true
+touches = []
+views = ["extern_rules: borrowed"]
+signature = "(mut rules: Vec[Rule], extern_rules: ref Vec[ExternRule])"
+
+[fn."resolve_walk"]
+sync = "inferred"
+throws = ["?"]
+panics = true
+touches = []
+views = ["p: borrowed", "names: borrowed", "typed: borrowed"]
+signature = "(p: ref ModelPattern, names: ref Vec[String], typed: ref Vec[Vec[bool]]) -> ModelPattern"
+
+[fn."rule_tokens"]
 pub = true
 sync = "inferred"
 panics = false
 touches = []
 views = ["r: borrowed"]
-signature = "(r: ref Rule) -> String"
+signature = "(r: ref Rule) -> Vec[Tok]"
 
-[fn."skip_ws"]
-sync = "inferred"
-panics = true
-touches = []
-views = ["g: borrowed", "m: borrowed"]
-signature = "(g: ref Grammar, mut m: Machine)"
-
-[fn."split_args"]
-sync = "inferred"
-panics = true
-touches = []
-views = ["args: borrowed", "values: borrowed"]
-signature = "(args: ref Vec[Arg], values: ref Vec[String]) -> Vec[Arg]"
-
-[fn."split_calls"]
+[fn."show"]
 pub = true
 sync = "inferred"
-panics = true
-touches = []
-views = ["alts: borrowed", "values: borrowed"]
-signature = "(alts: ref Vec[Alt], values: ref Vec[String]) -> Vec[Alt]"
-
-[fn."split_items"]
-sync = "inferred"
-panics = true
-touches = []
-views = ["items: borrowed", "values: borrowed"]
-signature = "(items: ref Vec[Item], values: ref Vec[String]) -> Vec[Item]"
-
-[fn."split_pat"]
-sync = "inferred"
-panics = true
-touches = []
-views = ["p: borrowed", "values: borrowed"]
-signature = "(p: ref Pat, values: ref Vec[String]) -> (Pat, Pat?)"
-
-[fn."takes_arguments"]
-sync = "inferred"
 panics = false
 touches = []
-views = ["name: borrowed"]
-signature = "(name: String) -> bool"
+views = ["ts: borrowed"]
+signature = "(ts: ref Vec[Tok]) -> String"
 
-[fn."takes_pattern"]
+[fn."show_tok"]
+pub = true
 sync = "inferred"
 panics = false
-touches = []
-views = ["ty: borrowed"]
-signature = "(ty: String) -> bool"
-
-[fn."to_int"]
-sync = "inferred"
-panics = true
 touches = []
 views = ["t: borrowed"]
-signature = "(t: String) -> i64"
+signature = "(t: ref Tok) -> String"
 
-[fn."transplant"]
+[fn."skip_angles"]
+sync = "inferred"
+throws = ["?"]
+panics = true
+touches = []
+signature = "(mut s: Stream)"
+
+[fn."starts_repeat_bounds"]
 sync = "inferred"
 panics = true
-places = true
+touches = []
+views = ["s: borrowed", "cx: borrowed"]
+signature = "(s: ref Stream, cx: ref Scope) -> bool"
+
+[fn."stream"]
+pub = true
+sync = "inferred"
+keeps = ["ts"]
+panics = false
+touches = []
+signature = "(keep ts: Vec[Tok]) -> Stream"
+
+[fn."string_literal"]
+pub = true
+sync = "inferred"
+panics = false
 touches = []
 views = ["text: borrowed"]
 signature = "(text: String) -> String"
 
-[fn."unescape"]
+[fn."tokens"]
+pub = true
 sync = "inferred"
-mixed = ["t"]
-panics = false
+keeps = ["text"]
+panics = true
+touches = []
+signature = "(keep text: String) -> Vec[Tok]"
+
+[fn."type_at"]
+sync = "inferred"
+throws = ["?"]
+panics = true
+touches = []
+signature = "(mut s: Stream)"
+
+[fn."unescape"]
+pub = true
+sync = "inferred"
+panics = true
 touches = []
 views = ["t: borrowed"]
 signature = "(t: String) -> String"
 
-[fn."unsupported"]
-sync = "inferred"
-keeps = ["what"]
-panics = false
-touches = []
-views = ["m: borrowed"]
-signature = "(mut m: Machine, keep what: String) -> bool"
-
-[fn."untyped_of"]
-sync = "inferred"
-panics = true
-places = true
-touches = []
-views = ["r: borrowed"]
-signature = "(r: ref Rule, i: i64) -> String"
-
-[fn."upper"]
+[fn."value_flags"]
 sync = "inferred"
 panics = false
-touches = []
-views = ["name: borrowed"]
-signature = "(name: String) -> String"
-
-[fn."value_names"]
-pub = true
-sync = "inferred"
-panics = true
 touches = []
 views = ["params: borrowed"]
-signature = "(params: String) -> Vec[String]"
+signature = "(params: ref Vec[RuleParameter]) -> Vec[bool]"
 
-[fn."value_params"]
+[fn."wrap_sequence"]
 sync = "inferred"
-panics = true
+keeps = ["ps"]
+panics = false
 touches = []
-views = ["g: borrowed", "name: borrowed"]
-signature = "(g: ref Grammar, name: String) -> Vec[bool]"
+signature = "(keep ps: Vec[ModelPattern]) -> ModelPattern"
 
-[fn."whole"]
-sync = "inferred"
-panics = true
-touches = []
-views = ["p: borrowed", "values: borrowed"]
-signature = "(p: ref Pat, values: ref Vec[String]) -> Pat"
-
-[fn."ws_fn"]
+[fn."write"]
 sync = "inferred"
 panics = false
 touches = []
-views = ["g: borrowed"]
-signature = "(g: ref Grammar) -> String"
+views = ["ts: borrowed"]
+signature = "(mut out: String, ts: ref Vec[Tok])"
 
-[impl."Error for ParseError"]
+[impl."Error for GrammarError"]
 
-[type."Alt"]
+[type."Argument"]
 pub = true
-fields = ["pub items: Vec[Item]", "pub label: String", "pub action: String?"]
+variants = ["Positional(ModelPattern)", "Named(String, ModelPattern)", "Value(String?, Vec[Tok])"]
 compares = true
 equates = true
 hashes = true
 
-[type."Arg"]
+[type."DynBounds"]
 pub = true
-variants = ["Pattern(String, Vec[Alt], String)", "Value(String, String)"]
+fields = ["pub min: Vec[Tok]", "pub max: DynMax"]
 compares = true
 equates = true
 hashes = true
 
-[type."Grammar"]
+[type."DynMax"]
 pub = true
-fields = ["pub name: String", "pub uses: Vec[String]", "pub rules: Vec[Rule]"]
+variants = ["Exact", "Open", "To(Vec[Tok])"]
 compares = true
 equates = true
 hashes = true
 
-[type."Inline"]
-fields = ["open: ref String", "close: ref String", "items: Vec[Item]"]
-compares = true
-equates = true
-hashes = true
-
-[type."Item"]
+[type."ExternRule"]
 pub = true
-fields = ["pub bind: String", "pub pat: Pat"]
+fields = ["pub name: String", "pub generics: Vec[Tok]", "pub params: Vec[RuleParameter]", "pub return_type: Vec[Tok]", "pub attrs: Vec[Vec[Tok]]"]
 compares = true
 equates = true
 hashes = true
 
-[type."Machine"]
-fields = ["bs: ref Bytes", "pos: i64", "far: i64", "expected: Vec[String]", "quiet: i64", "fatal: bool", "problem: String", "in_ws: bool", "depth: i64"]
-compares = true
-equates = true
-hashes = true
-tethered = ["bs"]
-
-[type."Node"]
+[type."Fold"]
 pub = true
-fields = ["pub rule: String", "pub text: String", "pub children: Vec[Node]"]
+fields = ["pub binding: String?", "pub pattern: ModelPattern", "pub init: Vec[Tok]", "pub step: Vec[Tok]", "pub merge: Vec[Tok]?", "pub sep: ModelPattern?", "pub min: i64", "pub max: i64?", "pub computed: FoldBounds?"]
 compares = true
 equates = true
 hashes = true
 
-[type."ParseError"]
+[type."FoldBounds"]
+pub = true
+fields = ["pub min: Vec[Tok]?", "pub max: Vec[Tok]?"]
+compares = true
+equates = true
+hashes = true
+
+[type."GrammarDefinition"]
+pub = true
+fields = ["pub name: String", "pub rules: Vec[Rule]", "pub extern_rules: Vec[ExternRule]", "pub state: Vec[Tok]?", "pub interner: Vec[Tok]?", "pub input: InputKind", "pub collect: Vec[Tok]?", "pub imports: Vec[ImportedGrammar]", "pub uses: Vec[Vec[Tok]]"]
+compares = true
+equates = true
+hashes = true
+
+[type."GrammarError"]
 pub = true
 fields = ["pub message: String"]
 compares = true
 equates = true
 hashes = true
+tethered = ["message"]
+mixed = ["message"]
 
-[type."Pat"]
+[type."GroupAlt"]
 pub = true
-variants = ["Cut", "Lit(String)", "Call(String, String, Vec[Arg])", "Group(Vec[Alt])", "Bracketed(Vec[Item])", "Braced(Vec[Item])", "Spanned(Pat, String)", "Opt(Pat)", "Star(Pat)", "Plus(Pat)", "Bounded(Pat, String, String)", "Peek(Pat)", "Not(Pat)", "Guard(String, String)"]
+fields = ["pub seq: Vec[ModelPattern]", "pub action: Vec[Tok]?", "pub label: String?"]
 compares = true
 equates = true
 hashes = true
+
+[type."ImportedGrammar"]
+pub = true
+fields = ["pub path: Vec[Tok]", "pub alias: String"]
+compares = true
+equates = true
+hashes = true
+
+[type."InputKind"]
+pub = true
+variants = ["Text", "Bytes"]
+compares = true
+equates = true
+hashes = true
+copies = true
+
+[type."Lexer"]
+fields = ["bs: Bytes", "pos: i64"]
+compares = true
+equates = true
+hashes = true
+
+[type."ModelPattern"]
+pub = true
+variants = ["Cut", "Lit(String?, Tok)", "RuleCall(String?, Vec[Tok], Vec[Vec[Tok]], Vec[Argument])", "Group(String?, Vec[GroupAlt])", "Bracketed(Vec[ModelPattern])", "Braced(Vec[ModelPattern])", "Parenthesized(Vec[ModelPattern])", "Optional(ModelPattern)", "Repeat(ModelPattern)", "Plus(ModelPattern)", "Bounded(ModelPattern, i64, i64?, DynBounds?)", "SpanBinding(ModelPattern, String)", "Recover(String?, ModelPattern, ModelPattern)", "Peek(ModelPattern, String?)", "Not(ModelPattern)", "Until(String?, ModelPattern)", "Count(String?, ModelPattern)", "Fold(Fold)", "LexicalScope(ModelPattern)", "SpacedScope(ModelPattern)", "Fail(Tok?)", "Guard(Vec[Tok], String?)"]
+compares = true
+equates = true
+hashes = true
+
+[type."ReturnTypeKind"]
+pub = true
+variants = ["Empty", "Primitive", "Borrowed"]
+compares = true
+equates = true
+hashes = true
+copies = true
 
 [type."Rule"]
 pub = true
-fields = ["pub public: bool", "pub external: bool", "pub frame: String", "pub span: bool", "pub name: String", "pub generics: String", "pub params: String", "pub ret: String", "pub label: String", "pub alts: Vec[Alt]"]
+fields = ["pub name: String", "pub generics: Vec[Tok]", "pub params: Vec[RuleParameter]", "pub return_type: Vec[Tok]", "pub return_type_kind: ReturnTypeKind", "pub label: String?", "pub variants: Vec[RuleVariant]", "pub vis: Vec[Tok]", "pub is_lexical: bool", "pub attrs: Vec[Vec[Tok]]"]
 compares = true
 equates = true
 hashes = true
 
-[type."Suffix"]
-variants = ["Star", "Plus", "Opt", "Bound(String, String)", "Span(String)"]
+[type."RuleParameter"]
+pub = true
+fields = ["pub name: String", "pub ty: Vec[Tok]?"]
+compares = true
+equates = true
+hashes = true
+
+[type."RuleVariant"]
+pub = true
+fields = ["pub pattern: Vec[ModelPattern]", "pub action: Vec[Tok]", "pub label: String?", "pub with_span: bool", "pub is_explicit: bool"]
+compares = true
+equates = true
+hashes = true
+
+[type."Scope"]
+pub = true
+fields = ["pub values: Vec[String]"]
+compares = true
+equates = true
+hashes = true
+
+[type."Stream"]
+pub = true
+fields = ["pub ts: Vec[Tok]", "pub pos: i64"]
+compares = true
+equates = true
+hashes = true
+
+[type."Tok"]
+pub = true
+variants = ["Ident(String)", "Punct(String, bool)", "Lit(String)", "Group(String, Vec[Tok])"]
 compares = true
 equates = true
 hashes = true
