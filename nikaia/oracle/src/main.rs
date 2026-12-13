@@ -2,6 +2,9 @@
 //! writes (its tokens, one grammar per block, headed `=== N`), or the error
 //! it reports (`=== N error: message`).
 //!
+//! `oracle check FILE.rs` - for each `grammar! { }` of FILE, `=== N`, then
+//! `error: message` where reading or checking it fails (no generation).
+//!
 //! `oracle compare FILE.rs OURS` - OURS holds the same blocks as Nikaia's
 //! port wrote them; both sides are read as Rust tokens and compared. Prints
 //! one line per grammar, `same` or the first place they part.
@@ -108,6 +111,17 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let file = &args[2];
     let text = std::fs::read_to_string(file).unwrap();
+    if args[1] == "check" {
+        // Only the reader and the checks: the verdict and message of
+        // `parse_grammar`, no generation.
+        for (i, block) in blocks(&text).into_iter().enumerate() {
+            println!("=== {i}");
+            if let Err(e) = parse_grammar::<WinnowBackend>(block) {
+                println!("error: {e}");
+            }
+        }
+        return;
+    }
     let results: Vec<_> = blocks(&text).into_iter().map(expand).collect();
     match args[1].as_str() {
         "expand" => {
@@ -130,6 +144,6 @@ fn main() {
                 }
             }
         }
-        _ => eprintln!("usage: oracle expand FILE.rs | oracle compare FILE.rs OURS"),
+        _ => eprintln!("usage: oracle expand FILE.rs | oracle check FILE.rs | oracle compare FILE.rs OURS"),
     }
 }
