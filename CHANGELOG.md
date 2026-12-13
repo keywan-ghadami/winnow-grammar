@@ -5,6 +5,17 @@
 
 ### Changed
 
+- **`bytes(until(t))` and `text(until(t))` are the scan, without a second
+  cut (Nikaia #3550).** The skip of `until(t)` already yields what it
+  consumed, but a capture wrapped it in winnow's `take`, which resets the
+  input and cuts it again with a checked `split_at`: two bounds checks a
+  call (`cmp; ja` and `sub; jb` to the panic) the scan's end, a hit or the
+  input's length, never needs. A capture of a lone `until` with nothing
+  bound inside is now that skip (`rt::text` of it where bytes become text).
+  Nikaia's `examples/1brc.nika` (`bytes(until(";" | frame_end))`), 1,000,000
+  rows, one thread, 1 codegen unit, callgrind, output identical: 149.48 to
+  146.67 instructions a row, 21.59 to 19.60 conditional branches a row.
+
 - **A capture begins where its pattern does (Nikaia #3192).** The fast
   pass's first-byte guard (`first_bytes`) gave no set to `text(p)`,
   `bytes(p)`, `intern(p)` and `dec<T>(p)`, since a builtin called with
