@@ -2,6 +2,9 @@
 //! writes (its tokens, one grammar per block, headed `=== N`), or the error
 //! it reports (`=== N error: message`).
 //!
+//! `oracle check FILE.rs` - for each `grammar! { }` of FILE, `=== N`, then
+//! `error: message` where reading or checking it fails (no generation).
+//!
 //! `oracle compare FILE.rs OURS` - OURS holds the same blocks as Nikaia's
 //! port wrote them; both sides are read as Rust tokens and compared. Prints
 //! one line per grammar, `same` or the first place they part.
@@ -106,8 +109,34 @@ fn first_difference(a: &str, b: &str) -> String {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() > 3 && args[1] == "diff" {
+        // Two files of `=== N` blocks, compared block by block as tokens.
+        let a = ours(&std::fs::read_to_string(&args[2]).unwrap());
+        let b = ours(&std::fs::read_to_string(&args[3]).unwrap());
+        for i in 0..a.len().max(b.len()) {
+            let x = a.get(i).cloned().unwrap_or_else(|| "(missing)".into());
+            let y = b.get(i).cloned().unwrap_or_else(|| "(missing)".into());
+            if x == y {
+                println!("#{i}: same");
+            } else {
+                println!("#{i}: differs{}", first_difference(&x, &y));
+            }
+        }
+        return;
+    }
     let file = &args[2];
     let text = std::fs::read_to_string(file).unwrap();
+    if args[1] == "check" {
+        // Only the reader and the checks: the verdict and message of
+        // `parse_grammar`, no generation.
+        for (i, block) in blocks(&text).into_iter().enumerate() {
+            println!("=== {i}");
+            if let Err(e) = parse_grammar::<WinnowBackend>(block) {
+                println!("error: {e}");
+            }
+        }
+        return;
+    }
     let results: Vec<_> = blocks(&text).into_iter().map(expand).collect();
     match args[1].as_str() {
         "expand" => {
@@ -130,6 +159,19 @@ fn main() {
                 }
             }
         }
-        _ => eprintln!("usage: oracle expand FILE.rs | oracle compare FILE.rs OURS"),
+        "show" => {
+            // The grammar as the reader read it, written back
+            // (`parser::GrammarDefinition`'s `ToTokens`).
+            for (i, block) in blocks(&text).into_iter().enumerate() {
+                match syn::parse2::<winnow_grammar_model::parser::GrammarDefinition>(block) {
+                    Ok(g) => {
+                        use quote::ToTokens;
+                        println!("=== {i}\n{}", g.to_token_stream());
+                    }
+                    Err(e) => println!("=== {i} error: {e}"),
+                }
+            }
+        }
+        _ => eprintln!("usage: oracle expand|check|show FILE.rs | oracle compare FILE.rs OURS | oracle diff A B"),
     }
 }

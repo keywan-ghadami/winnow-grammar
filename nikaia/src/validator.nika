@@ -1,0 +1,486 @@
+// Semantic validation for the grammar model:
+// `winnow-grammar-model/src/validator.rs`, with winnow-grammar's backend
+// (`validate::<WinnowBackend>`): its built-ins are builtins.nika's.
+
+use std::collections
+
+// What validation established, handed on to the code generator so that no
+// analysis runs twice: one analysis, one result, one consumer each for
+// diagnostics and generation (ADR 24 §7).
+pub struct Validated {
+	// Frame rules, their boundaries, what `frame_end` stands for where, and
+	// the `par_fold` rules - see frame.nika.
+	pub frames: Frames,
+	// Nullability, first sets, cycles and unused rules.
+	pub analysis: GrammarAnalysis,
+	// `#[stream]` rules and their paths - see streams.nika.
+	pub streams: Streams,
+}
+
+// `BYTES_BUILTIN`: the built-in that yields bytes, and exists only in a byte
+// grammar.
+fn bytes_builtin() -> String {
+	return "bytes"
+}
+
+// `BYTE_BUILTIN`: the built-in that yields one raw byte, and exists only in a
+// byte grammar.
+fn byte_builtin() -> String {
+	return "byte"
+}
+
+// `validate::<WinnowBackend>`. The first error found is thrown; where the
+// crate combines the shadowing errors into one `syn::Error`, the first of
+// them is the one thrown (its message is the one `syn` shows first), and the
+// others stay in the analysis.
+pub fn validate(g: ref GrammarDefinition) -> Validated throws {
+	let mut builtin_names: collections::HashSet[String] = collections::HashSet()
+	for b in builtins() {
+		builtin_names.insert(b.name.clone())
+	}
+	// `bytes(p)` exists only where the input is bytes (ADR 25 D3). In a text
+	// grammar the name is free, as it always was.
+	let text_input = match g.input {
+		InputKind::Text => true
+		InputKind::Bytes => false
+	}
+	if text_input {
+		builtin_names.remove(bytes_builtin())
+		builtin_names.remove(byte_builtin())
+	}
+
+	let mut defined_rules: collections::HashSet[String] = collections::HashSet()
+	for rule in g.rules {
+		if !defined_rules.insert(rule.name.clone()) {
+			throw GrammarError { message: f"Duplicate rule definition: '{rule.name}'" }
+		}
+	}
+
+	// Include extern rules as defined
+	let mut all_defs: collections::HashSet[String] = collections::HashSet()
+	for r in g.rules {
+		all_defs.insert(r.name.clone())
+	}
+	for er in g.extern_rules {
+		all_defs.insert(er.name.clone())
+	}
+	for b in builtin_names {
+		all_defs.insert(b.clone())
+	}
+
+	// Only a glob import (`use ...::*;`) can bring unknown rule names into
+	// the grammar - in particular inheritance, which is mapped to
+	// `use super::Base::*;` (see parser.nika). A named import brings exactly
+	// one known name and must not switch off the check: otherwise every
+	// grammar with an ordinary `use` loses the "Undefined rule" message, and
+	// a typo in a rule name only shows up as a follow-up error in the
+	// generated code.
+	//
+	// What "switched off" costs, measured rather than assumed: a typo under a
+	// glob still fails to compile. The call site emits the name as a plain
+	// path, so rustc reports `E0425: cannot find value \`digti1\` in this
+	// scope` at the right span, plus a type-inference error behind it. So this
+	// trades a good message for a worse one - it does not let a typo through.
+	// That is why the answer here is not a warning: the developer already
+	// hears about it, and a warning on every name a legitimate glob brings
+	// (every inherited rule, for one) would be noise on top of an error.
+	let mut should_validate_rule_calls = true
+	for u in g.uses {
+		if use_tree_has_glob(u) {
+			should_validate_rule_calls = false
+		}
+	}
+
+	if should_validate_rule_calls {
+		for rule in g.rules {
+			validate_rule(rule, all_defs)
+		}
+	}
+
+	validate_argument_counts(g)
+
+	validate_attributes(g)
+
+	// Frames: `#[frame]` rules, what they reach, and `par_fold`.
+	let frames = frame_check(g, builtin_names)
+
+	// Streams: `#[stream]` rules and the path to their fold (ADR 27 §3).
+	let streams = streams_check(g, frames)
+
+	// Perform advanced analysis
+	let analysis = analyze_grammar(g)
+
+	// 1. Detect Infinite Recursion (Error)
+	for cycle in analysis.cycles {
+		if cycle.len() > 1 {
+			let mut names: Vec[String] = []
+			for n in cycle {
+				names.push(n.clone())
+			}
+			names.push(cycle[0].clone())
+			let cycle_str = names.join(" -> ")
+
+			// A cycle through `WS` is not left recursion by the user but a
+			// syntactic rule inside the whitespace: it calls `WS` at its
+			// start, and `WS` calls it. That is what the message says - and it
+			// points at the rule to change, not at `WS`.
+			let mut culprit: String? = null
+			let mut through_ws = false
+			for n in cycle {
+				if n != "WS" && culprit == null {
+					culprit = n.clone()
+				}
+				if n == "WS" {
+					through_ws = true
+				}
+			}
+			match culprit {
+				name => if through_ws {
+					let upper = name.to_uppercase()
+					throw GrammarError { message: f"rule `{name}` is used by `WS` but is syntactic (lowercase): a syntactic rule skips whitespace at its start by calling `WS`, so `{cycle_str}` recurses without consuming input. Rules used for whitespace must be lexical - name it `{upper}`." }
+				}
+				null => {}
+			}
+
+			throw GrammarError { message: f"Indirect left recursion detected (unsupported): {cycle_str}" }
+		}
+	}
+
+	// 2. Warn about Unused Rules
+	if should_validate_rule_calls {
+		let mut unused: Vec[String] = []
+		for n in analysis.unused_rules {
+			unused.push(n.clone())
+		}
+		unused.sort()
+		for rule_name in unused {
+			// Ignore internal names like _* and special rule "ws" (implicit
+			// whitespace)
+			if !rule_name.starts_with("_") && rule_name != "ws" {
+				eprintln(f"warning: Unused rule: '{rule_name}'")
+			}
+		}
+
+		// 3. Shadowing / Ambiguity Errors
+		if analysis.errors.len() > 0 {
+			throw analysis.errors[0].clone()
+		}
+	}
+
+	return Validated { frames: frames, analysis: analysis, streams: streams }
+}
+
+// `RULE_ATTRS`: the attributes a rule may carry. `frame` is read by
+// `frame_check`, `stream` by `streams_check`; `doc` is forwarded to the
+// generated parser. Anything else is a mistake: nothing in the generator
+// would look at it, so accepting it silently turns a typo
+// (`#[frmae(boundary = "\n")]`) into a rule that quietly is not a frame.
+fn rule_attrs() -> Vec[String] {
+	return ["frame", "stream", "doc"]
+}
+
+fn validate_attributes(g: ref GrammarDefinition) throws {
+	for rule in g.rules {
+		check_attrs(rule.attrs, f"rule `{rule.name}`")
+	}
+	for er in g.extern_rules {
+		check_attrs(er.attrs, f"extern rule `{er.name}`")
+	}
+}
+
+fn check_attrs(attrs: ref Vec[Vec[Tok]], what: String) throws {
+	for attr in attrs {
+		let mut known = false
+		for k in rule_attrs() {
+			if attr_is(attr, k) {
+				known = true
+			}
+		}
+		if known {
+			continue
+		}
+		let name = attr_path(attr).join("::")
+		throw GrammarError { message: f"unknown attribute `{name}` on {what}; a rule takes `#[frame(…)]`, `#[stream]` and doc comments, and nothing else here reads an attribute" }
+	}
+}
+
+fn validate_rule(rule: ref Rule, all_defs: ref collections::HashSet[String]) throws {
+	for variant in rule.variants {
+		validate_pattern_sequence(variant.pattern, all_defs, rule.params)
+	}
+}
+
+fn validate_pattern_sequence(patterns: ref Vec[ModelPattern], all_defs: ref collections::HashSet[String], params: ref Vec[RuleParameter]) throws {
+	for pattern in patterns {
+		validate_pattern(pattern, all_defs, params)
+	}
+}
+
+fn validate_pattern(pattern: ref ModelPattern, all_defs: ref collections::HashSet[String], params: ref Vec[RuleParameter]) throws {
+	match pattern {
+		ModelPattern::RuleCall(_, path, _, args) => validate_rule_call(path, args, all_defs, params)
+		ModelPattern::Repeat(inner) => validate_pattern(inner, all_defs, params)
+		ModelPattern::Plus(inner) => validate_pattern(inner, all_defs, params)
+		ModelPattern::Optional(inner) => validate_pattern(inner, all_defs, params)
+		ModelPattern::Bounded(inner, _, _, _) => validate_pattern(inner, all_defs, params)
+		ModelPattern::SpanBinding(inner, _) => validate_pattern(inner, all_defs, params)
+		ModelPattern::Peek(inner, _) => validate_pattern(inner, all_defs, params)
+		ModelPattern::Count(_, inner) => validate_pattern(inner, all_defs, params)
+		ModelPattern::Fold(f) => {
+			validate_pattern(f.pattern, all_defs, params)
+			match f.sep {
+				sep => {
+					validate_pattern(sep, all_defs, params)
+					// The separator's value is dropped and `step` sees only
+					// the item, so a name bound in it would name nothing.
+					if analysis_collect_bindings([sep.clone()]).len() > 0 {
+						throw GrammarError { message: "a fold's `sep` binds no names: its value is dropped" }
+					}
+				}
+				null => {}
+			}
+		}
+		ModelPattern::Not(inner) => validate_pattern(inner, all_defs, params)
+		ModelPattern::Group(_, alts) => {
+			for a in alts {
+				validate_pattern_sequence(a.seq, all_defs, params)
+			}
+		}
+		ModelPattern::Bracketed(seq) => validate_pattern_sequence(seq, all_defs, params)
+		ModelPattern::Braced(seq) => validate_pattern_sequence(seq, all_defs, params)
+		ModelPattern::Parenthesized(seq) => validate_pattern_sequence(seq, all_defs, params)
+		ModelPattern::Recover(_, body, sync_) => {
+			validate_pattern(body, all_defs, params)
+			validate_pattern(sync_, all_defs, params)
+		}
+		ModelPattern::Until(_, q) => {
+			validate_pattern(q, all_defs, params)
+			validate_no_bindings(q)
+		}
+		ModelPattern::LexicalScope(q) => validate_pattern(q, all_defs, params)
+		ModelPattern::SpacedScope(q) => validate_pattern(q, all_defs, params)
+		else => {}
+	}
+}
+
+// Checks a rule call: a local name must be a rule, a grammar parameter or a
+// portable built-in, and each argument pattern is validated in turn.
+fn validate_rule_call(path: ref Vec[Tok], args: ref Vec[Argument], all_defs: ref collections::HashSet[String], params: ref Vec[RuleParameter]) throws {
+	// A path of more than one segment (an imported call) is assumed a valid
+	// external reference.
+	match path_ident(path) {
+		rule_name => {
+			// Is the rule name in all_defs OR in params (as a grammar
+			// parameter)?
+			let mut is_param = false
+			for p in params {
+				if p.name == rule_name {
+					is_param = true
+				}
+			}
+			let is_portable_builtin = rule_name == "separated" || rule_name == "repeated"
+			if !all_defs.contains(rule_name) && !is_param && !is_portable_builtin {
+				if rule_name == bytes_builtin() {
+					throw GrammarError { message: "`bytes(p)` exists only in a grammar that declares `input bytes;`; a text grammar's input is already text, so `text(p)` is what captures it" }
+				}
+				if rule_name == byte_builtin() {
+					throw GrammarError { message: "`byte` exists only in a grammar that declares `input bytes;`; a text grammar's input is characters, so `any` is what reads one" }
+				}
+				throw GrammarError { message: f"Undefined rule: '{rule_name}'" }
+			}
+		}
+		null => {}
+	}
+	for a in args {
+		match a.pattern() {
+			q => validate_pattern(q, all_defs, params)
+			null => {}
+		}
+	}
+}
+
+fn binding_in_until() -> GrammarError {
+	return GrammarError { message: "Bindings are not allowed inside 'until' patterns." }
+}
+
+fn validate_no_bindings(pattern: ref ModelPattern) throws {
+	match pattern {
+		ModelPattern::Lit(b, _) => if b != null {
+			throw binding_in_until()
+		}
+		ModelPattern::RuleCall(b, _, _, args) => {
+			if b != null {
+				throw binding_in_until()
+			}
+			for a in args {
+				match a.pattern() {
+					q => validate_no_bindings(q)
+					null => {}
+				}
+			}
+		}
+		ModelPattern::Group(_, alts) => {
+			for a in alts {
+				for q in a.seq {
+					validate_no_bindings(q)
+				}
+			}
+		}
+		ModelPattern::Bracketed(seq) => {
+			for q in seq {
+				validate_no_bindings(q)
+			}
+		}
+		ModelPattern::Braced(seq) => {
+			for q in seq {
+				validate_no_bindings(q)
+			}
+		}
+		ModelPattern::Parenthesized(seq) => {
+			for q in seq {
+				validate_no_bindings(q)
+			}
+		}
+		ModelPattern::Optional(inner) => validate_no_bindings(inner)
+		ModelPattern::Repeat(inner) => validate_no_bindings(inner)
+		ModelPattern::Plus(inner) => validate_no_bindings(inner)
+		ModelPattern::Bounded(inner, _, _, _) => validate_no_bindings(inner)
+		ModelPattern::Not(inner) => validate_no_bindings(inner)
+		ModelPattern::Until(_, inner) => validate_no_bindings(inner)
+		ModelPattern::Peek(inner, b) => {
+			if b != null {
+				throw binding_in_until()
+			}
+			validate_no_bindings(inner)
+		}
+		ModelPattern::SpanBinding(_, _) => {
+			throw GrammarError { message: "Span bindings (@) are not allowed inside 'until' patterns." }
+		}
+		ModelPattern::Recover(b, body, sync_) => {
+			if b != null {
+				throw binding_in_until()
+			}
+			validate_no_bindings(body)
+			validate_no_bindings(sync_)
+		}
+		// Count hides bindings, so it's safe in until
+		ModelPattern::Count(_, _) => {}
+		// The element's bindings are consumed by `step` and never escape, so a
+		// fold is safe inside `until` for the same reason `count` is.
+		ModelPattern::Fold(_) => {}
+		ModelPattern::LexicalScope(q) => validate_no_bindings(q)
+		ModelPattern::SpacedScope(q) => validate_no_bindings(q)
+		ModelPattern::Cut => {}
+		ModelPattern::Fail(_) => {}
+		ModelPattern::Guard(_, _) => {}
+	}
+}
+
+// Argument count validation
+fn validate_argument_counts(g: ref GrammarDefinition) throws {
+	let mut rule_map: collections::HashMap[String, Rule] = collections::HashMap()
+	for r in g.rules {
+		rule_map.insert(r.name.clone(), r.clone())
+	}
+	for rule in g.rules {
+		for variant in rule.variants {
+			// Recursive validation of arguments
+			validate_args_recursive(variant.pattern, rule_map)
+		}
+	}
+}
+
+// A call's arguments against the rule it calls: as many as it has
+// parameters, and a value only for a typed one.
+fn check_call_args(args: ref Vec[Argument], rule_name_str: String, target_rule: ref Rule) throws {
+	let n = target_rule.params.len()
+	if n != args.len() {
+		// Check if user likely forgot arguments
+		if args.len() == 0 && n > 0 {
+			throw GrammarError { message: f"Rule '{rule_name_str}' expects {n} argument(s). To pass arguments, use named arguments like '{rule_name_str}(arg=value)'." }
+		}
+		throw GrammarError { message: f"Rule '{rule_name_str}' expects {n} argument(s), but got {args.len()}." }
+	}
+	// A value goes to a typed parameter only: one that takes a parser is
+	// given a pattern (ADR 26 D2).
+	let mut i = 0
+	while i < n {
+		let param = target_rule.params[i]
+		match args[i] {
+			Argument::Value(_, _) => {
+				let takes_parser = match param.ty {
+					t => is_rule_type(t)
+					null => true
+				}
+				if takes_parser {
+					throw GrammarError { message: f"`{param.name}` of rule '{rule_name_str}' takes a parser, not a value" }
+				}
+			}
+			else => {}
+		}
+		i += 1
+	}
+}
+
+fn validate_args_recursive(patterns: ref Vec[ModelPattern], rule_map: ref collections::HashMap[String, Rule]) throws {
+	for pattern in patterns {
+		match pattern {
+			ModelPattern::RuleCall(_, path, _, args) => {
+				match path_ident(path) {
+					rule_name_str => match rule_map[rule_name_str] {
+						target_rule => check_call_args(args, rule_name_str, target_rule)
+						null => {}
+					}
+					null => {}
+				}
+				// Recursively check arguments (they are patterns)
+				for a in args {
+					match a.pattern() {
+						q => validate_args_recursive([q], rule_map)
+						null => {}
+					}
+				}
+			}
+			ModelPattern::Repeat(inner) => validate_args_recursive([inner.clone()], rule_map)
+			ModelPattern::Plus(inner) => validate_args_recursive([inner.clone()], rule_map)
+			ModelPattern::Optional(inner) => validate_args_recursive([inner.clone()], rule_map)
+			ModelPattern::Bounded(inner, _, _, _) => validate_args_recursive([inner.clone()], rule_map)
+			ModelPattern::SpanBinding(inner, _) => validate_args_recursive([inner.clone()], rule_map)
+			ModelPattern::Peek(inner, _) => validate_args_recursive([inner.clone()], rule_map)
+			ModelPattern::Count(_, inner) => validate_args_recursive([inner.clone()], rule_map)
+			ModelPattern::Not(inner) => validate_args_recursive([inner.clone()], rule_map)
+			ModelPattern::Group(_, alts) => {
+				for a in alts {
+					validate_args_recursive(a.seq, rule_map)
+				}
+			}
+			ModelPattern::Bracketed(seq) => validate_args_recursive(seq, rule_map)
+			ModelPattern::Braced(seq) => validate_args_recursive(seq, rule_map)
+			ModelPattern::Parenthesized(seq) => validate_args_recursive(seq, rule_map)
+			ModelPattern::Recover(_, body, sync_) => {
+				validate_args_recursive([body.clone()], rule_map)
+				validate_args_recursive([sync_.clone()], rule_map)
+			}
+			ModelPattern::Until(_, q) => validate_args_recursive([q.clone()], rule_map)
+			ModelPattern::LexicalScope(q) => validate_args_recursive([q.clone()], rule_map)
+			ModelPattern::SpacedScope(q) => validate_args_recursive([q.clone()], rule_map)
+			else => {}
+		}
+	}
+}
+
+// Does this `use` item carry a glob (`::*`) anywhere - in a path
+// (`a::b::*`) or in a group (`a::{b, c::*}`)?
+fn use_tree_has_glob(item: ref Vec[Tok]) -> bool {
+	for t in item {
+		let hit = match t {
+			Tok::Punct(p, _) => p == "*"
+			Tok::Group(_, inner) => use_tree_has_glob(inner)
+			else => false
+		}
+		if hit {
+			return true
+		}
+	}
+	return false
+}

@@ -1,0 +1,81 @@
+// The built-ins of winnow-grammar's backend: the table `BuiltIn` of
+// `WinnowBackend` in `winnow-grammar-macros/src/lib.rs`, with the struct of
+// `winnow-grammar-model/src/model/backend.rs`. The validator takes the names
+// as rules every grammar has (`validate::<WinnowBackend>`); the frame check
+// asks which of them can consume a frame's boundary.
+
+// Describes a built-in grammar rule.
+pub struct BuiltIn {
+	// The name of the built-in rule (e.g., "ident", "string").
+	pub name: String,
+	// The Rust return type of the built-in rule as a string. Backends declare
+	// whatever type their implementation actually returns (e.g., "&'a str",
+	// "char", "winnow_grammar::types::SpannedValue<u32>").
+	pub return_type: String,
+}
+
+fn builtin_entry(keep name: String, keep return_type: String) -> BuiltIn {
+	return BuiltIn { name: name, return_type: return_type }
+}
+
+// `WinnowBackend::get_builtins`: one entry per built-in, in the table's order.
+pub fn builtins() -> Vec[BuiltIn] {
+	return [
+		builtin_entry("ident", "Symbol"),
+		builtin_entry("raw_ident", "&'a str"),
+		// Takes one argument - the pattern whose text is interned.
+		builtin_entry("intern", "Symbol"),
+		// Takes one argument - the pattern whose matched input is
+		// handed back instead of its value.
+		builtin_entry("text", "&'a str"),
+		// Takes one argument, like `text`, and yields the bytes it
+		// consumed unchecked. Only in a grammar that declares
+		// `input bytes;` - the validator rejects it elsewhere.
+		builtin_entry("bytes", "&'a [u8]"),
+		// Takes one argument - the pattern whose matched text is read as
+		// a number. The type is the one the call names, `dec<u32>(..)`.
+		builtin_entry("dec", "T"),
+		builtin_entry("string", "&'a str"),
+		builtin_entry("char", "char"),
+		builtin_entry("any", "char"),
+		// One raw byte, unchecked. Only in a grammar that declares
+		// `input bytes;`, where `any` is a checked character (ADR 25 D3).
+		builtin_entry("byte", "u8"),
+		builtin_entry("alpha1", "&'a str"),
+		builtin_entry("digit", "char"),
+		builtin_entry("digit1", "&'a str"),
+		builtin_entry("hex_digit", "char"),
+		builtin_entry("hex_digit0", "&'a str"),
+		builtin_entry("hex_digit1", "&'a str"),
+		builtin_entry("oct_digit0", "&'a str"),
+		builtin_entry("oct_digit1", "&'a str"),
+		builtin_entry("binary_digit0", "&'a str"),
+		builtin_entry("binary_digit1", "&'a str"),
+		builtin_entry("multispace0", "&'a str"),
+		builtin_entry("multispace1", "&'a str"),
+		builtin_entry("space0", "&'a str"),
+		builtin_entry("space1", "&'a str"),
+		builtin_entry("line_ending", "&'a str"),
+		builtin_entry("empty", "()"),
+		// The boundary of the enclosing `#[frame]`; see
+		// `winnow_grammar_model::frame`.
+		builtin_entry("frame_end", "&'a str"),
+		builtin_entry("eof", "()"),
+		// Explicit Rust Types
+		builtin_entry("u8", "u8"),
+		builtin_entry("u16", "u16"),
+		builtin_entry("u32", "u32"),
+		builtin_entry("u64", "u64"),
+		builtin_entry("u128", "u128"),
+		builtin_entry("usize", "usize"),
+		builtin_entry("i8", "i8"),
+		builtin_entry("i16", "i16"),
+		builtin_entry("i32", "i32"),
+		builtin_entry("i64", "i64"),
+		builtin_entry("i128", "i128"),
+		builtin_entry("isize", "isize"),
+		builtin_entry("f32", "f32"),
+		builtin_entry("f64", "f64"),
+		builtin_entry("bool", "bool"),
+	]
+}

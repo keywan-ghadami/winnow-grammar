@@ -1,0 +1,1259 @@
+// Frames: rules a parser can resynchronize on, and what that asks of the
+// rest of the grammar: `winnow-grammar-model/src/frame.rs`. The decision
+// record is `docs/adr/adr24-frames-and-bounded-formats.md`.
+//
+// A rule marked `#[frame]` claims that an occurrence of it can be found from
+// an arbitrary offset in the input by scanning to the next **boundary** - the
+// literal it ends in, or the one given as `#[frame(boundary = "\n")]` - with
+// no parse state from earlier in the input. That is what lets a large input
+// be cut blindly into pieces, each piece repair its own start to the next
+// boundary, and every frame end up in exactly one piece.
+//
+// The claim is only true if the boundary cannot occur *inside* a frame. That
+// is not taken on trust: every rule reachable from the frame rule is walked,
+// and each thing that consumes input is one of two cases.
+//
+// * **Safe** - a literal that does not contain the boundary; a built-in whose
+//   alphabet cannot include it (`digit1`, `ident`, …); something that does not
+//   consume at all (`peek`, `not`, `eof`); an `until(…)` whose terminator
+//   **covers** the boundary, so that its scan stops at or before every
+//   occurrence of it - `until(";" | frame_end)`, where `frame_end` *is* the
+//   boundary of the frame the rule is reached from, written once in the
+//   attribute and referenced rather than copied; or the literal itself.
+// * **Rejected** - a compile error naming the rule and the pattern: a literal
+//   that contains the boundary (`"\n"` inside a quoted-string rule: the
+//   CSV-with-quoted-newlines case); a built-in whose alphabet includes it
+//   (`any`, `multispace0`); the implicit whitespace of a syntactic (lowercase)
+//   rule; an `until(…)` whose terminator does not cover the boundary - the
+//   message says what to add; and `recover(…)`, whose skip and
+//   synchronization token cannot both be kept off the boundary.
+//
+// Nothing here changes what a pattern means. `until(";")` consumes up to the
+// next `;` everywhere; inside a frame that is a mistake, and the checker says
+// so and says what to write instead. The generated parser for a rule is the
+// same whether or not a frame reaches it.
+//
+// `#[frame(…, unchecked)]` skips the walk: the grammar's author asserts the
+// invariant, as with `unsafe`. It exists for the formats the check cannot
+// see through yet (see the ADR's open flank), and it is greppable.
+//
+// `par_fold(rule, init, step, merge)` is the second half: it requires `rule`
+// to be a frame and supplies the merge, so the pieces can be folded
+// independently and combined. This file also checks that use.
+
+use std::collections
+
+// The `#[frame]` attribute as written on a rule.
+pub struct FrameAttr {
+	// `boundary = "\n"`; `null` for a bare `#[frame]`, inferred from the
+	// trailing literal.
+	pub boundary: String?,
+	// `unchecked`: the walk over the frame's rules is skipped.
+	pub unchecked: bool,
+}
+
+// `ATTR_HELP`
+fn attr_help() -> String {
+	return "`#[frame]` (boundary inferred from the trailing literal) or `#[frame(boundary = \"\\n\")]`, optionally with `unchecked`"
+}
+
+// --- An attribute as `syn` reads it ---------------------------------------
+
+// The segments of an attribute's path: `#[a::b(…)]` is `a`, `b`.
+pub fn attr_path(attr: ref Vec[Tok]) -> Vec[String] {
+	let mut out: Vec[String] = []
+	let inner = attr_inner(attr)
+	let mut i = 0
+	if i + 1 < inner.len() && is_punct_tok(inner[i], ":") && is_punct_tok(inner[i + 1], ":") {
+		i += 2
+	}
+	while i < inner.len() {
+		match inner[i] {
+			Tok::Ident(s) => out.push(s.clone())
+			else => break
+		}
+		i += 1
+		if i + 1 < inner.len() && is_punct_tok(inner[i], ":") && is_punct_tok(inner[i + 1], ":") {
+			i += 2
+			continue
+		}
+		break
+	}
+	return out
+}
+
+// What follows an attribute's path: nothing, a group, or `= value`.
+pub fn attr_after_path(attr: ref Vec[Tok]) -> Vec[Tok] {
+	let inner = attr_inner(attr)
+	let mut i = 0
+	if i + 1 < inner.len() && is_punct_tok(inner[i], ":") && is_punct_tok(inner[i + 1], ":") {
+		i += 2
+	}
+	while i < inner.len() {
+		match inner[i] {
+			Tok::Ident(_) => {}
+			else => break
+		}
+		i += 1
+		if i + 1 < inner.len() && is_punct_tok(inner[i], ":") && is_punct_tok(inner[i + 1], ":") {
+			i += 2
+			continue
+		}
+		break
+	}
+	let mut out: Vec[Tok] = []
+	while i < inner.len() {
+		out.push(inner[i].clone())
+		i += 1
+	}
+	return out
+}
+
+// The tokens inside an attribute's brackets.
+fn attr_inner(attr: ref Vec[Tok]) -> Vec[Tok] {
+	for t in attr {
+		match t {
+			Tok::Group(d, inner) => if d == "[" {
+				return inner.clone()
+			}
+			else => {}
+		}
+	}
+	return []
+}
+
+// `attr.path().is_ident(name)`
+pub fn attr_is(attr: ref Vec[Tok], name: String) -> bool {
+	let inner = attr_inner(attr)
+	if inner.len() > 0 && is_punct_tok(inner[0], ":") {
+		return false
+	}
+	let path = attr_path(attr)
+	return path.len() == 1 && path[0] == name
+}
+
+// Reads `#[frame]` and `#[frame(boundary = "…", unchecked)]` off a rule.
+//
+// The keyed form is the one that stays extensible: a frame definition will
+// need more than a boundary for the formats named in the ADR's open flank (a
+// quote character to respect, a pattern a frame must start with, a scanner
+// of the author's own), and each of those is another key. The positional
+// forms `#[frame = "\n"]` / `#[frame("\n")]` are rejected with a pointer to
+// the keyed one, so that no second positional meaning has to be invented
+// later.
+pub fn frame_attr(rule: ref Rule) -> FrameAttr? throws {
+	let mut found: FrameAttr? = null
+	for attr in rule.attrs {
+		if !attr_is(attr, "frame") {
+			continue
+		}
+		let mut boundary: String? = null
+		let mut unchecked = false
+		let rest = attr_after_path(attr)
+		if rest.len() > 0 {
+			match rest[0] {
+				Tok::Group(_, inner) => {
+					let mut parsed = FrameAttr { boundary: null, unchecked: false }
+					// A positional literal (`#[frame("\n")]`) fails here too.
+					frame_nested_meta(inner.clone(), parsed) catch {
+						throw GrammarError { message: f"{error.message()}; write {attr_help()}" }
+					}
+					boundary = parsed.boundary
+					unchecked = parsed.unchecked
+				}
+				else => {
+					throw GrammarError { message: f"`#[frame = …]` is not a form; write {attr_help()}" }
+				}
+			}
+		}
+		if found != null {
+			throw GrammarError { message: "`#[frame]` given twice" }
+		}
+		found = FrameAttr { boundary: boundary, unchecked: unchecked }
+	}
+	return found
+}
+
+// `attr.parse_nested_meta(…)` with the frame's keys: `boundary = "…"` and
+// `unchecked`, separated by commas.
+fn frame_nested_meta(keep inner: Vec[Tok], mut out: FrameAttr) throws {
+	let mut s = stream(inner)
+	if s.is_empty() {
+		return
+	}
+	while true {
+		let path = parse_meta_path(s)
+		if path.len() == 1 && path[0] == "boundary" {
+			if out.boundary != null {
+				throw GrammarError { message: "`boundary` given twice" }
+			}
+			s.punct("=")
+			let lit = s.lit()
+			out.boundary = boundary_literal(lit)
+		} else if path.len() == 1 && path[0] == "unchecked" {
+			out.unchecked = true
+		} else {
+			throw GrammarError { message: "unknown key in `#[frame(…)]`; the keys are `boundary = \"…\"` and `unchecked`" }
+		}
+		if s.is_empty() {
+			return
+		}
+		s.punct(",")
+		if s.is_empty() {
+			return
+		}
+	}
+}
+
+// `syn`'s `parse_meta_path`: `::`? and identifiers (keywords too) joined by
+// `::`; the segments, with `""` first for a leading `::`.
+fn parse_meta_path(mut s: Stream) -> Vec[String] throws {
+	let mut out: Vec[String] = []
+	if s.peek_punct("::") {
+		s.pos += 2
+		out.push("")
+	}
+	let first = match s.nth(0) {
+		t => t
+		null => {
+			throw s.error("expected nested attribute")
+		}
+	}
+	match first {
+		Tok::Ident(_) => out.push(s.ident_any())
+		else => {
+			if s.peek_lit() {
+				throw s.error("unexpected literal in nested attribute, expected ident")
+			}
+			throw s.error("unexpected token in nested attribute, expected ident")
+		}
+	}
+	while s.peek_punct("::") {
+		s.pos += 2
+		out.push(s.ident_any())
+	}
+	return out
+}
+
+fn boundary_literal(lit: ref Tok) -> String throws {
+	match lit_str_value(lit) {
+		s => if s.bytes.len() > 0 {
+			return s
+		}
+		null => {}
+	}
+	match lit_char_value(lit) {
+		c => return c
+		null => {}
+	}
+	throw GrammarError { message: "the frame boundary is a non-empty string or char literal: `boundary = \"\\n\"`" }
+}
+
+// What the frame check establishes, for the code generator.
+pub struct Frames {
+	// Frame rule → its boundary.
+	pub frames: collections::HashMap[String, String],
+	// Every rule reachable from a frame rule, the frame rule included → the
+	// boundary that `frame_end` stands for in it. Only a rule that writes
+	// `frame_end` needs this, and such a rule is part of one frame's format:
+	// reached from two frames with different boundaries it is an error.
+	pub bounded: collections::HashMap[String, String],
+	// Rules whose body is a `par_fold` → the frame rule it folds over.
+	pub par_folds: collections::HashMap[String, String],
+}
+
+pub fn frames_new() -> Frames {
+	return Frames { frames: collections::HashMap(), bounded: collections::HashMap(), par_folds: collections::HashMap() }
+}
+
+impl Frames {
+	// What `frame_end` stands for in `rule`, if a frame reaches it.
+	pub fn boundary_for(ref self, rule: String) -> String? {
+		return self.bounded[rule]?.clone()
+	}
+
+	// The frame rules in the order of their names (the crate keeps them in
+	// a `BTreeMap`).
+	pub fn frame_names(ref self) -> Vec[String] {
+		return sorted_keys(self.frames)
+	}
+
+	// The `par_fold` rules in the order of their names.
+	pub fn par_fold_names(ref self) -> Vec[String] {
+		return sorted_keys(self.par_folds)
+	}
+}
+
+pub fn sorted_keys(m: ref collections::HashMap[String, String]) -> Vec[String] {
+	let mut out: Vec[String] = []
+	for (k, _) in m {
+		out.push(k.clone())
+	}
+	out.sort()
+	return out
+}
+
+// `FRAME_END`: the built-in that names the boundary of the enclosing frame.
+// As a parser it matches that boundary; as an alternative of an `until`
+// terminator it makes the coverage hold by construction.
+pub fn frame_end_name() -> String {
+	return "frame_end"
+}
+
+// `frame::check`: the frame check over the whole grammar. `builtins` are the
+// names the backend provides; anything not a user rule and not a built-in is
+// left to the ordinary "undefined rule" validation.
+pub fn frame_check(g: ref GrammarDefinition, builtins: ref collections::HashSet[String]) -> Frames throws {
+	let mut out = frames_new()
+	let mut user_rules: collections::HashSet[String] = collections::HashSet()
+	for r in g.rules {
+		user_rules.insert(r.name.clone())
+	}
+	// Rules that match nothing but literals: a terminator may be one of them,
+	// and then it is the literals it matches - see `literal_rules`.
+	let lits = literal_rules(g)
+	let has_user_ws = user_rules.contains("WS")
+
+	// 1. Frame rules and their boundaries.
+	let mut unchecked: collections::HashSet[String] = collections::HashSet()
+	for rule in g.rules {
+		let attr = match frame_attr(rule) {
+			a => a
+			null => continue
+		}
+		let boundary = match attr.boundary {
+			b => b.clone()
+			null => infer_boundary(rule)
+		}
+		if attr.unchecked {
+			unchecked.insert(rule.name.clone())
+		} else {
+			check_terminators(rule, boundary, user_rules, lits)
+		}
+		out.frames.insert(rule.name.clone(), boundary)
+	}
+
+	// 2. Reachability, the meaning of `frame_end`, and the per-rule check. A
+	//    rule reached from two frames is checked against each boundary;
+	//    nothing about the rule changes, so only a rule that *writes*
+	//    `frame_end` has a boundary to disagree about.
+	for frame_name in out.frame_names() {
+		let boundary = out.frames[frame_name]?.clone() ?? ""
+		// Two walks over the same edges. `reachable` follows every call, so
+		// that `frame_end` resolves wherever it is written - `peek(frame_end)`
+		// names the boundary as much as consuming it does. `consuming` skips
+		// what only lookahead reaches, because a rule under `peek(…)`/`not(…)`
+		// consumes nothing and so cannot run through the boundary; checking
+		// it would reject a grammar that is sound. `check_pattern` already
+		// treats lookahead written *inside* a rule that way; this makes the
+		// walk agree for a rule reached *through* it.
+		let reachable = frame_walk(g, frame_name, user_rules, has_user_ws, false)
+		let consuming = frame_walk(g, frame_name, user_rules, has_user_ws, true)
+		for name in reachable {
+			let rule = find_rule(g, name) ?? g.rules[0].clone()
+			match out.bounded[name] {
+				other => if other != boundary && uses_frame_end(rule, user_rules) {
+					throw GrammarError { message: f"rule `{name}` writes `frame_end` but is reached from two frames with different boundaries ({debug_str(other)} via one, {debug_str(boundary)} via `{frame_name}`); a rule that names its frame's boundary is part of one frame's format" }
+				}
+				null => out.bounded.insert(name.clone(), boundary.clone())
+			}
+			if unchecked.contains(frame_name) || !contains_name(consuming, name) {
+				continue
+			}
+			let cx = FrameCx {
+				frame: frame_name.clone(),
+				boundary: boundary.clone(),
+				user_rules: user_rules.clone(),
+				literal_rules: lits.clone(),
+				builtins: builtins.clone(),
+				has_user_ws: has_user_ws,
+			}
+			check_rule(rule, name == frame_name, cx)
+		}
+	}
+
+	// 3. `frame_end` outside every frame has nothing to stand for.
+	for rule in g.rules {
+		if !out.bounded.contains_key(rule.name) && uses_frame_end(rule, user_rules) {
+			throw GrammarError { message: f"rule `{rule.name}` writes `frame_end`, but no `#[frame]` rule reaches it, so there is no boundary for it to stand for" }
+		}
+	}
+
+	// 4. `par_fold` uses.
+	for rule in g.rules {
+		check_par_fold(rule, out.frames, out.par_folds)
+	}
+	return out
+}
+
+pub fn find_rule(g: ref GrammarDefinition, name: String) -> Rule? {
+	for r in g.rules {
+		if r.name == name {
+			return r.clone()
+		}
+	}
+	return null
+}
+
+fn contains_name(names: ref Vec[String], name: String) -> bool {
+	for n in names {
+		if n == name {
+			return true
+		}
+	}
+	return false
+}
+
+// Does the rule write `frame_end` anywhere (the built-in, not a rule of the
+// grammar's own under that name)?
+fn uses_frame_end(rule: ref Rule, user_rules: ref collections::HashSet[String]) -> bool {
+	if user_rules.contains(frame_end_name()) {
+		return false
+	}
+	for v in rule.variants {
+		for p in v.pattern {
+			if writes_frame_end(p) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+fn writes_frame_end(p: ref ModelPattern) -> bool {
+	return match p {
+		ModelPattern::RuleCall(_, path, _, args) => {
+			if (path_last(path) ?? "") == frame_end_name() {
+				return true
+			}
+			for a in args {
+				match a.pattern() {
+					q => if writes_frame_end(q) {
+						return true
+					}
+					null => {}
+				}
+			}
+			false
+		}
+		ModelPattern::Group(_, alts) => {
+			for a in alts {
+				for q in a.seq {
+					if writes_frame_end(q) {
+						return true
+					}
+				}
+			}
+			false
+		}
+		ModelPattern::Bracketed(inner) => any_writes_frame_end(inner)
+		ModelPattern::Braced(inner) => any_writes_frame_end(inner)
+		ModelPattern::Parenthesized(inner) => any_writes_frame_end(inner)
+		ModelPattern::Optional(inner) => writes_frame_end(inner)
+		ModelPattern::Repeat(inner) => writes_frame_end(inner)
+		ModelPattern::Plus(inner) => writes_frame_end(inner)
+		ModelPattern::SpanBinding(inner, _) => writes_frame_end(inner)
+		ModelPattern::Peek(inner, _) => writes_frame_end(inner)
+		ModelPattern::Not(inner) => writes_frame_end(inner)
+		ModelPattern::LexicalScope(inner) => writes_frame_end(inner)
+		ModelPattern::SpacedScope(inner) => writes_frame_end(inner)
+		ModelPattern::Until(_, q) => writes_frame_end(q)
+		ModelPattern::Count(_, q) => writes_frame_end(q)
+		ModelPattern::Bounded(q, _, _, _) => writes_frame_end(q)
+		ModelPattern::Fold(f) => {
+			if writes_frame_end(f.pattern) {
+				return true
+			}
+			match f.sep {
+				sep => writes_frame_end(sep)
+				null => false
+			}
+		}
+		ModelPattern::Recover(_, body, sync_) => writes_frame_end(body) || writes_frame_end(sync_)
+		else => false
+	}
+}
+
+fn any_writes_frame_end(ps: ref Vec[ModelPattern]) -> bool {
+	for q in ps {
+		if writes_frame_end(q) {
+			return true
+		}
+	}
+	return false
+}
+
+// -----------------------------------------------------------------------------
+// Boundary inference and the terminator position
+// -----------------------------------------------------------------------------
+
+// A bare `#[frame]`: the boundary is the literal every variant ends in.
+fn infer_boundary(rule: ref Rule) -> String throws {
+	let mut found: String? = null
+	for v in rule.variants {
+		let last: String? = if v.pattern.len() > 0 { literal_text(v.pattern[v.pattern.len() - 1]) } else { null }
+		let agrees = match last {
+			b => match found {
+				f => b == f
+				null => {
+					found = b.clone()
+					true
+				}
+			}
+			null => false
+		}
+		if !agrees {
+			throw GrammarError { message: f"cannot infer the boundary of frame `{rule.name}`: every alternative must end in the same string literal; otherwise say which it is: `#[frame(boundary = \"\\n\")]`" }
+		}
+	}
+	return match found {
+		f => f
+		null => {
+			throw GrammarError { message: f"frame `{rule.name}` has no alternatives to infer a boundary from" }
+		}
+	}
+}
+
+// The last element of every alternative of a frame rule must *be* the
+// boundary: the literal, `line_ending` for a newline boundary, `eof`, or a
+// group of those. That is what makes every frame end exactly at a boundary,
+// so that the piece that finds a frame's end is the one that owns it.
+fn check_terminators(rule: ref Rule, boundary: String, user_rules: ref collections::HashSet[String], lits: ref collections::HashMap[String, Vec[String]]) throws {
+	for v in rule.variants {
+		if v.pattern.len() == 0 {
+			throw GrammarError { message: f"frame `{rule.name}` has an empty alternative; a frame must end in its boundary" }
+		}
+		if !is_terminator(v.pattern[v.pattern.len() - 1], boundary, user_rules, lits) {
+			throw GrammarError { message: f"frame `{rule.name}` must end in its boundary {debug_str(boundary)} (the literal, `line_ending`, `eof`, or a group of those); this alternative ends in something else" }
+		}
+	}
+}
+
+fn is_terminator(p: ref ModelPattern, boundary: String, user_rules: ref collections::HashSet[String], lits: ref collections::HashMap[String, Vec[String]]) -> bool {
+	return match p {
+		ModelPattern::Lit(_, _) => match literal_text(p) {
+			t => t == boundary
+			null => false
+		}
+		ModelPattern::RuleCall(_, path, generics, args) => {
+			if generics.len() > 0 || args.len() > 0 {
+				return false
+			}
+			let name = match path_last(path) {
+				n => n.clone()
+				null => {
+					return false
+				}
+			}
+			// A rule that is the boundary literal ends the frame as the
+			// literal does.
+			if user_rules.contains(name) {
+				return match lits[name] {
+					ls => {
+						for l in ls {
+							if l != boundary {
+								return false
+							}
+						}
+						true
+					}
+					null => false
+				}
+			}
+			if name == "eof" || name == frame_end_name() {
+				return true
+			}
+			if name == "line_ending" {
+				return boundary == "\n" || boundary == "\r\n"
+			}
+			false
+		}
+		ModelPattern::Group(_, alts) => {
+			for a in alts {
+				if a.seq.len() != 1 || !is_terminator(a.seq[0], boundary, user_rules, lits) {
+					return false
+				}
+			}
+			true
+		}
+		else => false
+	}
+}
+
+fn literal_text(p: ref ModelPattern) -> String? {
+	return match p {
+		ModelPattern::Lit(_, lit) => {
+			match lit_str_value(lit) {
+				s => return s
+				null => {}
+			}
+			lit_char_value(lit)
+		}
+		else => null
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Terminator coverage: does `until(t)` stop at the boundary?
+// -----------------------------------------------------------------------------
+
+// The alternatives of a terminator, as far as they are fixed: `";"`,
+// `line_ending`, `eof`, or a group of such. `null` if any alternative is
+// something else (a rule call, a repetition) - its stopping points are not
+// known here.
+fn terminator_alternatives(p: ref ModelPattern, user_rules: ref collections::HashSet[String], lits: ref collections::HashMap[String, Vec[String]]) -> Vec[TermAlt]? {
+	return match p {
+		ModelPattern::Lit(_, _) => match literal_text(p) {
+			t => [TermAlt::Lit(t)]
+			null => null
+		}
+		ModelPattern::RuleCall(_, path, generics, args) => {
+			if generics.len() > 0 || args.len() > 0 {
+				return null
+			}
+			let name = match path_last(path) {
+				n => n.clone()
+				null => {
+					return null
+				}
+			}
+			if user_rules.contains(name) {
+				// A rule of one's own is its literals, when it has any.
+				return match lits[name] {
+					ls => {
+						let mut out: Vec[TermAlt] = []
+						for l in ls {
+							out.push(TermAlt::Lit(l.clone()))
+						}
+						out
+					}
+					null => null
+				}
+			}
+			if name == "line_ending" {
+				return [TermAlt::LineEnding]
+			}
+			if name == "eof" {
+				return [TermAlt::Eof]
+			}
+			if name == frame_end_name() {
+				return [TermAlt::FrameEnd]
+			}
+			null
+		}
+		ModelPattern::Group(_, alts) => {
+			let mut out: Vec[TermAlt] = []
+			for a in alts {
+				if a.seq.len() != 1 {
+					return null
+				}
+				match terminator_alternatives(a.seq[0], user_rules, lits) {
+					ts => {
+						for t in ts {
+							out.push(t.clone())
+						}
+					}
+					null => {
+						return null
+					}
+				}
+			}
+			out
+		}
+		else => null
+	}
+}
+
+enum TermAlt {
+	Lit(String),
+	LineEnding,
+	Eof,
+	// `frame_end`: the boundary itself, by reference.
+	FrameEnd,
+}
+
+// Does a scan for these alternatives stop at or before every occurrence of
+// the boundary? Yes if one of them is `frame_end`, is the boundary or a
+// prefix of it, or is `line_ending` for a newline boundary. `eof` on its own
+// stops nowhere.
+fn covers(alts: ref Vec[TermAlt], boundary: String) -> bool {
+	for a in alts {
+		let hit = match a {
+			TermAlt::FrameEnd => true
+			TermAlt::Lit(l) => boundary.starts_with(l)
+			TermAlt::LineEnding => boundary == "\n" || boundary == "\r\n"
+			TermAlt::Eof => false
+		}
+		if hit {
+			return true
+		}
+	}
+	return false
+}
+
+// -----------------------------------------------------------------------------
+// The per-rule check
+// -----------------------------------------------------------------------------
+
+struct FrameCx {
+	frame: String,
+	boundary: String,
+	user_rules: collections::HashSet[String],
+	literal_rules: collections::HashMap[String, Vec[String]],
+	builtins: collections::HashSet[String],
+	has_user_ws: bool,
+}
+
+impl FrameCx {
+	fn err(ref self, what: String) -> GrammarError {
+		return GrammarError { message: f"{what} can consume the boundary {debug_str(self.boundary)} of frame `{self.frame}`; cutting the input at the next boundary would then land inside a frame" }
+	}
+
+	// Would a literal of this text overlap the boundary? For a one-character
+	// boundary that is containment. For a longer one, any shared character
+	// is treated as overlap - a literal ending in the boundary's first half
+	// could complete it together with what follows.
+	fn literal_overlaps(ref self, text: String) -> bool {
+		if scalar_count(self.boundary) == 1 {
+			return text.contains(self.boundary)
+		}
+		for c in text.scalars {
+			for b in self.boundary.scalars {
+				if b == c {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	fn builtin_overlaps(ref self, name: String) -> bool {
+		for c in self.boundary.scalars {
+			if builtin_may_consume(name, c) {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+fn scalar_count(text: String) -> i64 {
+	let mut n = 0
+	for _ in text.scalars {
+		n += 1
+	}
+	return n
+}
+
+fn check_rule(rule: ref Rule, is_frame: bool, cx: ref FrameCx) throws {
+	for v in rule.variants {
+		let mut interior: Vec[ModelPattern] = []
+		let n = if is_frame { v.pattern.len() - 1 } else { v.pattern.len() }
+		let mut i = 0
+		while i < n {
+			// The trailing element of a frame is the boundary itself
+			// (checked above).
+			interior.push(v.pattern[i].clone())
+			i += 1
+		}
+		check_sequence(interior, rule.is_lexical, rule, cx)
+	}
+}
+
+fn check_sequence(seq: ref Vec[ModelPattern], lexical: bool, rule: ref Rule, cx: ref FrameCx) throws {
+	// A syntactic rule skips whitespace before every element, the first
+	// included, so one element is enough to be exposed.
+	if !lexical && !cx.has_user_ws && seq.len() > 0 && cx.builtin_overlaps("multispace0") {
+		throw GrammarError { message: f"rule `{rule.name}` is syntactic (lowercase), so the implicit whitespace before its elements can consume the boundary {debug_str(cx.boundary)} of frame `{cx.frame}`; make the rule lexical (uppercase, or wrap the sequence in `lex(…)`), or define `WS` so it cannot" }
+	}
+	for p in seq {
+		check_pattern(p, lexical, rule, cx)
+	}
+}
+
+fn check_pattern(p: ref ModelPattern, lexical: bool, rule: ref Rule, cx: ref FrameCx) throws {
+	match p {
+		ModelPattern::Cut => {}
+		ModelPattern::Fail(_) => {}
+		ModelPattern::Guard(_, _) => {}
+		// Lookahead consumes nothing.
+		ModelPattern::Peek(_, _) => {}
+		ModelPattern::Not(_) => {}
+		ModelPattern::Lit(_, _) => match literal_text(p) {
+			text => if cx.literal_overlaps(text) {
+				throw cx.err(f"the literal {debug_str(text)} in rule `{rule.name}`")
+			}
+			null => {}
+		}
+		ModelPattern::RuleCall(_, path, _, args) => check_call(path, args, lexical, rule, cx)
+		// `until` consumes anything up to its terminator. Inside a frame the
+		// terminator has to cover the boundary, so that the scan stops at or
+		// before it; the terminator itself is not consumed, so its text is
+		// not the concern here.
+		ModelPattern::Until(_, q) => check_until(q, rule, cx)
+		// The skip would have to stop at the boundary and the synchronization
+		// token would have to consume it, or neither; there is no
+		// `recover(…)` that is sound under a frame. The same recovery is a
+		// frame-local alternative: `(item | until("\n")) "\n"`.
+		ModelPattern::Recover(_, _, _) => throw recover_under_frame(rule, cx)
+		ModelPattern::Group(_, alts) => {
+			for a in alts {
+				check_sequence(a.seq, lexical, rule, cx)
+			}
+		}
+		ModelPattern::Bracketed(inner) => check_delimited("[]", inner, lexical, rule, cx)
+		ModelPattern::Braced(inner) => check_delimited("{}", inner, lexical, rule, cx)
+		ModelPattern::Parenthesized(inner) => check_delimited("()", inner, lexical, rule, cx)
+		ModelPattern::Optional(inner) => check_pattern(inner, lexical, rule, cx)
+		ModelPattern::SpanBinding(inner, _) => check_pattern(inner, lexical, rule, cx)
+		// A repetition in a syntactic context skips whitespace before each
+		// element, which is the same concern as a sequence of two.
+		ModelPattern::Repeat(inner) => check_sequence([inner.clone(), inner.clone()], lexical, rule, cx)
+		ModelPattern::Plus(inner) => check_sequence([inner.clone(), inner.clone()], lexical, rule, cx)
+		ModelPattern::Bounded(q, _, _, _) => check_sequence([q.clone(), q.clone()], lexical, rule, cx)
+		ModelPattern::Count(_, q) => check_sequence([q.clone(), q.clone()], lexical, rule, cx)
+		// Two items in a row, with the separator between them when there is
+		// one.
+		ModelPattern::Fold(f) => {
+			let mut seq: Vec[ModelPattern] = [f.pattern.clone()]
+			match f.sep {
+				sep => seq.push(sep.clone())
+				null => {}
+			}
+			seq.push(f.pattern.clone())
+			check_sequence(seq, lexical, rule, cx)
+		}
+		ModelPattern::LexicalScope(inner) => check_pattern(inner, true, rule, cx)
+		ModelPattern::SpacedScope(inner) => check_pattern(inner, false, rule, cx)
+	}
+}
+
+fn check_delimited(delims: String, inner: ref Vec[ModelPattern], lexical: bool, rule: ref Rule, cx: ref FrameCx) throws {
+	if cx.literal_overlaps(delims) {
+		throw cx.err(f"the delimiters `{delims}` in rule `{rule.name}`")
+	}
+	check_sequence(inner, lexical, rule, cx)
+}
+
+// A rule call under a frame: its argument patterns are checked, and a
+// built-in that can consume the boundary (or `frame_end` itself) is an
+// error. A user rule is checked as a rule of its own.
+fn check_call(path: ref Vec[Tok], args: ref Vec[Argument], lexical: bool, rule: ref Rule, cx: ref FrameCx) throws {
+	let name = path_last(path) ?? ""
+	for a in args {
+		match a.pattern() {
+			q => check_pattern(q, lexical, rule, cx)
+			null => {}
+		}
+	}
+	if cx.user_rules.contains(name) {
+		// Reached; checked as a rule of its own.
+		return
+	}
+	if name == frame_end_name() {
+		throw cx.err(f"`frame_end` inside rule `{rule.name}` - it is the boundary itself, and")
+	}
+	if cx.builtins.contains(name) && cx.builtin_overlaps(name) {
+		throw cx.err(f"the built-in `{name}` in rule `{rule.name}`")
+	}
+}
+
+// `until(…)` under a frame: its terminator must cover the boundary.
+fn check_until(q: ref ModelPattern, rule: ref Rule, cx: ref FrameCx) throws {
+	let covered = match terminator_alternatives(q, cx.user_rules, cx.literal_rules) {
+		alts => covers(alts, cx.boundary)
+		null => false
+	}
+	if !covered {
+		throw GrammarError { message: f"`until(…)` in rule `{rule.name}` can run through the boundary {debug_str(cx.boundary)} of frame `{cx.frame}`; add the boundary as an alternative of the terminator so the scan stops there: `until(… | frame_end)`" }
+	}
+}
+
+// The error for `recover(…)` under a frame, which is never sound there.
+fn recover_under_frame(rule: ref Rule, cx: ref FrameCx) -> GrammarError {
+	return GrammarError { message: f"`recover(…)` in rule `{rule.name}` skips input up to a synchronization token that is then consumed; under the boundary {debug_str(cx.boundary)} of frame `{cx.frame}` that skip cannot be kept inside the frame. Recover per frame instead, with an alternative that takes the rest of the frame: `(… | until(frame_end)) frame_end`" }
+}
+
+// Can the built-in ever consume this character? Conservative: an unknown
+// built-in is assumed to consume anything.
+fn builtin_may_consume(name: String, c: scalar) -> bool {
+	if name == "eof" || name == "empty" {
+		return false
+	}
+	if name == "digit" || name == "digit1" {
+		return is_ascii_digit(c)
+	}
+	if name == "hex_digit" || name == "hex_digit0" || name == "hex_digit1" {
+		return is_ascii_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+	}
+	if name == "oct_digit0" || name == "oct_digit1" {
+		return c >= '0' && c <= '7'
+	}
+	if name == "binary_digit0" || name == "binary_digit1" {
+		return c == '0' || c == '1'
+	}
+	if name == "alpha1" {
+		return is_alphabetic(c)
+	}
+	if name == "ident" || name == "raw_ident" {
+		return is_alphabetic(c) || is_numeric(c) || c == '_'
+	}
+	for n in ["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"] {
+		if name == n {
+			return is_ascii_digit(c) || c == '-' || c == '+' || c == '_'
+		}
+	}
+	if name == "f32" || name == "f64" {
+		return is_ascii_alpha(c) || is_ascii_digit(c) || c == '-' || c == '+' || c == '.' || c == '_'
+	}
+	if name == "bool" {
+		return is_ascii_alpha(c)
+	}
+	if name == "space0" || name == "space1" {
+		return c == ' ' || c == '\t'
+	}
+	if name == "multispace0" || name == "multispace1" {
+		return is_whitespace(c)
+	}
+	if name == "line_ending" {
+		return c == '\n' || c == '\r'
+	}
+	// `intern(p)`, `text(p)` and `dec[T](p)` consume exactly what `p`
+	// consumes and nothing besides: each is a map over its argument, and the
+	// argument is checked on its own in the `RuleCall` arm above. `text` is a
+	// `.take()` over the run its argument makes and `dec` a `try_map` over the
+	// same; neither can reach a byte the argument did not. Judging them
+	// opaque rejects the grammar the frame check exists for -
+	// `whole:dec<i32>(digit{1,2})` in a line-framed record, whose `digit`
+	// cannot match a newline in the first place. `bytes(p)` likewise (ADR 25).
+	if name == "intern" || name == "text" || name == "bytes" || name == "dec" {
+		return false
+	}
+	// `string`, `char`, `any`, and anything not listed.
+	return true
+}
+
+fn is_ascii_digit(c: scalar) -> bool {
+	return c >= '0' && c <= '9'
+}
+
+fn is_ascii_alpha(c: scalar) -> bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// `char::is_whitespace`: Unicode's White_Space.
+pub fn is_whitespace(c: scalar) -> bool {
+	let v = c as i64
+	if v == 0x20 || (v >= 0x09 && v <= 0x0D) {
+		return true
+	}
+	if v < 0x80 {
+		return false
+	}
+	return v == 0x85 || v == 0xA0 || v == 0x1680 || (v >= 0x2000 && v <= 0x200A) || v == 0x2028 || v == 0x2029 || v == 0x202F || v == 0x205F || v == 0x3000
+}
+
+// `char::is_alphabetic`, exact on ASCII; beyond it, a letter is taken to be
+// any character that is no space, no control and no punctuation of the
+// general blocks (U+2000-U+2BFF), which is what the boundaries of a frame
+// written outside ASCII need.
+pub fn is_alphabetic(c: scalar) -> bool {
+	let v = c as i64
+	if v < 0x80 {
+		return is_ascii_alpha(c)
+	}
+	if v < 0xA0 || is_whitespace(c) {
+		return false
+	}
+	return !(v >= 0x2000 && v <= 0x2BFF) && v != 0xD7 && v != 0xF7 && !(v >= 0xA1 && v <= 0xBF)
+}
+
+// `char::is_numeric`, exact on ASCII.
+pub fn is_numeric(c: scalar) -> bool {
+	let v = c as i64
+	if v < 0x80 {
+		return is_ascii_digit(c)
+	}
+	return v == 0xB2 || v == 0xB3 || v == 0xB9 || (v >= 0xBC && v <= 0xBE)
+}
+
+// -----------------------------------------------------------------------------
+// Reachability
+// -----------------------------------------------------------------------------
+
+// Every rule of the grammar that one of `roots` reaches through calls, the
+// roots included, and the grammar's own `WS` where a syntactic rule among
+// them skips with it. Lookahead counts: what `peek(X)` runs is reached as
+// much as what is consumed.
+pub fn reached_rules(g: ref GrammarDefinition, roots: ref Vec[String]) -> collections::HashSet[String] {
+	let mut user_rules: collections::HashSet[String] = collections::HashSet()
+	for r in g.rules {
+		user_rules.insert(r.name.clone())
+	}
+	let has_user_ws = user_rules.contains("WS")
+	let mut reached: collections::HashSet[String] = collections::HashSet()
+	for root in roots {
+		if !reached.contains(root) {
+			for n in frame_walk(g, root, user_rules, has_user_ws, false) {
+				reached.insert(n.clone())
+			}
+		}
+	}
+	return reached
+}
+
+// `walk`: the rules `frame` reaches, outermost first. With `consuming_only`,
+// calls that only lookahead reaches are not followed: `peek(X)` and `not(X)`
+// run `X` without consuming anything, so nothing `X` contains can carry the
+// parser past the boundary.
+fn frame_walk(g: ref GrammarDefinition, frame: String, user_rules: ref collections::HashSet[String], has_user_ws: bool, consuming_only: bool) -> Vec[String] {
+	let mut out: Vec[String] = []
+	let mut seen: collections::HashSet[String] = collections::HashSet()
+	let mut stack: Vec[String] = [frame.clone()]
+	while stack.len() > 0 {
+		let name = stack.pop() ?? ""
+		if !seen.insert(name.clone()) {
+			continue
+		}
+		out.push(name.clone())
+		let rule = match find_rule(g, name) {
+			r => r
+			null => continue
+		}
+		let mut calls: Vec[String] = []
+		for v in rule.variants {
+			if consuming_only {
+				collect_consuming_calls(v.pattern, user_rules, calls)
+			} else {
+				collect_calls(v.pattern, user_rules, calls)
+			}
+		}
+		// A syntactic rule calls the grammar's own `WS` between its elements
+		// without naming it.
+		if has_user_ws && !rule.is_lexical {
+			calls.push("WS")
+		}
+		for c in calls {
+			stack.push(c.clone())
+		}
+	}
+	return out
+}
+
+// `collect_calls` without what only lookahead reaches.
+fn collect_consuming_calls(seq: ref Vec[ModelPattern], user_rules: ref collections::HashSet[String], mut out: Vec[String]) {
+	for p in seq {
+		collect_outside_lookahead(p, user_rules, out)
+	}
+}
+
+// Everything reached in `p` without passing through a lookahead.
+fn collect_outside_lookahead(p: ref ModelPattern, user_rules: ref collections::HashSet[String], mut out: Vec[String]) {
+	match p {
+		ModelPattern::Peek(_, _) => {}
+		ModelPattern::Not(_) => {}
+		ModelPattern::RuleCall(_, path, _, args) => {
+			match path_last(path) {
+				name => if user_rules.contains(name) {
+					out.push(name)
+				}
+				null => {}
+			}
+			for a in args {
+				match a.pattern() {
+					q => collect_outside_lookahead(q, user_rules, out)
+					null => {}
+				}
+			}
+		}
+		else => {
+			for c in children(p) {
+				collect_outside_lookahead(c, user_rules, out)
+			}
+		}
+	}
+}
+
+// `for_each_child`: every sub-pattern of `p`, one level down.
+pub fn children(p: ref ModelPattern) -> Vec[ModelPattern] {
+	let mut out: Vec[ModelPattern] = []
+	match p {
+		ModelPattern::RuleCall(_, _, _, args) => {
+			for a in args {
+				match a.pattern() {
+					q => out.push(q)
+					null => {}
+				}
+			}
+		}
+		ModelPattern::Group(_, alts) => {
+			for a in alts {
+				for q in a.seq {
+					out.push(q.clone())
+				}
+			}
+		}
+		ModelPattern::Bracketed(inner) => append_patterns(out, inner)
+		ModelPattern::Braced(inner) => append_patterns(out, inner)
+		ModelPattern::Parenthesized(inner) => append_patterns(out, inner)
+		ModelPattern::Optional(inner) => out.push(inner.clone())
+		ModelPattern::Repeat(inner) => out.push(inner.clone())
+		ModelPattern::Plus(inner) => out.push(inner.clone())
+		ModelPattern::SpanBinding(inner, _) => out.push(inner.clone())
+		ModelPattern::Peek(inner, _) => out.push(inner.clone())
+		ModelPattern::Not(inner) => out.push(inner.clone())
+		ModelPattern::LexicalScope(inner) => out.push(inner.clone())
+		ModelPattern::SpacedScope(inner) => out.push(inner.clone())
+		ModelPattern::Until(_, q) => out.push(q.clone())
+		ModelPattern::Count(_, q) => out.push(q.clone())
+		ModelPattern::Bounded(q, _, _, _) => out.push(q.clone())
+		ModelPattern::Fold(f) => {
+			out.push(f.pattern.clone())
+			match f.sep {
+				sep => out.push(sep.clone())
+				null => {}
+			}
+		}
+		ModelPattern::Recover(_, body, sync_) => {
+			out.push(body.clone())
+			out.push(sync_.clone())
+		}
+		else => {}
+	}
+	return out
+}
+
+fn append_patterns(mut out: Vec[ModelPattern], ps: ref Vec[ModelPattern]) {
+	for q in ps {
+		out.push(q.clone())
+	}
+}
+
+fn collect_calls(seq: ref Vec[ModelPattern], user_rules: ref collections::HashSet[String], mut out: Vec[String]) {
+	for p in seq {
+		collect_calls_in(p, user_rules, out)
+	}
+}
+
+fn collect_calls_in(p: ref ModelPattern, user_rules: ref collections::HashSet[String], mut out: Vec[String]) {
+	match p {
+		ModelPattern::RuleCall(_, path, _, args) => {
+			match path_last(path) {
+				name => if user_rules.contains(name) {
+					out.push(name)
+				}
+				null => {}
+			}
+			for a in args {
+				match a.pattern() {
+					q => collect_calls_in(q, user_rules, out)
+					null => {}
+				}
+			}
+		}
+		else => {
+			for c in children(p) {
+				collect_calls_in(c, user_rules, out)
+			}
+		}
+	}
+}
+
+// -----------------------------------------------------------------------------
+// par_fold
+// -----------------------------------------------------------------------------
+
+// A `par_fold` must be the whole body of its rule - one alternative, one
+// element - and fold over a frame rule. Anything before or after it in the
+// sequence would have to be parsed by every piece, or by none.
+fn check_par_fold(rule: ref Rule, frames: ref collections::HashMap[String, String], mut par_folds: collections::HashMap[String, String]) throws {
+	// Is there a par_fold anywhere in this rule?
+	let mut found: Vec[ModelPattern] = []
+	for v in rule.variants {
+		for p in v.pattern {
+			find_par_folds(p, found)
+		}
+	}
+	if found.len() == 0 {
+		return
+	}
+	let item = found[0].clone()
+	let sole = rule.variants.len() == 1 && rule.variants[0].pattern.len() == 1 && match rule.variants[0].pattern[0] {
+		ModelPattern::Fold(f) => f.merge != null
+		else => false
+	}
+	if !sole || found.len() > 1 {
+		throw GrammarError { message: f"`par_fold` must be the whole body of rule `{rule.name}`: one alternative, nothing before or after it - the input is cut into pieces that are each folded on their own, and a prefix or suffix would belong to none of them" }
+	}
+	let item_name: String? = match item {
+		ModelPattern::RuleCall(_, path, _, _) => path_last(path)
+		else => null
+	}
+	match item_name {
+		name => {
+			if frames.contains_key(name) {
+				par_folds.insert(rule.name.clone(), name.clone())
+				return
+			}
+			throw GrammarError { message: f"`par_fold` folds over `{name}`, which is not a frame; mark it `#[frame]` so the input can be cut at its boundary" }
+		}
+		null => {
+			throw GrammarError { message: "`par_fold` folds over a rule, not an inline pattern: name a `#[frame]` rule here" }
+		}
+	}
+}
+
+// The item of every `par_fold` in `p`.
+fn find_par_folds(p: ref ModelPattern, mut out: Vec[ModelPattern]) {
+	match p {
+		ModelPattern::Fold(f) => if f.merge != null {
+			out.push(f.pattern.clone())
+		}
+		else => {}
+	}
+	// A par_fold nested anywhere else is caught by `sole` above; the walk
+	// only needs to find it.
+	match p {
+		ModelPattern::Group(_, alts) => {
+			for a in alts {
+				for q in a.seq {
+					find_par_folds(q, out)
+				}
+			}
+		}
+		ModelPattern::Bracketed(inner) => {
+			for q in inner {
+				find_par_folds(q, out)
+			}
+		}
+		ModelPattern::Braced(inner) => {
+			for q in inner {
+				find_par_folds(q, out)
+			}
+		}
+		ModelPattern::Parenthesized(inner) => {
+			for q in inner {
+				find_par_folds(q, out)
+			}
+		}
+		ModelPattern::Optional(inner) => find_par_folds(inner, out)
+		ModelPattern::Repeat(inner) => find_par_folds(inner, out)
+		ModelPattern::Plus(inner) => find_par_folds(inner, out)
+		ModelPattern::SpanBinding(inner, _) => find_par_folds(inner, out)
+		ModelPattern::Peek(inner, _) => find_par_folds(inner, out)
+		ModelPattern::Not(inner) => find_par_folds(inner, out)
+		ModelPattern::LexicalScope(inner) => find_par_folds(inner, out)
+		ModelPattern::SpacedScope(inner) => find_par_folds(inner, out)
+		ModelPattern::Until(_, q) => find_par_folds(q, out)
+		ModelPattern::Count(_, q) => find_par_folds(q, out)
+		ModelPattern::Bounded(q, _, _, _) => find_par_folds(q, out)
+		ModelPattern::Fold(f) => if f.merge == null {
+			find_par_folds(f.pattern, out)
+		}
+		ModelPattern::Recover(_, body, sync_) => {
+			find_par_folds(body, out)
+			find_par_folds(sync_, out)
+		}
+		else => {}
+	}
+}

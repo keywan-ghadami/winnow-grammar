@@ -1,0 +1,477 @@
+// **Which byte an alternative can begin with**, so that the fast pass need
+// not try one that cannot match: `winnow-grammar-model/src/first_bytes.rs`.
+//
+// A rule of several alternatives tries them in order, and each one that does
+// not apply costs a call, a whitespace skip and a failed comparison before the
+// next is tried. On a grammar with a keyword list or a twenty-way primary
+// expression that is most of the work: measured on Nikaia's own grammar, a
+// name was checked against some thirty keywords one call at a time. Knowing
+// the bytes an alternative can begin with turns each of those into one bit
+// test.
+//
+// **Sound or nothing.** A set is given only where every match of the
+// alternative consumes at least one byte and that byte is in the set; where
+// that cannot be shown - something that can match nothing, a builtin whose
+// first byte is anything, a hand-written parser, a template, a cycle - there
+// is no set and the alternative is tried as before. A cut before the first
+// consuming element also means no set: there the alternative's failure is a
+// commitment, not a backtrack, and skipping it would turn one into the other.
+//
+// **A rule's values do not change where it begins.** A rule with typed
+// parameters is called with values, not patterns (ADR 26 D2): they reach a
+// guard `if(…)`, a computed bound, an action or a further call's values, and
+// none of these makes the rule begin with another byte. So the call's values
+// are left out and the rule's set is the one of its own patterns. A bound
+// computed from a value counts as one that may be 0: the repetition may
+// match nothing, and the element after it decides as well. A template - a
+// rule whose parameter is a parser - is different: its patterns are the
+// call's, substituted, and it has no set of its own.
+//
+// **A capture begins where its pattern does.** `text(p)`, `bytes(p)`,
+// `intern(p)` and `dec<T>(p)` consume what `p` consumes and nothing besides,
+// so their set is `p`'s - several patterns read as a sequence.
+//
+// **What matches nothing says nothing.** `empty`, and a rule all of whose
+// alternatives consume nothing (Nikaia's `here`, `empty @ at`), are passed
+// over like a lookahead: the element after them decides.
+//
+// Only the fast pass consults the sets (see `rt::first_byte`): an
+// alternative that was not tried contributes nothing to `expected one of: …`,
+// so the diagnosing pass tries them all, as it always has.
+//
+// The crate keeps a memo behind a `RefCell` and fills it as it is asked;
+// here `first_bytes_new` works out every rule's set at once (in both places a
+// rule can be called from), so that `alternative` only reads. A rule's set
+// does not depend on the order it is asked in: a cycle makes every rule on it
+// unknown, whichever of them is asked first.
+
+use std::collections
+
+// A set of bytes, one bit each: bytes 0-63 in `w0`, … 192-255 in `w3`.
+pub struct ByteSet {
+	pub w0: u64,
+	pub w1: u64,
+	pub w2: u64,
+	pub w3: u64,
+}
+
+pub fn byte_set() -> ByteSet {
+	return ByteSet { w0: 0, w1: 0, w2: 0, w3: 0 }
+}
+
+impl ByteSet {
+	pub fn insert(mut self, b: i64) {
+		let one: u64 = 1
+		let bit = one << ((b % 64) as u64)
+		let w = b / 64
+		if w == 0 {
+			self.w0 = self.w0 | bit
+		} else if w == 1 {
+			self.w1 = self.w1 | bit
+		} else if w == 2 {
+			self.w2 = self.w2 | bit
+		} else {
+			self.w3 = self.w3 | bit
+		}
+	}
+
+	pub fn insert_range(mut self, lo: i64, hi: i64) {
+		let mut b = lo
+		while b <= hi {
+			self.insert(b)
+			b += 1
+		}
+	}
+
+	pub fn union(mut self, other: ref ByteSet) {
+		self.w0 = self.w0 | other.w0
+		self.w1 = self.w1 | other.w1
+		self.w2 = self.w2 | other.w2
+		self.w3 = self.w3 | other.w3
+	}
+
+	pub fn contains(ref self, b: i64) -> bool {
+		let one: u64 = 1
+		let bit = one << ((b % 64) as u64)
+		let w = b / 64
+		let word = if w == 0 { self.w0 } else if w == 1 { self.w1 } else if w == 2 { self.w2 } else { self.w3 }
+		return (word & bit) != 0
+	}
+
+	// Every byte: a guard on this set would never refuse anything.
+	pub fn is_full(ref self) -> bool {
+		let all: u64 = 0xFFFFFFFFFFFFFFFF
+		return self.w0 == all && self.w1 == all && self.w2 == all && self.w3 == all
+	}
+
+	// The bytes in the set, in order.
+	pub fn members(ref self) -> Vec[i64] {
+		let mut out: Vec[i64] = []
+		let mut b = 0
+		while b < 256 {
+			if self.contains(b) {
+				out.push(b)
+			}
+			b += 1
+		}
+		return out
+	}
+}
+
+// `ByteSet::of`: the bytes of the ranges `lo..=hi`, given as pairs.
+fn byte_set_of(ranges: ref Vec[i64]) -> ByteSet {
+	let mut set = byte_set()
+	let mut i = 0
+	while i + 1 < ranges.len() {
+		set.insert_range(ranges[i], ranges[i + 1])
+		i += 2
+	}
+	return set
+}
+
+fn one_byte(b: i64) -> ByteSet {
+	return byte_set_of([b, b])
+}
+
+// What one element of a sequence says about the sequence's first byte.
+pub enum Start {
+	// Every match consumes a byte, and it is one of these.
+	Consumes(ByteSet),
+	// It may match nothing; if it consumes, the first byte is one of these.
+	Maybe(ByteSet),
+	// It consumes nothing - a lookahead - and says nothing either.
+	Transparent,
+	// Nothing can be said.
+	Unknown,
+}
+
+// The first-byte sets of a grammar's alternatives.
+pub struct FirstBytes {
+	rules: collections::HashMap[String, Rule],
+	// A rule's set, by name and by whether it is called where trivia has
+	// already been skipped (`memo_key`).
+	memo: collections::HashMap[String, Start],
+}
+
+// While the sets are worked out: the memo, and the rules being computed,
+// which is how a cycle comes out unknown.
+struct FirstBytesWork {
+	memo: collections::HashMap[String, Start],
+	visiting: collections::HashSet[String],
+}
+
+fn memo_key(name: String, trivia_skipped: bool) -> String {
+	if trivia_skipped {
+		return name + "/skipped"
+	}
+	return name + "/"
+}
+
+// `FirstBytes::new`, every rule's set worked out.
+pub fn first_bytes_new(g: ref GrammarDefinition) -> FirstBytes {
+	let mut rules: collections::HashMap[String, Rule] = collections::HashMap()
+	for r in g.rules {
+		rules.insert(r.name.clone(), r.clone())
+	}
+	let mut work = FirstBytesWork { memo: collections::HashMap(), visiting: collections::HashSet() }
+	for r in g.rules {
+		fb_rule(rules, work, r.name, false)
+		fb_rule(rules, work, r.name, true)
+	}
+	return FirstBytes { rules: rules, memo: work.memo }
+}
+
+impl FirstBytes {
+	// The bytes an alternative can begin with, or `null` if it may begin
+	// with anything or match nothing at all.
+	//
+	// `trivia_skipped`: the alternative begins where a whitespace skip has
+	// just run - a syntactic rule's alternatives, whose skip is hoisted out of
+	// them. Only there does a syntactic rule called first begin at its own
+	// first token: anywhere else its skip may consume whitespace first.
+	pub fn alternative(ref self, pattern: ref Vec[ModelPattern], trivia_skipped: bool) -> ByteSet? {
+		let mut work = FirstBytesWork { memo: self.memo.clone(), visiting: collections::HashSet() }
+		return match fb_sequence(self.rules, work, pattern, trivia_skipped) {
+			Start::Consumes(set) => if set.is_full() { null } else { set }
+			else => null
+		}
+	}
+}
+
+fn fb_sequence(rules: ref collections::HashMap[String, Rule], mut work: FirstBytesWork, pattern: ref Vec[ModelPattern], trivia_skipped: bool) -> Start {
+	let mut maybe = byte_set()
+	for p in pattern {
+		match fb_element(rules, work, p, trivia_skipped) {
+			Start::Consumes(set) => {
+				maybe.union(set)
+				return Start::Consumes(maybe)
+			}
+			Start::Maybe(set) => maybe.union(set)
+			Start::Transparent => {}
+			Start::Unknown => return Start::Unknown
+		}
+	}
+	return Start::Maybe(maybe)
+}
+
+fn fb_element(rules: ref collections::HashMap[String, Rule], mut work: FirstBytesWork, p: ref ModelPattern, trivia_skipped: bool) -> Start {
+	return match p {
+		ModelPattern::Lit(_, lit) => {
+			match lit_str_value(lit) {
+				s => {
+					if s.bytes.len() == 0 {
+						return Start::Transparent
+					}
+					return Start::Consumes(one_byte(s.bytes[0] as i64))
+				}
+				null => {}
+			}
+			match lit_char_value(lit) {
+				c => {
+					if c.bytes.len() == 0 {
+						return Start::Unknown
+					}
+					return Start::Consumes(one_byte(c.bytes[0] as i64))
+				}
+				null => {}
+			}
+			Start::Unknown
+		}
+		ModelPattern::RuleCall(_, path, generics, args) => {
+			let name = match path_ident(path) {
+				n => n.clone()
+				null => {
+					return Start::Unknown
+				}
+			}
+			// The grammar's own rule under a builtin's name is that rule.
+			match rules[name] {
+				rule => {
+					// Its values are left out: they do not change where it
+					// begins (see the head of the file). A template's patterns
+					// are the call's arguments, and type arguments are left
+					// alone.
+					if generics.len() > 0 || fb_is_template(rule) {
+						return Start::Unknown
+					}
+					return fb_rule(rules, work, name, trivia_skipped)
+				}
+				null => {}
+			}
+			// `text(p)`, `bytes(p)`, `intern(p)` and `dec<T>(p)` consume
+			// exactly what `p` consumes, from where `p` began (Nikaia #3192,
+			// and see frame.nika): they begin where `p` does. Several
+			// patterns are a sequence. Only `dec` takes a type argument, and
+			// a type does not change where it begins.
+			let captures = if name == "text" || name == "bytes" {
+				args.len() > 0 && generics.len() == 0
+			} else if name == "dec" {
+				args.len() > 0
+			} else if name == "intern" {
+				args.len() == 1 && generics.len() == 0
+			} else {
+				false
+			}
+			if captures {
+				let mut seq: Vec[ModelPattern] = []
+				for a in args {
+					match a.pattern() {
+						q => seq.push(q)
+						null => {
+							return Start::Unknown
+						}
+					}
+				}
+				return fb_sequence(rules, work, seq, trivia_skipped)
+			}
+			if generics.len() > 0 || args.len() > 0 {
+				return Start::Unknown
+			}
+			fb_builtin(name)
+		}
+		ModelPattern::Group(_, alts) => {
+			let mut all = byte_set()
+			let mut nullable = false
+			for a in alts {
+				match fb_sequence(rules, work, a.seq, trivia_skipped) {
+					Start::Consumes(set) => all.union(set)
+					Start::Maybe(set) => {
+						all.union(set)
+						nullable = true
+					}
+					Start::Transparent => nullable = true
+					Start::Unknown => return Start::Unknown
+				}
+			}
+			if nullable {
+				Start::Maybe(all)
+			} else {
+				Start::Consumes(all)
+			}
+		}
+		ModelPattern::Parenthesized(_) => Start::Consumes(one_byte('(' as i64))
+		ModelPattern::Bracketed(_) => Start::Consumes(one_byte('[' as i64))
+		ModelPattern::Braced(_) => Start::Consumes(one_byte('{' as i64))
+		ModelPattern::Optional(inner) => fb_optional(fb_element(rules, work, inner, trivia_skipped))
+		ModelPattern::Repeat(inner) => fb_optional(fb_element(rules, work, inner, trivia_skipped))
+		ModelPattern::Bounded(inner, min, _, _) => {
+			if min == 0 {
+				fb_optional(fb_element(rules, work, inner, trivia_skipped))
+			} else {
+				fb_element(rules, work, inner, trivia_skipped)
+			}
+		}
+		ModelPattern::Plus(inner) => fb_element(rules, work, inner, trivia_skipped)
+		ModelPattern::SpanBinding(inner, _) => fb_element(rules, work, inner, trivia_skipped)
+		// A lookahead consumes nothing; what it demands of the byte is a
+		// further condition, and leaving it out only makes the set larger.
+		ModelPattern::Peek(_, _) => Start::Transparent
+		ModelPattern::Not(_) => Start::Transparent
+		// A guard consumes nothing either, and can only fail more.
+		ModelPattern::Guard(_, _) => Start::Transparent
+		// A cut before anything is consumed makes the alternative's failure
+		// a commitment; `until`, `recover`, the scopes and the folds are
+		// left alone.
+		else => Start::Unknown
+	}
+}
+
+// What a call of the grammar's rule `name` says about the first byte.
+fn fb_rule(rules: ref collections::HashMap[String, Rule], mut work: FirstBytesWork, name: String, trivia_skipped: bool) -> Start {
+	let rule = match rules[name] {
+		r => r.clone()
+		null => {
+			return Start::Unknown
+		}
+	}
+	// A syntactic rule skips whitespace first; only where that has already
+	// happened does it begin at its first token. Anywhere else the skip
+	// comes first: what the grammar's own `WS` begins with, if it says, and
+	// then the rule at its first token.
+	if !rule.is_lexical && !trivia_skipped {
+		if !rules.contains_key("WS") {
+			return Start::Unknown
+		}
+		let ws = fb_optional(fb_rule(rules, work, "WS", false))
+		let own = fb_rule(rules, work, name, true)
+		return fb_sequence_of([ws, own])
+	}
+	let key = memo_key(name, trivia_skipped)
+	match work.memo[key] {
+		known => return known
+		null => {}
+	}
+	if !work.visiting.insert(key.clone()) {
+		return Start::Unknown
+	}
+	// Each alternative of a syntactic rule begins after its skip, whether
+	// that is hoisted or made inside a single alternative.
+	let inner = trivia_skipped || !rule.is_lexical
+	let mut all = byte_set()
+	let mut nullable = false
+	let mut unknown = false
+	for v in rule.variants {
+		match fb_sequence(rules, work, v.pattern, inner) {
+			Start::Consumes(set) => all.union(set)
+			// An alternative that consumes nothing, or may: the rule may
+			// too, and the element after the call decides as well.
+			Start::Maybe(set) => {
+				all.union(set)
+				nullable = true
+			}
+			Start::Transparent => nullable = true
+			Start::Unknown => {
+				unknown = true
+				break
+			}
+		}
+	}
+	work.visiting.remove(key)
+	let result = if unknown {
+		Start::Unknown
+	} else if nullable {
+		Start::Maybe(all)
+	} else {
+		Start::Consumes(all)
+	}
+	work.memo.insert(key, result)
+	return result
+}
+
+// What a sequence of elements, each already judged, says.
+fn fb_sequence_of(starts: ref Vec[Start]) -> Start {
+	let mut maybe = byte_set()
+	for start in starts {
+		match start {
+			Start::Consumes(set) => {
+				maybe.union(set)
+				return Start::Consumes(maybe)
+			}
+			Start::Maybe(set) => maybe.union(set)
+			Start::Transparent => {}
+			Start::Unknown => return Start::Unknown
+		}
+	}
+	return Start::Maybe(maybe)
+}
+
+// A rule whose parameter is a parser, which a call inlines with the call's
+// patterns in its place (`list<T>(item: Rule<T>)`, `list(item)`).
+fn fb_is_template(rule: ref Rule) -> bool {
+	for p in rule.params {
+		let parser = match p.ty {
+			t => is_rule_type(t)
+			null => true
+		}
+		if parser {
+			return true
+		}
+	}
+	return false
+}
+
+fn fb_optional(inner: ref Start) -> Start {
+	return match inner {
+		Start::Consumes(set) => Start::Maybe(set)
+		Start::Maybe(set) => Start::Maybe(set)
+		else => inner
+	}
+}
+
+// The builtins whose first byte is known, and `empty`, which consumes
+// nothing. Every other one - `any`, `eof`, the `*0` runs, the numbers with a
+// sign - says nothing.
+fn fb_builtin(name: String) -> Start {
+	// `raw_ident` is the ASCII class or a wide alphanumeric character, whose
+	// first byte is a UTF-8 lead byte.
+	let ranges: Vec[i64] = if name == "ident" || name == "raw_ident" {
+		['0' as i64, '9' as i64, 'a' as i64, 'z' as i64, 'A' as i64, 'Z' as i64, '_' as i64, '_' as i64, 0x80, 0xFF]
+	} else if name == "digit" || name == "digit1" {
+		['0' as i64, '9' as i64]
+	} else if name == "alpha1" {
+		['a' as i64, 'z' as i64, 'A' as i64, 'Z' as i64]
+	} else if name == "hex_digit" || name == "hex_digit1" {
+		['0' as i64, '9' as i64, 'a' as i64, 'f' as i64, 'A' as i64, 'F' as i64]
+	} else if name == "oct_digit1" {
+		['0' as i64, '7' as i64]
+	} else if name == "binary_digit1" {
+		['0' as i64, '1' as i64]
+	} else if name == "space1" {
+		['\t' as i64, '\t' as i64, ' ' as i64, ' ' as i64]
+	} else if name == "multispace1" {
+		['\t' as i64, '\r' as i64, ' ' as i64, ' ' as i64]
+	} else if name == "string" {
+		['"' as i64, '"' as i64]
+	} else if name == "char" {
+		['\'' as i64, '\'' as i64]
+	} else {
+		[]
+	}
+	if name == "empty" {
+		return Start::Transparent
+	}
+	if ranges.len() == 0 {
+		return Start::Unknown
+	}
+	return Start::Consumes(byte_set_of(ranges))
+}

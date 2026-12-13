@@ -528,3 +528,149 @@ fn push_code(mut out: String, v: i64) {
 		out.push(scalar::from(v))
 	}
 }
+
+// --- Rust's own renderings ------------------------------------------------
+
+// `format!("{:?}", text)`: the text as Rust's `Debug` writes a `str`, in
+// quotes, with `"`, `\`, the line and tab characters, NUL and the other
+// control characters escaped.
+pub fn debug_str(text: String) -> String {
+	let mut out = String()
+	out.push('"')
+	for c in text.scalars {
+		if c == '"' {
+			out.push_str("\\\"")
+		} else if c == '\\' {
+			out.push_str("\\\\")
+		} else if c == '\n' {
+			out.push_str("\\n")
+		} else if c == '\r' {
+			out.push_str("\\r")
+		} else if c == '\t' {
+			out.push_str("\\t")
+		} else if c == '\u{0}' {
+			out.push_str("\\0")
+		} else if (c as i64) < 0x20 || c as i64 == 0x7F {
+			out.push_str("\\u{")
+			out.push_str(hex_digits(c as i64))
+			out.push_str("}")
+		} else {
+			out.push(c)
+		}
+	}
+	out.push('"')
+	return out
+}
+
+// `v` in lowercase hexadecimal, without leading zeros.
+fn hex_digits(v: i64) -> String {
+	let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+	if v <= 0 {
+		return "0"
+	}
+	let mut out = ""
+	let mut n = v
+	while n > 0 {
+		out = digits[n % 16] + out
+		n = n / 16
+	}
+	return out
+}
+
+// A type as `ty.to_token_stream().to_string()` writes it, `syn` having
+// printed it again: a space between every two tokens but inside a lifetime
+// (`'a`), a `::` and a `->`; a brace group with a space inside each brace.
+pub fn type_text(ts: ref Vec[Tok]) -> String {
+	let mut out = String()
+	write_type(out, ts)
+	return out
+}
+
+fn write_type(mut out: String, ts: ref Vec[Tok]) {
+	let mut i = 0
+	while i < ts.len() {
+		if i > 0 && !type_glued(ts, i - 1) {
+			out.push_str(" ")
+		}
+		match ts[i] {
+			Tok::Ident(s) => out.push_str(s)
+			Tok::Lit(s) => out.push_str(s)
+			Tok::Punct(s, _) => out.push_str(s)
+			Tok::Group(open, inner) => {
+				if open == "{" {
+					out.push_str("{ ")
+					write_type(out, inner)
+					if inner.len() > 0 {
+						out.push_str(" ")
+					}
+					out.push_str("}")
+				} else {
+					out.push_str(open)
+					write_type(out, inner)
+					out.push_str(closing(open))
+				}
+			}
+		}
+		i += 1
+	}
+}
+
+// Does `syn` print the token at `i` joined to the next?
+fn type_glued(ts: ref Vec[Tok], i: i64) -> bool {
+	if i + 1 >= ts.len() {
+		return false
+	}
+	if is_punct_tok(ts[i], "'") {
+		return true
+	}
+	if is_punct_tok(ts[i], ":") && is_punct_tok(ts[i + 1], ":") {
+		return match ts[i] {
+			Tok::Punct(_, joint) => joint
+			else => false
+		}
+	}
+	if is_punct_tok(ts[i], "-") && is_punct_tok(ts[i + 1], ">") {
+		return match ts[i] {
+			Tok::Punct(_, joint) => joint
+			else => false
+		}
+	}
+	return false
+}
+
+// Are two token lists the same Rust, whatever the spacing of their
+// punctuation (what `syn`'s `==` on a type, an expression or a path says)?
+pub fn toks_eq(a: ref Vec[Tok], b: ref Vec[Tok]) -> bool {
+	if a.len() != b.len() {
+		return false
+	}
+	let mut i = 0
+	while i < a.len() {
+		if !tok_eq(a[i], b[i]) {
+			return false
+		}
+		i += 1
+	}
+	return true
+}
+
+pub fn tok_eq(a: ref Tok, b: ref Tok) -> bool {
+	return match a {
+		Tok::Ident(x) => match b {
+			Tok::Ident(y) => x == y
+			else => false
+		}
+		Tok::Lit(x) => match b {
+			Tok::Lit(y) => x == y
+			else => false
+		}
+		Tok::Punct(x, _) => match b {
+			Tok::Punct(y, _) => x == y
+			else => false
+		}
+		Tok::Group(d, xs) => match b {
+			Tok::Group(e, ys) => d == e && toks_eq(xs, ys)
+			else => false
+		}
+	}
+}
