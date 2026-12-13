@@ -202,20 +202,16 @@ impl Codegen {
 		return ident(base)
 	}
 
-	// `with_plain_calls(items, f)`: `f` with `plain_calls` set, where the
-	// grammar has a plain copy, and `plain_items` as `items` says. Here the
-	// two halves around `f`: `with_plain_calls_begin` sets the flags and
-	// hands back what they were, `with_plain_calls_end` puts that back.
-	pub fn with_plain_calls_begin(mut self, items: bool) -> (bool, bool) {
+	// `f` with `plain_calls` set, where the grammar has a plain copy, and
+	// `plain_items` as `items` says.
+	pub fn with_plain_calls[T](mut self, items: bool, f: fn(mut Codegen) -> T) -> T {
 		let before = (self.plain_calls, self.plain_items)
 		self.plain_calls = self.dual
 		self.plain_items = self.dual && items
-		return before
-	}
-
-	pub fn with_plain_calls_end(mut self, before: (bool, bool)) {
+		let out = f(self)
 		self.plain_calls = before.0
 		self.plain_items = before.1
+		return out
 	}
 
 	// Whether the tracked copy of a `dual` grammar is being generated.
@@ -1190,29 +1186,6 @@ pub fn type_param_name(p: ref Vec[Tok]) -> String? {
 		Tok::Ident(s) => s.clone()
 		else => null
 	}
-}
-
-// `path.segments.last().ident`: the last identifier outside the angle
-// brackets.
-pub fn path_last(path: ref Vec[Tok]) -> String? {
-	let mut last: String? = null
-	let mut depth = 0
-	for t in path {
-		match t {
-			Tok::Ident(s) => if depth == 0 {
-				last = s.clone()
-			}
-			Tok::Punct(p, _) => {
-				if p == "<" {
-					depth += 1
-				} else if p == ">" {
-					depth -= 1
-				}
-			}
-			else => {}
-		}
-	}
-	return last
 }
 
 // `path.get_ident()`: a path of one identifier and nothing else.

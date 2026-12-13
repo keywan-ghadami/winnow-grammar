@@ -124,7 +124,7 @@ impl Codegen {
 			guard = self.first_bytes.alternative(v.pattern, !is_lexical)
 		}
 		let guarded = match guard {
-			set => q("::winnow_grammar::rt::first_byte(::winnow_grammar::rt::ByteSet([#a, #b, #c, #d]), #labelled)", [("a", u64_lit(set.words[0])), ("b", u64_lit(set.words[1])), ("c", u64_lit(set.words[2])), ("d", u64_lit(set.words[3])), ("labelled", labelled)])
+			set => q("::winnow_grammar::rt::first_byte(::winnow_grammar::rt::ByteSet([#a, #b, #c, #d]), #labelled)", [("a", u64_lit(set.w0)), ("b", u64_lit(set.w1)), ("c", u64_lit(set.w2)), ("d", u64_lit(set.w3)), ("labelled", labelled)])
 			null => labelled
 		}
 		// What an alternative found is kept when it had begun - see

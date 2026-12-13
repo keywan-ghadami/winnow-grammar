@@ -63,7 +63,7 @@ impl Codegen {
 		// parser and what the stream readers are made of; the entry points
 		// and the frame functions belong to the plain copy (ADR 27 §3).
 		if self.edge_copy() {
-			let stream_fns = self.generate_stream_fns(rule)
+			let stream_fns = tokens(self.generate_stream_fns(rule))
 			return q("
 				#inner_fn
 				#stream_fns
@@ -116,7 +116,7 @@ impl Codegen {
 		let frame_fns = self.generate_frame_fns(rule)
 		let mut stream_fns: Vec[Tok] = []
 		if !self.dual {
-			stream_fns = self.generate_stream_fns(rule)
+			stream_fns = tokens(self.generate_stream_fns(rule))
 		}
 
 		return q("

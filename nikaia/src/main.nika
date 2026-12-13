@@ -23,6 +23,20 @@ fn main() throws {
 		return
 	}
 	let text = fs::read_to_string(file, fs::Root::Anywhere)
+	if command == "expand" {
+		let mut i = 0
+		for block in macro_blocks(tokens(text)) {
+			let rust = grammar_impl(block) catch {
+				println(f"=== {i} error: {error}")
+				i += 1
+				continue
+			}
+			println(f"=== {i}")
+			println(rust)
+			i += 1
+		}
+		return
+	}
 	if command == "show" {
 		let mut i = 0
 		for block in macro_blocks(tokens(text)) {
