@@ -6,6 +6,9 @@
 //                                       it, or the error it reports; headed
 //                                       `=== N` (the oracle compares it)
 //     nikaia run -- show FILE.rs        each grammar as it was read
+//     nikaia run -- check FILE.rs       each grammar's verdict: `=== N`, then
+//                                       `error: MESSAGE` where reading or
+//                                       checking it fails (`oracle check`)
 //     nikaia run -- transplant FILE.rs  FILE with each `grammar! { }` replaced
 //                                       by its expansion
 
@@ -16,7 +19,7 @@ fn main() throws {
 	let command = cli::args().nth(1) ?? ""
 	let file = cli::args().nth(2) ?? ""
 	if command == "" || file == "" {
-		eprintln("usage: winnow_grammar expand FILE.rs | show FILE.rs | transplant FILE.rs")
+		eprintln("usage: winnow_grammar expand FILE.rs | show FILE.rs | check FILE.rs | transplant FILE.rs")
 		return
 	}
 	let text = fs::read_to_string(file, fs::Root::Anywhere)
@@ -31,6 +34,22 @@ fn main() throws {
 			println(f"=== {i}")
 			println(show(grammar_tokens(g)))
 			i += 1
+		}
+		return
+	}
+	if command == "check" {
+		let mut i = 0
+		for block in macro_blocks(tokens(text)) {
+			println(f"=== {i}")
+			i += 1
+			let g = parse_grammar(block) catch {
+				println(f"error: {error}")
+				continue
+			}
+			validate(g) catch {
+				println(f"error: {error}")
+				continue
+			}
 		}
 		return
 	}

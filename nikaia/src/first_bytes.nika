@@ -251,7 +251,7 @@ fn fb_element(rules: ref collections::HashMap[String, Rule], mut work: FirstByte
 					// begins (see the head of the file). A template's patterns
 					// are the call's arguments, and type arguments are left
 					// alone.
-					if generics.len() > 0 || is_template(rule) {
+					if generics.len() > 0 || fb_is_template(rule) {
 						return Start::Unknown
 					}
 					return fb_rule(rules, work, name, trivia_skipped)
@@ -417,7 +417,7 @@ fn fb_sequence_of(starts: ref Vec[Start]) -> Start {
 
 // A rule whose parameter is a parser, which a call inlines with the call's
 // patterns in its place (`list<T>(item: Rule<T>)`, `list(item)`).
-fn is_template(rule: ref Rule) -> bool {
+fn fb_is_template(rule: ref Rule) -> bool {
 	for p in rule.params {
 		let parser = match p.ty {
 			t => is_rule_type(t)
