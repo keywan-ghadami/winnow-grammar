@@ -767,6 +767,20 @@ mod tests {
     }
 
     #[test]
+    fn a_captured_until_is_its_scan_without_a_second_cut() {
+        // Nikaia #3550: `take` around the scan cut the input again with
+        // winnow's checked `split_at`.
+        let rules = quote! {
+            input bytes;
+            pub NAME -> &'a [u8] = s:bytes(until(";" | "\n")) ";" -> { s }
+            pub TEXT -> &'a str = s:text(until(";" | "\n")) ";" -> { s }
+        };
+        let code = generated(rules);
+        assert!(code.contains("scan_to_bytes"), "{code}");
+        assert!(!code.contains("Parser :: take"), "{code}");
+    }
+
+    #[test]
     fn a_grammar_without_a_stream_rule_is_generated_once() {
         assert_eq!(tracked(quote! { pub n -> i64 = n:i64 -> { n } }), None);
     }
