@@ -15,6 +15,7 @@
   Nikaia's `examples/1brc.nika` at 1 codegen unit, one thread, 1,000,000
   rows, output identical: 149.48 to 142.78 million instructions, 1,018,976
   to 755,026 conditional mispredicts (-6.7 Ir, -0.264 mispredicts a row).
+
 - **A capture begins where its pattern does (Nikaia #3192).** The fast
   pass's first-byte guard (`first_bytes`) gave no set to `text(p)`,
   `bytes(p)`, `intern(p)` and `dec<T>(p)`, since a builtin called with
