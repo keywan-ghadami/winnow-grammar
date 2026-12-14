@@ -5,6 +5,26 @@
 
 ### Changed
 
+- **An `_each` item parses unwrapped where nothing emits or shelves
+  (Nikaia #3469).** Where no action below a stream rule emits (ADR 28) or
+  shelves (ADR 30), the item step of `_reader_each` no longer parses inside
+  `rt::stream::emitting`: no `Emitting` context, no sink taken from the
+  spare, drained and given back, every item. The steps around the fold
+  keep theirs; they run once a stream. Callgrind at opt-level 3 on
+  Nikaia's scrubber, 1.04M items in 5.0 MB, output identical: the driver's
+  own cost 176.6 to 101.1 million instructions, the total 587.9 to 515.0.
+
+- **`bytes(until(t))` and `text(until(t))` are the scan, without a second
+  cut (Nikaia #3550).** The skip of `until(t)` already yields what it
+  consumed, but a capture wrapped it in winnow's `take`, which resets the
+  input and cuts it again with a checked `split_at`: two bounds checks a
+  call (`cmp; ja` and `sub; jb` to the panic) the scan's end, a hit or the
+  input's length, never needs. A capture of a lone `until` with nothing
+  bound inside is now that skip (`rt::text` of it where bytes become text).
+  Nikaia's `examples/1brc.nika` (`bytes(until(";" | frame_end))`), 1,000,000
+  rows, one thread, 1 codegen unit, callgrind, output identical: 149.48 to
+  146.67 instructions a row, 21.59 to 19.60 conditional branches a row.
+
 - **`dec<T>(digit{a,b})` with `b` at most 4 counts its optional digits
   without a branch (Nikaia #3548).** In a fixed run's indexed match, where
   `b` bytes are left, the required digits are tested as before and each
