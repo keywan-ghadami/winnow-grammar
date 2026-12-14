@@ -105,10 +105,10 @@ The generated code runs all of it, as `transplant.sh` shows.
 
 The language carried the whole port, and the compiler met defects on the
 way: each an internal error, a wrong refusal or a warning about code it did
-not write, each fixed in Nikaia with a test. Most are listed below. The
-five found first are in the history of this branch (a binding named `gen`, `text(..)` over unlike alternatives, a
-user type named `ParseError`, lifetimes of `ref` parameters, a grammar
-called on a `Text`).
+not write, each fixed in Nikaia with a test. Most are listed below. The five
+found first are in the history of this branch (a binding named `gen`,
+`text(..)` over unlike alternatives, a user type named `ParseError`,
+lifetimes of `ref` parameters, a grammar called on a `Text`).
 
 * Keeping and lifetimes: #3730, #3731, #3738, #3780 (the keep plan put an
   owned `String` a variant moves into the function's keep).
