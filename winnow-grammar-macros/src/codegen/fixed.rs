@@ -647,6 +647,11 @@ impl<'a> Codegen<'a> {
                 }
             });
         }
+        let digits = if min < max && max <= 4 {
+            Self::dec_word(min, max, &digits, ty, fail)
+        } else {
+            digits
+        };
         quote_spanned! {span=>
             let mut value: #ty = 0;
             #[allow(unused_labels)]
@@ -654,6 +659,58 @@ impl<'a> Codegen<'a> {
                 #digits
             }
             let #v_pat = value;
+        }
+    }
+
+    /// `dec<ty>` of `min` to `max` digits, `max` at most 4, where `max`
+    /// bytes are left: how many of the optional digits there are is
+    /// counted, not branched on. A required digit is tested as before; each
+    /// optional one is taken into the value with a select, and only while
+    /// the digits before it were digits. `digits` is the test per digit,
+    /// for a field at the input's end.
+    fn dec_word(
+        min: usize,
+        max: usize,
+        digits: &TokenStream,
+        ty: &syn::Type,
+        fail: &TokenStream,
+    ) -> TokenStream {
+        let span = Span::mixed_site();
+        let b = format_ident!("__fixed_b", span = span);
+        let at = format_ident!("__fixed_at", span = span);
+        let mut body = TokenStream::new();
+        for k in 0..min {
+            let step = if k == 0 {
+                quote_spanned! {span=> value = d as #ty; }
+            } else {
+                quote_spanned! {span=> value = value.wrapping_mul(10).wrapping_add(d as #ty); }
+            };
+            body.extend(quote_spanned! {span=>
+                let d = (w[#k] as u32).wrapping_sub(b'0' as u32);
+                if d > 9 {
+                    break 'fixed #fail;
+                }
+                #step
+            });
+        }
+        body.extend(quote_spanned! {span=> let mut more = true; });
+        for k in min..max {
+            body.extend(quote_spanned! {span=>
+                let d = (w[#k] as u32).wrapping_sub(b'0' as u32);
+                more &= d <= 9;
+                let next = value.wrapping_mul(10).wrapping_add(d as #ty);
+                value = if more { next } else { value };
+                #at += more as usize;
+            });
+        }
+        quote_spanned! {span=>
+            match #b.get(#at..).and_then(<[u8]>::first_chunk::<#max>) {
+                ::core::option::Option::Some(w) => {
+                    #body
+                    #at += #min;
+                }
+                ::core::option::Option::None => { #digits }
+            }
         }
     }
 
