@@ -5,7 +5,7 @@
 // generates what the macro generates, beyond the oracle's token comparison).
 
 // Where each `grammar! { … }` of the text starts and ends (end exclusive),
-// in order: from the macro's name to its closing brace, braces counted
+// in order: from the macro's path and name to its closing brace, braces counted
 // outside comments, strings and character literals. A `grammar!` in a
 // comment or a string is not one.
 pub fn macro_spans(text: String) -> Vec[(i64, i64)] {
@@ -42,7 +42,14 @@ pub fn macro_spans(text: String) -> Vec[(i64, i64)] {
 			i += 1
 			continue
 		}
-		let start = i
+		// A path before the name (`winnow_grammar::grammar!`) is the macro's.
+		let mut start = i
+		while start >= 2 && bs[start - 1] == ':' && bs[start - 2] == ':' {
+			start -= 2
+			while start > 0 && ident_byte(bs[start - 1]) {
+				start -= 1
+			}
+		}
 		let mut j = i + key.len()
 		while j < bs.len() && bs[j] != '{' && bs[j] != '(' && bs[j] != '[' {
 			j += 1
