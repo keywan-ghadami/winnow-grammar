@@ -164,7 +164,7 @@ impl Stream {
 	// `parse::<Ident>()`: an identifier that is no keyword.
 	pub fn ident(mut self) -> String throws {
 		if !self.peek_ident(0) {
-			throw self.error("expected identifier")
+			throw self.ident_error()
 		}
 		return match self.next() ?? Tok::Punct("", false) {
 			Tok::Ident(s) => s
@@ -180,8 +180,17 @@ impl Stream {
 				s
 			}
 			else => {
-				throw self.error("expected identifier")
+				throw self.error("expected ident")
 			}
+		}
+	}
+
+	// What `parse::<Ident>()` says where no identifier comes: a keyword is
+	// named.
+	pub fn ident_error(ref self) -> GrammarError {
+		return match self.nth(0) ?? Tok::Punct("", false) {
+			Tok::Ident(k) => self.error(f"expected identifier, found keyword `{k}`")
+			else => self.error("expected identifier")
 		}
 	}
 
@@ -475,8 +484,11 @@ fn path_type(mut s: Stream) throws {
 		s.pos += 2
 	}
 	while true {
-		if s.is_empty() || !(match s.nth(0) ?? Tok::Punct("", false) { Tok::Ident(_) => true, else => false }) {
-			throw s.error("expected identifier")
+		// `PathSegment::parse_helper`: `super`, `self`, `Self`, `crate` and
+		// `try` by `Ident::parse_any`, any other segment by `parse::<Ident>()`.
+		let path_keyword = s.peek_word(0, "super") || s.peek_word(0, "self") || s.peek_word(0, "Self") || s.peek_word(0, "crate") || s.peek_word(0, "try")
+		if !path_keyword && !s.peek_ident(0) {
+			throw s.ident_error()
 		}
 		s.pos += 1
 		if s.peek_punct("::") && s.peek_punct_at(2, "<") {
@@ -696,7 +708,7 @@ pub fn parse_grammar(keep ts: Vec[Tok]) -> GrammarDefinition throws {
 			}
 			collect = path
 		} else if peek_extern_rule(content) {
-			extern_rules.push(parse_extern_rule(content, cx))
+			extern_rules.push(parse_extern_rule(content))
 		} else {
 			rules.push(parse_rule(content, cx))
 		}
@@ -764,7 +776,7 @@ fn peek_extern_rule(s: ref Stream) -> bool {
 	return f.peek_word(0, "extern")
 }
 
-fn parse_params(mut s: Stream, cx: ref Scope) -> Vec[RuleParameter] throws {
+fn parse_params(mut s: Stream) -> Vec[RuleParameter] throws {
 	let mut params: Vec[RuleParameter] = []
 	if s.peek_group("(") {
 		let mut content = s.group("(")
@@ -784,13 +796,13 @@ fn parse_params(mut s: Stream, cx: ref Scope) -> Vec[RuleParameter] throws {
 	return params
 }
 
-fn parse_extern_rule(mut s: Stream, cx: ref Scope) -> ExternRule throws {
+fn parse_extern_rule(mut s: Stream) -> ExternRule throws {
 	let attrs = parse_attrs(s)
 	s.word("extern")
 	s.word("rule")
 	let name = s.ident_any()
 	let generics = parse_generics(s)
-	let params = parse_params(s, cx)
+	let params = parse_params(s)
 	s.punct("->")
 	let ret = parse_type(s)
 	s.punct(";")
@@ -805,7 +817,7 @@ fn parse_rule(mut s: Stream, mut cx: Scope) -> Rule throws {
 	}
 	let name = s.ident_any()
 	let generics = parse_generics(s)
-	let params = parse_params(s, cx)
+	let params = parse_params(s)
 	let mut ret: Vec[Tok] = [Tok::Group("(", [])]
 	if s.peek_punct("->") {
 		s.punct("->")

@@ -194,22 +194,18 @@ pub fn reaches(g: ref GrammarDefinition, streams: ref Streams) -> bool {
 			let mut i = 0
 			while i < v.pattern.len() {
 				let p = v.pattern[i]
-				let mut far = false
-				match p {
+				let far = match p {
 					ModelPattern::Fold(f) => {
 						if i == fold_at {
-							far = swallows_far(f.pattern, rules, todo)
-							if !far {
-								match f.sep {
-									s => far = swallows_far(s, rules, todo)
-									null => {}
-								}
+							swallows_far(f.pattern, rules, todo) || match f.sep {
+								s => swallows_far(s, rules, todo)
+								null => false
 							}
 						} else {
-							far = swallows_far(p, rules, todo)
+							swallows_far(p, rules, todo)
 						}
 					}
-					else => far = swallows_far(p, rules, todo)
+					else => swallows_far(p, rules, todo)
 				}
 				if far {
 					return true

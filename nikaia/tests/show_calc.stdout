@@ -1,0 +1,2 @@
+=== 0
+grammar Calc {use super :: Expr ; pub rule expr -> Expr = l : expr "+" r : term -> {Expr :: Add (Box :: new (l) , Box :: new (r))} | t : term -> {t} rule term -> Expr = l : term "*" r : atom -> {Expr :: Mul (Box :: new (l) , Box :: new (r))} | a : atom -> {a} rule atom -> Expr # "operand" = n : i64 -> {Expr :: Num (n)} | name : ident -> {Expr :: Var (name)} | paren (e : expr) -> {e}}

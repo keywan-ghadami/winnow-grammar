@@ -526,15 +526,6 @@ fn has_cut(patterns: ref Vec[ModelPattern]) -> bool {
 	return false
 }
 
-// A pattern's rule call: its path, generics and arguments; `null` for any
-// other pattern.
-fn rule_call_name(p: ref ModelPattern) -> String? {
-	return match p {
-		ModelPattern::RuleCall(_, path, _, _) => path_last(path)
-		else => null
-	}
-}
-
 impl Codegen {
 	// The steps of a sequence. One holding a cut `=>` is a cut scope: what
 	// was recorded before the cut does not compete with an error after it,
@@ -1271,12 +1262,12 @@ impl Codegen {
 			// `text(digit{2} raw_ident)` captures both, and through the
 			// ordinary sequence generator, so the whitespace between them is
 			// whatever it would be outside the `text`.
-			return self.capture_text(rule_path, args, is_lexical)
+			return self.capture_text(args, is_lexical)
 		} else if name == "bytes" && self.is_bytes() {
 			// `bytes(p)`: what `p` consumed, as bytes and unchecked - the
 			// byte grammar's `text(p)` without the check (ADR 25 D3). The
 			// validator rejects it in a text grammar.
-			return self.capture_bytes(rule_path, args, is_lexical)
+			return self.capture_bytes(args, is_lexical)
 		} else if name == "dec" {
 			// `dec<T>(p)`: the text `p` matched, read as a number.
 			//
@@ -1286,7 +1277,7 @@ impl Codegen {
 			// most of the point. `ParseError` turns an external error into its
 			// message (`FromExternalError`), so "number too large to fit in
 			// target type" arrives intact.
-			return self.capture_dec(rule_path, call_generics, args, is_lexical)
+			return self.capture_dec(call_generics, args, is_lexical)
 		} else if name == "intern" {
 			// `intern(p)`: the one builtin that takes an argument. The
 			// argument is an ordinary pattern, so `intern(until(";"))` and
@@ -1364,7 +1355,7 @@ impl Codegen {
 	}
 
 	// `text(p)`: what `p` consumed, as text.
-	fn capture_text(mut self, rule_path: ref Vec[Tok], args: ref Vec[Argument], is_lexical: bool) -> Vec[Tok] {
+	fn capture_text(mut self, args: ref Vec[Argument], is_lexical: bool) -> Vec[Tok] {
 		let rts = self.rts()
 		if args.len() == 0 {
 			return compile_error("`text` takes the pattern whose input to capture, and got none")
@@ -1400,7 +1391,7 @@ impl Codegen {
 	}
 
 	// `bytes(p)`: what `p` consumed, as bytes and unchecked.
-	fn capture_bytes(mut self, rule_path: ref Vec[Tok], args: ref Vec[Argument], is_lexical: bool) -> Vec[Tok] {
+	fn capture_bytes(mut self, args: ref Vec[Argument], is_lexical: bool) -> Vec[Tok] {
 		if args.len() == 0 {
 			return compile_error("`bytes` takes the pattern whose input to capture, and got none")
 		}
@@ -1416,7 +1407,7 @@ impl Codegen {
 	}
 
 	// `dec<T>(p)`: the text `p` matched, read as a number.
-	fn capture_dec(mut self, rule_path: ref Vec[Tok], call_generics: ref Vec[Vec[Tok]], args: ref Vec[Argument], is_lexical: bool) -> Vec[Tok] {
+	fn capture_dec(mut self, call_generics: ref Vec[Vec[Tok]], args: ref Vec[Argument], is_lexical: bool) -> Vec[Tok] {
 		let rts = self.rts()
 		if args.len() == 0 {
 			return compile_error("`dec` takes the pattern whose text to read, and got none")

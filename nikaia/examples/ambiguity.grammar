@@ -1,4 +1,6 @@
-grammar Ambiguous {
-    pub choice -> () = "a" -> { () } | "a" -> { () }
-    pub prefix -> () = "<" -> { () } | "<" "=" -> { () }
+grammar! {
+    grammar Ambiguous {
+        pub choice -> () = "a" -> { () } | "a" -> { () }
+        pub prefix -> () = "<" -> { () } | "<" "=" -> { () }
+    }
 }

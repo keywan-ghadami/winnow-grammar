@@ -826,16 +826,12 @@ pub fn str_lit(s: String) -> Vec[Tok] {
 pub fn lit_str(s: String) -> String {
 	let mut out = String()
 	out.push('"')
-	let cs: Vec[scalar] = s.scalars.collect()
-	let mut i = 0
-	while i < cs.len() {
-		let c = cs[i]
+	for c in s.scalars {
 		if c == '\'' {
 			out.push(c)
 		} else {
 			escape_debug(out, c)
 		}
-		i += 1
 	}
 	out.push('"')
 	return out
@@ -1340,7 +1336,7 @@ fn punct_tok(t: ref Tok) -> bool {
 
 // rustc's reserved names (`Ident::is_reserved`, edition 2021): the keywords,
 // the reserved ones and `_`.
-fn reserved_word(s: ref String) -> bool {
+fn reserved_word(s: String) -> bool {
 	let words = ["_", "as", "break", "const", "continue", "crate", "else", "enum", "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where", "while", "async", "await", "dyn", "abstract", "become", "box", "do", "final", "macro", "override", "priv", "typeof", "unsized", "virtual", "yield", "try"]
 	for w in words {
 		if w == s {

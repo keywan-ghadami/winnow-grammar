@@ -1273,16 +1273,6 @@ fn arguments_structure_eq(args1: ref Vec[Argument], args2: ref Vec[Argument]) ->
 	return true
 }
 
-fn same_toks_opt(a: ref Vec[Tok]?, b: ref Vec[Tok]?) -> bool {
-	return match a {
-		x => match b {
-			y => toks_eq(x, y)
-			null => false
-		}
-		null => b == null
-	}
-}
-
 // Computed bounds are the same only when written the same.
 fn same_dyn_bounds(d1: ref DynBounds?, d2: ref DynBounds?) -> bool {
 	return match d1 {

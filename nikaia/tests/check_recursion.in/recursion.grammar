@@ -1,0 +1,8 @@
+grammar! {
+    grammar IndirectRec {
+        pub a -> () = b "x" -> { () }
+        b -> () = a "y" -> { () } | "z" -> { () }
+        // Hidden: `c` reaches itself behind an element that may match nothing.
+        c -> () = "q"? c "r" -> { () } | "s" -> { () }
+    }
+}

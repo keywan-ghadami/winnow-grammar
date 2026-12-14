@@ -23,7 +23,7 @@ pub enum Tok {
 pub fn tokens(text: String) -> Vec[Tok] {
 	let bs = text.bytes
 	let mut lx = Lexer { bs: bs, pos: 0 }
-	return lx.list("")
+	return lx.list()
 }
 
 struct Lexer {
@@ -32,8 +32,8 @@ struct Lexer {
 }
 
 impl Lexer {
-	// Tokens up to the closing delimiter `close` (consumed), or to the end.
-	fn list(mut self, close: String) -> Vec[Tok] {
+	// Tokens up to a closing delimiter (consumed), or to the end.
+	fn list(mut self) -> Vec[Tok] {
 		let mut out: Vec[Tok] = []
 		while true {
 			self.skip_blank(out)
@@ -48,7 +48,7 @@ impl Lexer {
 			if c == '(' || c == '[' || c == '{' {
 				self.pos += 1
 				let open = self.bs[self.pos - 1..<self.pos].text_lossy()
-				let inner = self.list(closing(open))
+				let inner = self.list()
 				out.push(Tok::Group(open, inner))
 				continue
 			}
@@ -437,9 +437,7 @@ pub fn literal_value(lit: String) -> String {
 	}
 	if i < bs.len() && bs[i] == 'r' {
 		i += 1
-		let mut hashes = 0
 		while i < bs.len() && bs[i] == '#' {
-			hashes += 1
 			i += 1
 		}
 		let end = last_quote(bs)

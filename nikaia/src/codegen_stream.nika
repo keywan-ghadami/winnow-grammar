@@ -821,13 +821,8 @@ impl Codegen {
 			ModelPattern::Fold(f) => f.clone()
 			else => panic("the model checked that the path ends in a fold")
 		}
-		let mut item_rule = String()
-		let mut call_args: Vec[Argument] = []
-		match fold.pattern {
-			ModelPattern::RuleCall(_, rule_path, _, args) => {
-				item_rule = last_segment(rule_path)
-				call_args = args.clone()
-			}
+		let (item_rule, call_args) = match fold.pattern {
+			ModelPattern::RuleCall(_, rule_path, _, args) => (last_segment(rule_path), args.clone())
 			else => panic("the model checked that a streamed fold's item is a rule call")
 		}
 		let item_fn = self.step_name(f"__stream_{stream_rule}_item")
