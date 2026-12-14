@@ -21,7 +21,7 @@ Rust in the files it replaces.
 ## Running it
 
 Build Nikaia's compiler (`cargo build --release -p nikaia` in a Nikaia
-checkout of `develop`), then in this directory:
+checkout of `develop`, from 3c0fa5fdc on), then in this directory:
 
 ```sh
 nikaia run -- expand ../tests/values_test.rs     # each grammar! of the file as the Rust it expands to
@@ -104,9 +104,9 @@ The generated code runs all of it, as `transplant.sh` shows.
 ## Findings in Nikaia
 
 The language carried the whole port, and the compiler met defects on the
-way: each an internal error or a wrong refusal, each fixed in Nikaia with a
-test. Most are listed below. The five found first are in the history of
-this branch (a binding named `gen`, `text(..)` over unlike alternatives, a
+way: each an internal error, a wrong refusal or a warning about code it did
+not write, each fixed in Nikaia with a test. Most are listed below. The
+five found first are in the history of this branch (a binding named `gen`, `text(..)` over unlike alternatives, a
 user type named `ParseError`, lifetimes of `ref` parameters, a grammar
 called on a `Text`).
 
@@ -115,13 +115,10 @@ called on a `Text`).
 * Copyable values behind references: #3734, #3735, #3736, #3737.
 * Hash maps in public signatures and their seeds: #3733, #3750, #3751,
   #3752, #3777, #3778, #3779, #3781, #3782, #3783.
+* Warnings about code the program did not write: #3801 (a `let` over a field
+  of `self` refused as a move, NK1131, while NK1350 asked for exactly that),
+  #3802 (a `match` subject lowered in parentheses, rustc's `unused_parens`),
+  #3803 (an `Ok(())` after a body that has already left, rustc's
+  `unreachable`).
 
-Open, and visible here as warnings when the port is built:
-
-* #3801: a `let` over a field of `self` is refused as a move (NK1131),
-  though it is a view and NK1350 says so. `codegen.nika` copies
-  `self.current_rule` three times for it, and NK1350 warns about each copy.
-* #3802: a `match` on a field of a recursive type is lowered with
-  parentheses, so rustc warns `unused_parens` (`codegen_stream.nika`).
-* #3803: a function ending in a `match` that throws in every arm is lowered
-  with an `Ok(())` after it, so rustc warns `unreachable` (`frame.nika`).
+The port builds without a warning.
