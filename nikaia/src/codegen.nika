@@ -817,7 +817,8 @@ pub fn bool_lit(b: bool) -> Vec[Tok] {
 	return ident("false")
 }
 
-// `quote!(#s)` for a `&str`: `proc_macro2::Literal::string`.
+// `quote!(#s)` for a `&str`: `proc_macro::Literal::string` as rustc writes
+// it (`char::escape_debug`, `'` as it is).
 pub fn str_lit(s: String) -> Vec[Tok] {
 	return [Tok::Lit(lit_str(s))]
 }
@@ -829,13 +830,7 @@ pub fn lit_str(s: String) -> String {
 	let mut i = 0
 	while i < cs.len() {
 		let c = cs[i]
-		if c == '\u{0}' {
-			if i + 1 < cs.len() && cs[i + 1] >= '0' && cs[i + 1] <= '7' {
-				out.push_str("\\x00")
-			} else {
-				out.push_str("\\0")
-			}
-		} else if c == '\'' {
+		if c == '\'' {
 			out.push(c)
 		} else {
 			escape_debug(out, c)
@@ -885,20 +880,14 @@ fn escape_debug(mut out: String, c: scalar) {
 	}
 }
 
-// `syn::LitByteStr::new`: `proc_macro2::Literal::byte_string`.
+// `syn::LitByteStr::new`: `proc_macro::Literal::byte_string` as rustc
+// writes it (`<[u8]>::escape_ascii`: `\t` `\r` `\n` `\\` `\'` `\"`, the
+// printable ASCII as it is, any other byte `\xNN` in lower case).
 pub fn lit_byte_str(bs: ref Vec[u8]) -> String {
 	let mut out = String()
 	out.push_str("b\"")
-	let mut i = 0
-	while i < bs.len() {
-		let b = bs[i]
-		if b == 0 {
-			if i + 1 < bs.len() && bs[i + 1] >= '0' && bs[i + 1] <= '7' {
-				out.push_str("\\x00")
-			} else {
-				out.push_str("\\0")
-			}
-		} else if b == '\t' {
+	for b in bs {
+		if b == '\t' {
 			out.push_str("\\t")
 		} else if b == '\n' {
 			out.push_str("\\n")
@@ -906,14 +895,15 @@ pub fn lit_byte_str(bs: ref Vec[u8]) -> String {
 			out.push_str("\\r")
 		} else if b == '"' {
 			out.push_str("\\\"")
+		} else if b == '\'' {
+			out.push_str("\\'")
 		} else if b == '\\' {
 			out.push_str("\\\\")
 		} else if b >= 0x20 && b <= 0x7e {
 			out.push(scalar::from(b as i64))
 		} else {
-			out.push_str(f"\\x{b:02X}")
+			out.push_str(f"\\x{b:02x}")
 		}
-		i += 1
 	}
 	out.push('"')
 	return out
