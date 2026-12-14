@@ -273,7 +273,7 @@ impl Codegen {
 	pub fn ctx_param(ref self, bound: ref Vec[Tok]) -> Vec[Tok] {
 		if self.dual {
 			let emits = self.emits_bound()
-			let rule = self.current_rule.clone()
+			let rule = self.current_rule
 			let shelves = self.shelves_bound(rule)
 			return q("__WgC: ::winnow_grammar::Ctx<State: ::std::fmt::Debug + Clone #bound> #emits #shelves", [("bound", bound.clone()), ("emits", emits), ("shelves", shelves)])
 		}
@@ -371,7 +371,7 @@ impl Codegen {
 	// (`Emits`, ADR 28), for the rule being generated. Empty where no emit
 	// lies below the rule.
 	pub fn emits_bound(ref self) -> Vec[Tok] {
-		let rule = self.current_rule.clone()
+		let rule = self.current_rule
 		let mut out: Vec[Tok] = []
 		for item in self.rule_emit_items(rule) {
 			append(out, q("+ ::winnow_grammar::Emits<#item>", [("item", ty_toks(item))]))
@@ -446,7 +446,7 @@ impl Codegen {
 	// (ADR 28) and whose `shelve` the step's shelf (ADR 30); otherwise the
 	// `&mut ParseContext` itself.
 	pub fn state_binding(ref self, input: ref Vec[Tok]) -> Vec[Tok] {
-		let rule = self.current_rule.clone()
+		let rule = self.current_rule
 		if self.rule_emit_items(rule).len() == 0 && !self.shelves(rule) {
 			return q("let _state = ::winnow_grammar::Ctx::cx_mut(&mut #input.state);", [("input", input.clone())])
 		}
