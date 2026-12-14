@@ -746,6 +746,27 @@ mod tests {
     }
 
     #[test]
+    fn an_each_item_takes_a_sink_only_where_an_action_emits() {
+        // Nikaia #3469: every item set up an `Emitting` context and took a
+        // sink from the spare, although nothing could fill it. The steps
+        // around the fold (prefix, suffix) keep theirs: they run once a
+        // stream, not once an item.
+        let doc = |emit: proc_macro2::TokenStream| {
+            generated(quote! {
+                #[stream(each)]
+                pub doc -> usize = "[" n:fold(entry, || 0usize, |n: usize, _e: &str| n + 1) "]" -> { n }
+                entry -> &'a str = k:raw_ident ";" -> { #emit k }
+            })
+        };
+        let wrapped = |code: &str| code.matches("stream :: emitting (").count();
+        let quiet = doc(quote! {});
+        let emits = doc(quote! { _state.emit(k); });
+        assert!(quiet.contains("_reader_each"), "{quiet}");
+        // Each entry's item step (plain, held, async…) drops its wrapper.
+        assert!(wrapped(&emits) > wrapped(&quiet), "{quiet}");
+    }
+
+    #[test]
     fn a_captured_until_is_its_scan_without_a_second_cut() {
         // Nikaia #3550: `take` around the scan cut the input again with
         // winnow's checked `split_at`.

@@ -5,6 +5,15 @@
 
 ### Changed
 
+- **An `_each` item parses unwrapped where nothing emits or shelves
+  (Nikaia #3469).** Where no action below a stream rule emits (ADR 28) or
+  shelves (ADR 30), the item step of `_reader_each` no longer parses inside
+  `rt::stream::emitting`: no `Emitting` context, no sink taken from the
+  spare, drained and given back, every item. The steps around the fold
+  keep theirs; they run once a stream. Callgrind at opt-level 3 on
+  Nikaia's scrubber, 1.04M items in 5.0 MB, output identical: the driver's
+  own cost 176.6 to 101.1 million instructions, the total 587.9 to 515.0.
+
 - **`bytes(until(t))` and `text(until(t))` are the scan, without a second
   cut (Nikaia #3550).** The skip of `until(t)` already yields what it
   consumed, but a capture wrapped it in winnow's `take`, which resets the
