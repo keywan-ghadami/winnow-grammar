@@ -18,9 +18,9 @@ mkdir -p "$out"
 cd "$here"
 for f in "$root"/tests/*.rs "$root"/tests/ui/*.rs "$root"/benches/*.rs "$root"/benches/shared/*.rs "$root"/examples/*.rs; do
 	grep -q 'grammar!' "$f" || continue
-	"$nk" run -- expand "$f" > "$out/ours.txt" 2>&1
+	"$nk" run -- expand "$f" > "$out/ours.txt" 2> "$out/ours-err.txt"
 	"$oracle" compare "$f" "$out/ours.txt" >> "$out/expand.log" 2>&1
-	"$nk" run -- check "$f" > "$out/ours-check.txt" 2>&1
+	"$nk" run -- check "$f" > "$out/ours-check.txt" 2> "$out/ours-err.txt"
 	"$oracle" check "$f" > "$out/theirs-check.txt" 2>&1
 	if cmp -s "$out/ours-check.txt" "$out/theirs-check.txt"; then
 		echo "$f: same" >> "$out/check.log"
