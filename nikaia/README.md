@@ -1,179 +1,127 @@
 # winnow-grammar, written in Nikaia (experiment)
 
-winnow-grammar - reading a grammar, checking it, running it and generating
-the Rust parser for it - written in
-[Nikaia](https://github.com/Nikaia-Foundation/Nikaia) instead of Rust. It is an experiment: what part of this crate can be said in
-Nikaia today, how close it comes to the Rust original, and where Nikaia's
-compiler stops.
+The `grammar!` macro of this crate (its reader, checks and code generator)
+ported file by file to [Nikaia](https://github.com/Nikaia-Foundation/Nikaia).
+For every grammar of the crate, the port writes the same Rust as the macro,
+token for token, and refuses the same grammars with the same message. The
+crate's tests, benches and examples, with each `grammar!` replaced by the
+Rust the port wrote, build and pass as they do with the macro.
 
 | Rust crate | here |
 | :--- | :--- |
-| `winnow-grammar-model/src/parser.rs` (the DSL, read through `syn`) | `src/meta.nika`: the DSL as a Nikaia `grammar` |
-| `winnow-grammar-model/src/model.rs` | `src/model.nika` |
-| `validator.rs`, `analysis.rs` (compile errors of a grammar) | `src/check.nika` |
-| `winnow-grammar-macros` (code generation to winnow) | `src/codegen.nika` and its runtime `src/codegen_rt.nika`; `src/run.nika`, an interpreter besides |
+| `winnow-grammar-model/src/parser.rs` (the DSL, read through `syn`) | `src/parser.nika`, over the tokens of `src/rust.nika` |
+| `winnow-grammar-model/src/model.rs`, `model/backend.rs` | `src/model.nika`, `src/builtins.nika` |
+| `analysis.rs`, `first_bytes.rs`, `frame.rs`, `stream.rs`, `validator.rs` | `src/analysis.nika`, `first_bytes.nika`, `frame.nika`, `streams.nika`, `validator.nika` |
+| `winnow-grammar-macros/src/codegen/{mod,rule,expr,variants,edge,fixed,stream}.rs` | `src/codegen.nika`, `codegen_rule.nika`, `codegen_expr.nika`, `codegen_variants.nika`, `codegen_edge.nika`, `codegen_fixed.nika`, `codegen_stream.nika` |
+| `quote!`, `syn`'s printing, `proc_macro`'s `to_string` | `q`, `ty_toks`, `expr_toks`, `display`, `rustc_display` in `src/codegen.nika` |
 
-The grammar of grammars is itself a grammar: `Meta` in `src/meta.nika` reads
-`grammar! { grammar Name { ... } }` text, and Nikaia compiles that grammar -
-through winnow-grammar - into a parser. winnow-grammar reads itself.
+The port has about 15,000 lines of Nikaia, against about 14,500 lines of
+Rust in the files it replaces.
 
 ## Running it
 
 Build Nikaia's compiler (`cargo build --release -p nikaia` in a Nikaia
-checkout), then in this directory:
+checkout of `develop`), then in this directory:
 
 ```sh
-nikaia run -- show  examples/calc.grammar          # the grammar as the model reads it
-nikaia run -- check examples/recursion.grammar     # what winnow-grammar would refuse
-nikaia run -- parse examples/calc.grammar expr "2 * (x + 1)"
-nikaia run -- rust  examples/calc.grammar          # the Rust module for the grammar
-nikaia run -- corpus ../tests/*.rs                 # every grammar! { } in Rust files
-nikaia run -- transplant ../tests/values_test.rs   # the file with its grammar! blocks generated
-nikaia test                                        # tests/: output tests
-(cd rust-check && cargo run)                       # the generated calc and json parsers, compiled and run
+nikaia run -- expand ../tests/values_test.rs     # each grammar! of the file as the Rust it expands to
+nikaia run -- check  examples/recursion.grammar  # each grammar! read and checked: the macro's error, or nothing
+nikaia run -- show   examples/calc.grammar       # each grammar! as the reader read it, written back
+nikaia run -- transplant ../tests/args.rs        # the file with each grammar! replaced by its expansion
+nikaia test                                      # tests/: show, check and expand on the examples
+./compare.sh                                     # every grammar! of the crate, port against macro
+./transplant.sh                                  # the crate's tests on the port's Rust
 ```
 
 ```text
-$ nikaia run -- parse examples/calc.grammar expr "1 + 2 + 3"
-(expr (expr (expr (term (atom (i64 "1")))) (term (atom (i64 "2")))) (term (atom (i64 "3"))))
-$ nikaia run -- parse examples/calc.grammar expr "2 * (x +"
-error: expected operand; found end of input at line 1, column 9
+$ nikaia run -- check examples/recursion.grammar
+=== 0
+error: Indirect left recursion detected (unsupported): a -> b -> a
 ```
 
-## What it does
+## How it is checked
 
-**Reading (`meta.nika`).** `use ...;` and the other `;` declarations, attributes,
-`pub`, the optional `rule`, `extern rule`, generics, parameters, `-> Type`,
-`# "label"` on a rule and on an alternative, `=` and `@=`, `|`, bindings,
-string and character literals, calls with generics and positional or named
-arguments, groups, `[ ]`, `{ }`, `?`, `*`, `+`, `{n,m}`, `p @ span`,
-`peek`, `not`, `if(cond, "what")`, `=>` and actions. Rust inside a grammar
-(types, actions, guards, value arguments) is cut out as balanced text and kept
-as written. Where the Rust parser decides by tokens, this one decides the same
-way: an item ends at `name =`, `name @=`, `pub` and `rule`; parentheses after a
-name are its arguments only after generics, with a named argument, after a
-built-in that takes one, or where they mention a value in scope - otherwise
-they are a group, so `s:raw_ident ("." "x")?` binds the identifier
-(`parse_rule_call`, `src/calls.nika`); `{..}` after a pattern is a bound only
-where it starts with an integer or a value (`starts_repeat_bounds`); an
-argument for a parameter with a type other than `Rule<..>` is a value, as
-written (`resolve_value_arguments`).
+**`compare.sh`** takes every file of `tests/`, `tests/ui/`, `benches/` and
+`examples/` that holds a `grammar!`: 119 files with 288 grammars. 63 of
+them are in `tests/ui`, and the macro refuses 54 of those. For each grammar
+it compares:
 
-**On this crate's own grammars** the `corpus` command reads every
-`grammar! { }` in `tests/`, `benches/` and `examples/`: **220 of 220** are read,
-and the checks report nothing on them.
+* **`expand`**: the port's Rust against the macro's, read as tokens. A grammar
+  the macro refuses must be refused with the same message.
+* **`check`**: the verdict of the reader and the checks alone.
 
-**Checking (`check.nika`).** A rule defined twice; a call of a name that is no
-rule, parameter or built-in; indirect left recursion; left recursion hidden
-behind an element that may match nothing; a syntactic rule reached from `WS`;
-an alternative identical to, or begun by, an earlier one whose action cannot
-fail. Where the crate has a message, the message is the crate's: on
-`tests/ui/ambiguity.rs`, `recursion.rs` and `ws_cycle.rs` the output is the
-`.stderr` line of the trybuild test.
+The macro's side is the crate's own generator, run inside rustc as a proc
+macro (`oracle/inrustc`). That matters where the generator turns tokens into
+text: a guard without a message shows its condition, and rustc prints that
+as `` `super :: plain(x, flow)` ``, which no program outside rustc does.
+`oracle/` holds the same generator outside rustc, for a quick look at one
+file (`oracle expand FILE.rs`).
 
-**Running (`run.nika`).** The model is walked while the input is read:
-ordered choice, the cut, lexical and syntactic rules with the grammar's own
-`WS` or plain whitespace, direct left recursion grown from its seed (as the
-crate turns it into a loop), `# "label"` in messages, the furthest failure
-with what was expected there, and the common built-ins (`ident`, the integer
-and float types, `digit`/`digit1` and the other classes, `string`, `any`,
-`eof`, `line_ending`, `list`, `paren`, `text`, `dec`, `count`, `until`).
-Actions are Rust and are not run: a parse yields the tree the actions would
-have been given, a node per rule call and per built-in token.
+Result: **288 of 288 grammars the same, 119 of 119 files the same in
+`check`**.
 
-**Generating Rust (`codegen.nika`).** `rust FILE` writes one Rust module per
-grammar, named after it: a function per rule over `&mut &str`, and for every
-public rule without parameters `parse_RULE()` (a `winnow::Parser`) and
-`parse_RULE_text(text) -> Result<T, String>`, the error rendered as
-"expected one of ...; found ... at line L, column C". Its only dependency is
-`winnow` 1.0; what the crate's runtime does is a small module `__rt` written
-into each output (`codegen_rt.nika`): ordered choice, the cut as
-`ErrMode::Cut`, the furthest failure with what was expected there, labels,
-repetitions, `peek`/`not`/guards, the built-ins. Actions, guards, types and
-value arguments are the Rust as written. What the crate does and this
-generator does too:
+**`transplant.sh`** copies the crate and replaces each `grammar!` in its
+tests, benches and examples with the port's Rust. A grammar the macro
+refuses becomes the `compile_error!` the macro writes. It then runs
+`cargo test --features rayon` on the copy. The copy is built in edition
+2024, the edition of the macro crate. The tokens the macro writes carry that
+edition (`Span::mixed_site()`), and with it the lifetimes their
+`impl Parser` results capture. The same tokens in a 2021 file would capture
+none (`ref_param_test`, E0700).
 
-* lexical and syntactic rules, the grammar's own `WS` or the default;
-* direct left recursion turned into a loop from its seed;
-* what a sequence yields (`()`, its one binding, or a tuple of them), and
-  that an unbound group's alternatives may yield unlike values;
-* a repetition of a character class (`digit{1,2}`, `any*`) yields the text
-  it matched, any other one a `Vec`;
-* rule parameters: `Rule<T>` and untyped ones take a parser, typed ones a
-  value; named and positional arguments;
-* `fold` (with `sep`, `min`, `max`, and in place when the step takes
-  `&mut`), `par_fold` (in sequence, the merge unused, as without `rayon`),
-  `recover`, `until`, `frame_end` (the boundary of the grammar's `#[frame]`),
-  `list`, `paren`, `brace`, `[..]`, `{..}`, `text`, `dec`, `count`, `intern`,
-  `p @ span`, `@=`, `# "label"`.
+Result: **598 passed, 0 failed, 38 ignored**, the same as the crate with
+the macro. The 8 benches also build (`cargo bench --no-run`).
 
-What it cannot write is a `compile_error!` in the module, with the reason, and
-on stderr: `extern rule` (a parser written by hand), byte input (`byte`,
-`bytes`), Rust parsers of the crate's input type (`super::f`).
+## What the port does not carry
 
-**On this crate's own grammars:**
+* **Spans.** The port's tokens have no source positions. Where the macro
+  reports an error at a place in the grammar, the port reports the same
+  message without the place. `transplant` writes a refused grammar as a
+  `compile_error!` without the macro's span.
+* **Hygiene.** The macro's `Span::mixed_site()` identifiers are plain names
+  once written into a file. No test of the crate tells the two apart.
+* **Unusual characters in literals.** `escape_debug` covers the controls, the
+  C1 block and the soft hyphen. Other characters Rust counts as not printable
+  (`char::escape_debug` uses a full table) are written as they are. None
+  occurs in the crate's grammars.
 
-* `corpus`: **207 of 220** grammars are generated without a `compile_error!`;
-  the 13 others are the three kinds just named.
-* `transplant` writes each test, bench and example file of this crate with
-  its `grammar!` blocks replaced by the generated modules. Compiled with
-  `cargo build --keep-going`, **78 of the 98** files with a grammar have no
-  error inside the generated code. The other 20 use what a generator over
-  `&str` does not have: the crate's parse state (`_state` in actions, 45
-  of the remaining errors), its diagnostics API, byte input, or a rule
-  refused above. Outside the generated code, most of those files' tests
-  call the crate's own API (`ParseContext`, `Diagnose`, ...) and do not
-  build, as expected.
-* `rust-check/` compiles the generated `calc` and `json` parsers and runs
-  them: precedence, left associativity, a label in the error, a comment
-  through `WS`, and a cut that stops the other alternatives.
+## The interpreter, gone
 
-## What it does not do
+An earlier version of this experiment had its own reader, checks, a
+generator over plain `winnow` and an interpreter (`run.nika`) that walked a
+grammar over an input. It is removed:
 
-* The crate's `ParseContext` (state, `#[stream]`, diagnostics modes),
-  interning (`ident` and `intern` yield a `String` here, not a `Symbol`) and
-  byte input are not generated.
-* The interpreter (`parse`) does not evaluate actions, guards and computed
-  bounds (they are Rust); the generated code does.
-* Not interpreted: `#[stream]`, `#[frame]`, `fold`/`par_fold`, `recover`,
-  `extern rule`, `state`, interning, byte input. Their syntax is read; the
-  interpreter refuses the built-ins and `extern rule` by name and ignores the
-  attributes.
-* The checks are those of the table above, not all of `validator.rs`.
+* **The crate has no interpreter**, so there is nothing of it to port. This
+  port is the crate's macro, checked against it.
+* **The interpreter could not run a grammar as the crate means it.** Actions,
+  guards and computed bounds are Rust, so it could only build a tree of what
+  the actions would have been given. `#[stream]`, `#[frame]`, `fold`,
+  `par_fold`, `recover`, `state`, interning and byte input were read but not
+  run.
+
+The generated code runs all of it, as `transplant.sh` shows.
 
 ## Findings in Nikaia
 
-The language carried the whole port; what stopped it were five compiler
-defects, each an internal compiler error (`NK1343`) rather than a message.
-All five are fixed on Nikaia's branch `claude/optimistic-fermi-bya879`
-(not yet on `develop`), each with a test in `tests/compiler/tests/`, and
-the code here is written the plain way again; it builds only with a
-compiler from that branch.
+The language carried the whole port, and the compiler met defects on the
+way: each an internal error or a wrong refusal, each fixed in Nikaia with a
+test. Most are listed below. The five found first are in the history of
+this branch (a binding named `gen`, `text(..)` over unlike alternatives, a
+user type named `ParseError`, lifetimes of `ref` parameters, a grammar
+called on a `Text`).
 
-1. **A binding named `gen` in a grammar** (`gen:Generics?`) was emitted once
-   as `gen` and once as `r#gen`. Fixed: the pattern and the action's prelude
-   escape it alike (`grammar_binding_named_like_a_rust_keyword`).
-2. **Alternatives of different types inside `text(..)`**
-   (`CharLit`, `t:text("\\" (x:any if(x != '\''))+ | any)`) became a span over a
-   choice whose arms yield different tuples. Fixed: only names the action can
-   read make a `text(..)` a binding one
-   (`grammar_text_over_unlike_alternatives`).
-3. **A struct of ours named `ParseError`** beside a grammar called from a
-   `throws` function met the grammar's `ParseError` in one `?`. The
-   specification does not reserve the name, so both stay: the entries' error
-   is then recorded as `grammar::ParseError` (`run.nika` throws its own
-   `ParseError` again; `grammar_entry_beside_an_own_parse_error`).
-4. **Lifetimes of `ref` parameters**: with `Machine { bs: ref Bytes, .. }`,
-   storing a number or a `.clone()` of a part of `g: ref Grammar` (a field
-   of a type declared in `model.nika`, or `name` bound from
-   `Pat::Call(name, ..)`) into `m` tied `g` to the machine's input. Fixed in
-   the views analysis (`views_a_number_stored_does_not_tie_its_source`,
-   `views_a_part_of_a_type_declared_beside_does_not_tie_it`).
-5. **A grammar called on a `Text`** (`Meta::file(block)` in `transplant`,
-   `block` an element of a list of lines): `Text` did not satisfy the
-   runtime's `Source`. Fixed (`grammar_entry_on_an_element_of_a_list`).
+* Keeping and lifetimes: #3730, #3731, #3738, #3780 (the keep plan put an
+  owned `String` a variant moves into the function's keep).
+* Copyable values behind references: #3734, #3735, #3736, #3737.
+* Hash maps in public signatures and their seeds: #3733, #3750, #3751,
+  #3752, #3777, #3778, #3779, #3781, #3782, #3783.
 
-Found on the way and fixed there too: `rest.split_once(block)` counted
-`block` as kept (`NK2105`), as the text methods' patterns were a list of
-names that missed `split_once`; and `text.bytes()` (a sequence) was accepted
-for a `ref Bytes` parameter and became Rust that did not compile.
+Open, and visible here as warnings when the port is built:
+
+* #3801: a `let` over a field of `self` is refused as a move (NK1131),
+  though it is a view and NK1350 says so. `codegen.nika` copies
+  `self.current_rule` three times for it, and NK1350 warns about each copy.
+* #3802: a `match` on a field of a recursive type is lowered with
+  parentheses, so rustc warns `unused_parens` (`codegen_stream.nika`).
+* #3803: a function ending in a `match` that throws in every arm is lowered
+  with an `Ok(())` after it, so rustc warns `unreachable` (`frame.nika`).
