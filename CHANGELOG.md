@@ -5,6 +5,15 @@
 
 ### Changed
 
+- **An `_each` item parses unwrapped where nothing emits or shelves
+  (Nikaia #3469).** Where no action below a stream rule emits (ADR 28) or
+  shelves (ADR 30), the item step of `_reader_each` no longer parses inside
+  `rt::stream::emitting`: no `Emitting` context, no sink taken from the
+  spare, drained and given back, every item. The steps around the fold
+  keep theirs; they run once a stream. Callgrind at opt-level 3 on
+  Nikaia's scrubber, 1.04M items in 5.0 MB, output identical: the driver's
+  own cost 176.6 to 101.1 million instructions, the total 587.9 to 515.0.
+
 - **A capture begins where its pattern does (Nikaia #3192).** The fast
   pass's first-byte guard (`first_bytes`) gave no set to `text(p)`,
   `bytes(p)`, `intern(p)` and `dec<T>(p)`, since a builtin called with

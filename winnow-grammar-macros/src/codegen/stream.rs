@@ -1102,7 +1102,8 @@ impl Codegen<'_> {
     }
 
     /// The item step's call of its item function, binding `__v`. Under
-    /// `_each` the item parses with a sink for what its actions emit, typed
+    /// `_each`, where an action below the stream rule emits or shelves
+    /// (`sink`), the item parses with a sink for what its actions emit, typed
     /// by the items with the window's lifetime, bound as `__wg_sink`; the
     /// tap hands it to `each` before the item, where the fold takes it
     /// (ADR 28).
@@ -1590,48 +1591,37 @@ fn each_tap(each: bool, sink: bool, held: bool) -> (TokenStream, TokenStream, To
             return ::core::result::Result::Ok(::core::ops::ControlFlow::Break(__b));
         }
     };
-    // `_reader_each` with no sink (`item_parse`): nothing was emitted, so
-    // the caller sees the item alone.
-    if each && !sink {
-        return (
-            quote_spanned! {span=>
-                if let ::core::ops::ControlFlow::Break(__b) = #see_v {
-                    __broken = ::core::option::Option::Some(__b);
-                    return ::core::result::Result::Err(::winnow_grammar::rt::stream::Fail::Stop);
-                }
-            },
-            quote! {},
-            stopped,
-        );
+    if !each {
+        return (quote! {}, quote! {}, quote! {});
     }
     // `_reader_each`: the caller sees the item before the step takes it,
-    // and may stop the parse there - and before the item, what its parse
-    // emitted (ADR 28).
-    if each {
-        (
-            quote_spanned! {span=>
-                for __e in __wg_sink.drain() {
-                    if let ::core::ops::ControlFlow::Break(__b) = #see_e {
-                        __broken = ::core::option::Option::Some(__b);
-                        return ::core::result::Result::Err(::winnow_grammar::rt::stream::Fail::Stop);
-                    }
-                }
-                __wg_sink.recycle(&mut __wg_spare);
-                if let ::core::ops::ControlFlow::Break(__b) = #see_v {
+    // and may stop the parse there (ADR 28).
+    let see_item = quote_spanned! {span=>
+        if let ::core::ops::ControlFlow::Break(__b) = #see_v {
+            __broken = ::core::option::Option::Some(__b);
+            return ::core::result::Result::Err(::winnow_grammar::rt::stream::Fail::Stop);
+        }
+    };
+    // With no sink (`item_parse`) nothing was emitted: the caller sees the
+    // item alone, and there is no room to give back.
+    if !sink {
+        return (see_item, quote! {}, stopped);
+    }
+    // With one, before the item, what its parse emitted.
+    (
+        quote_spanned! {span=>
+            for __e in __wg_sink.drain() {
+                if let ::core::ops::ControlFlow::Break(__b) = #see_e {
                     __broken = ::core::option::Option::Some(__b);
                     return ::core::result::Result::Err(::winnow_grammar::rt::stream::Fail::Stop);
                 }
-            },
-            quote_spanned! {span=> __wg_sink.recycle(&mut __wg_spare); },
-            quote_spanned! {span=>
-                if let ::core::option::Option::Some(__b) = __broken.take() {
-                    return ::core::result::Result::Ok(::core::ops::ControlFlow::Break(__b));
-                }
-            },
-        )
-    } else {
-        (quote! {}, quote! {}, quote! {})
-    }
+            }
+            __wg_sink.recycle(&mut __wg_spare);
+            #see_item
+        },
+        quote_spanned! {span=> __wg_sink.recycle(&mut __wg_spare); },
+        stopped,
+    )
 }
 
 /// The parameter of a step closure that takes what the stream's buffer
