@@ -638,6 +638,9 @@ pub fn is_rule_type(ty: ref Vec[Tok]) -> bool {
 			Tok::Lit(_) => if depth == 0 {
 				return false
 			}
+			Tok::Text(_) => if depth == 0 {
+				return false
+			}
 		}
 		i += 1
 	}

@@ -151,6 +151,8 @@ fn action_inlines(action: ref Vec[Tok], input: String) -> bool {
 			Tok::Punct(p, _) => p != "?"
 			Tok::Group(_, inner) => action_inlines(inner, input)
 			Tok::Lit(_) => true
+			// Generated Rust; an action is read from the grammar.
+			Tok::Text(_) => false
 		}
 		if !ok {
 			return false

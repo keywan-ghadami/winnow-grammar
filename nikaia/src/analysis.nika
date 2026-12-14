@@ -1084,6 +1084,8 @@ fn action_may_fail(action: ref Vec[Tok]) -> bool {
 			Tok::Punct(mark, _) => mark == "?"
 			Tok::Group(_, inner) => action_may_fail(inner)
 			Tok::Lit(_) => false
+			// Generated Rust; an action is read from the grammar.
+			Tok::Text(_) => false
 		}
 		if hit {
 			return true

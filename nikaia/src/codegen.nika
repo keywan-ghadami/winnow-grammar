@@ -706,40 +706,64 @@ impl Codegen {
 // grammar's text (`Vec<Vec<u8>>` closes with two `>`, `|| 0` is `| |`).
 
 pub fn q(template: String, holes: ref Vec[(String, Vec[Tok])]) -> Vec[Tok] {
-	return fill(spaced(tokens(template.clone()), 0), holes)
+	let mut out = String()
+	let mut at = Spacing { first: true, joint: false }
+	if template.contains("//") || template.contains("/*") {
+		render(out, at, spaced(tokens(template.clone()), 0), holes)
+	} else {
+		let mut lx = Lexer { bs: template.bytes, pos: 0 }
+		lx.template(out, at, holes)
+	}
+	return [Tok::Text(out)]
 }
 
-fn fill(ts: ref Vec[Tok], holes: ref Vec[(String, Vec[Tok])]) -> Vec[Tok] {
-	let mut out: Vec[Tok] = []
+// Where a token sequence being written out stands: whether nothing has been
+// written yet, and whether the last token written is joined to the next.
+struct Spacing {
+	first: bool,
+	joint: bool,
+}
+
+// The template's tokens written out as `display` writes them, each `#name`
+// as the tokens of the hole `name`, in the same sequence: a hole's tokens are
+// spaced from their neighbours as if they had been written there.
+fn render(mut out: String, mut at: Spacing, ts: ref Vec[Tok], holes: ref Vec[(String, Vec[Tok])]) {
 	let mut i = 0
 	while i < ts.len() {
 		if is_punct_tok(ts[i], "#") && i + 1 < ts.len() {
 			let name = match ts[i + 1] {
-				Tok::Ident(s) => s.clone()
+				Tok::Ident(s) => s
 				else => ""
 			}
 			if name != "" {
 				let mut found = false
 				for (h, toks) in holes {
 					if !found && h == name {
-						append(out, toks)
+						for t in toks {
+							write_tok(out, at, t)
+						}
 						found = true
 					}
 				}
 				if !found {
-					out.push(Tok::Ident(f"__missing_hole_{name}"))
+					write_tok(out, at, Tok::Ident(f"__missing_hole_{name}"))
 				}
 				i += 2
 				continue
 			}
 		}
 		match ts[i] {
-			Tok::Group(d, inner) => out.push(Tok::Group(d.clone(), fill(inner, holes)))
-			else => out.push(ts[i].clone())
+			Tok::Group(d, inner) => {
+				space(out, at)
+				let mut inside = String()
+				let mut in_at = Spacing { first: true, joint: false }
+				render(inside, in_at, inner, holes)
+				group(out, d, inside)
+			}
+			else => write_tok(out, at, ts[i])
 		}
 		i += 1
 	}
-	return out
 }
 
 // One identifier.
@@ -915,37 +939,68 @@ pub fn display(ts: ref Vec[Tok]) -> String {
 }
 
 fn display_into(mut out: String, ts: ref Vec[Tok]) {
-	let mut joint = false
-	let mut first = true
+	let mut at = Spacing { first: true, joint: false }
 	for t in ts {
-		if !first && !joint {
-			out.push_str(" ")
-		}
-		first = false
-		joint = false
-		match t {
-			Tok::Ident(s) => out.push_str(s)
-			Tok::Lit(s) => out.push_str(s)
-			Tok::Punct(s, j) => {
+		write_tok(out, at, t)
+	}
+}
+
+// The space before a token: none before the first, none after a joined
+// punctuation character.
+fn space(mut out: String, mut at: Spacing) {
+	if !at.first && !at.joint {
+		out.push_str(" ")
+	}
+	at.first = false
+	at.joint = false
+}
+
+// One token written out after those `at` describes; empty text is none.
+fn write_tok(mut out: String, mut at: Spacing, t: ref Tok) {
+	match t {
+		Tok::Text(s) => {
+			if s.len() > 0 {
+				space(out, at)
 				out.push_str(s)
-				joint = j
-			}
-			Tok::Group(open, inner) => {
-				if open == "{" {
-					out.push_str("{")
-					if inner.len() > 0 {
-						out.push_str(" ")
-						display_into(out, inner)
-						out.push_str(" ")
-					}
-					out.push_str("}")
-				} else {
-					out.push_str(open)
-					display_into(out, inner)
-					out.push_str(closing(open))
-				}
 			}
 		}
+		Tok::Ident(s) => {
+			space(out, at)
+			out.push_str(s)
+		}
+		Tok::Lit(s) => {
+			space(out, at)
+			out.push_str(s)
+		}
+		Tok::Punct(s, j) => {
+			space(out, at)
+			out.push_str(s)
+			at.joint = j
+		}
+		Tok::Group(open, inner) => {
+			space(out, at)
+			let mut inside = String()
+			display_into(inside, inner)
+			group(out, open, inside)
+		}
+	}
+}
+
+// A group written out around its inside, already written: a brace group's
+// inside between spaces, unless it is empty.
+fn group(mut out: String, open: String, inside: String) {
+	if open == "{" {
+		if inside.len() > 0 {
+			out.push_str("{ ")
+			out.push_str(inside)
+			out.push_str(" }")
+		} else {
+			out.push_str("{}")
+		}
+	} else {
+		out.push_str(open)
+		out.push_str(inside)
+		out.push_str(closing(open))
 	}
 }
 
@@ -1092,6 +1147,7 @@ fn after_operand(out: ref Vec[Tok]) -> bool {
 		Tok::Lit(_) => true
 		Tok::Group(_, _) => true
 		Tok::Punct(p, _) => p == "?"
+		Tok::Text(_) => true
 	}
 }
 
@@ -1273,6 +1329,7 @@ fn rustc_display_into(mut out: String, ts: ref Vec[Tok]) {
 					out.push_str(closing(open))
 				}
 			}
+			Tok::Text(s) => out.push_str(s)
 		}
 		if i + 1 < ts.len() && !joint && space_between(ts[i], ts[i + 1]) {
 			out.push_str(" ")

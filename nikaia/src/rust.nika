@@ -16,6 +16,11 @@ pub enum Tok {
 	Lit(String),
 	// `(`, `[` or `{`, and what is inside.
 	Group(String, Vec[Tok]),
+	// Tokens already written out as `display` writes them: what `q` builds.
+	// The generator hands its output on as text, so a fragment set into a
+	// template is copied once as text, not taken apart and rebuilt token by
+	// token. Empty text is no token at all.
+	Text(String),
 }
 
 // The text of a Rust file or snippet as tokens. What is not Rust (an
@@ -145,6 +150,134 @@ impl Lexer {
 			}
 			break
 		}
+	}
+
+	// A `q` template written out as `display` writes its tokens spaced for
+	// `quote!` (`spaced` mode 0), each `#name` as the hole's tokens, up to a
+	// closing delimiter (consumed) or the end: the template read once,
+	// straight to text, without a token for each piece. A template with a
+	// comment is not read here (`q` reads it as tokens).
+	fn template(mut self, mut out: String, mut at: Spacing, holes: ref Vec[(String, Vec[Tok])]) {
+		while true {
+			while self.pos < self.bs.len() && is_blank(self.bs[self.pos]) {
+				self.pos += 1
+			}
+			if self.pos >= self.bs.len() {
+				return
+			}
+			let c = self.bs[self.pos]
+			if c == ')' || c == ']' || c == '}' {
+				self.pos += 1
+				return
+			}
+			if c == '(' || c == '[' || c == '{' {
+				self.pos += 1
+				let mut inside = String()
+				let mut in_at = Spacing { first: true, joint: false }
+				self.template(inside, in_at, holes)
+				space(out, at)
+				group(out, opening(c), inside)
+				continue
+			}
+			if c == '\'' {
+				let mut ts: Vec[Tok] = []
+				self.quote(ts)
+				for t in ts {
+					write_tok(out, at, t)
+				}
+				continue
+			}
+			if c == '"' {
+				space(out, at)
+				out.push_str(self.string(self.pos))
+				continue
+			}
+			if is_digit(c) {
+				space(out, at)
+				out.push_str(self.number())
+				continue
+			}
+			if is_id_start(c) {
+				let start = self.pos
+				space(out, at)
+				if self.literal_prefix() {
+					out.push_str(self.prefixed(start))
+					continue
+				}
+				self.skip_ident()
+				self.copy(out, start)
+				continue
+			}
+			// A run of joined punctuation, split into Rust's operators: a
+			// space before each, its characters joined.
+			let start = self.pos
+			self.pos += 1
+			while self.pos < self.bs.len() && is_punct(self.bs[self.pos]) && self.bs[self.pos] != '\'' {
+				self.pos += 1
+			}
+			let end = self.pos
+			let mut k = start
+			while k < end {
+				let n = op_len_at(self.bs, k, end)
+				if n == 1 && self.bs[k] == '#' && k + 1 == end && self.hole(out, at, holes) {
+					k += 1
+					continue
+				}
+				space(out, at)
+				let mut m = 0
+				while m < n {
+					push_ascii(out, self.bs[k + m])
+					m += 1
+				}
+				k += n
+			}
+		}
+	}
+
+	// After a `#` that ends a run of punctuation: when an identifier follows,
+	// the hole it names written out, and true.
+	fn hole(mut self, mut out: String, mut at: Spacing, holes: ref Vec[(String, Vec[Tok])]) -> bool {
+		let mut p = self.pos
+		while p < self.bs.len() && is_blank(self.bs[p]) {
+			p += 1
+		}
+		if p >= self.bs.len() || !is_id_start(self.bs[p]) {
+			return false
+		}
+		let back = self.pos
+		self.pos = p
+		if self.literal_prefix() {
+			self.pos = back
+			return false
+		}
+		self.skip_ident()
+		let name = self.bs[p..<self.pos].text_lossy()
+		for (h, toks) in holes {
+			if h == name {
+				for t in toks {
+					write_tok(out, at, t)
+				}
+				return true
+			}
+		}
+		write_tok(out, at, Tok::Ident(f"__missing_hole_{name}"))
+		return true
+	}
+
+	// An identifier, `r#name` too: past it.
+	fn skip_ident(mut self) {
+		if self.bs[self.pos] == 'r' && self.at(1) == '#' && is_id_start(self.at(2)) {
+			self.pos += 2
+		}
+		while self.pos < self.bs.len() && is_id_char(self.bs[self.pos]) {
+			self.pos += 1
+		}
+	}
+
+	// The bytes from `start` to here, whole characters of the template's
+	// text, appended to `out`.
+	fn copy(self, mut out: String, start: i64) {
+		out.push_str(self.bs[start..<self.pos].text() catch { "" })
 	}
 
 	// `'`: a character literal, or the quote of a lifetime.
@@ -338,6 +471,51 @@ pub fn string_literal(text: String) -> String {
 	return out
 }
 
+// An ASCII byte appended as the character it is.
+fn push_ascii(mut out: String, b: u8) {
+	if b < 0x80 {
+		out.push(scalar::from(b as i64))
+	}
+}
+
+fn is_blank(c: u8) -> bool {
+	return c == ' ' || c == '\n' || c == '\t' || c == '\r'
+}
+
+fn opening(c: u8) -> String {
+	if c == '(' {
+		return "("
+	}
+	if c == '[' {
+		return "["
+	}
+	return "{"
+}
+
+// How many bytes from `k` (before `end`) make one operator: `op_len` on the
+// bytes of a run.
+fn op_len_at(bs: Bytes, k: i64, end: i64) -> i64 {
+	if k + 2 < end {
+		let a = bs[k]
+		let b = bs[k + 1]
+		let c = bs[k + 2]
+		if (a == '<' && b == '<' && c == '=') || (a == '>' && b == '>' && c == '=') || (a == '.' && b == '.' && (c == '.' || c == '=')) {
+			return 3
+		}
+	}
+	if k + 1 < end {
+		let a = bs[k]
+		let b = bs[k + 1]
+		if b == '=' && (a == '=' || a == '!' || a == '<' || a == '>' || a == '+' || a == '-' || a == '*' || a == '/' || a == '%' || a == '^' || a == '&' || a == '|') {
+			return 2
+		}
+		if (a == ':' && b == ':') || (a == '-' && b == '>') || (a == '=' && b == '>') || (a == '&' && b == '&') || (a == '|' && b == '|') || (a == '<' && b == '<') || (a == '>' && b == '>') || (a == '.' && b == '.') {
+			return 2
+		}
+	}
+	return 1
+}
+
 fn is_digit(c: u8) -> bool {
 	return c >= '0' && c <= '9'
 }
@@ -350,13 +528,15 @@ fn is_id_char(c: u8) -> bool {
 	return is_id_start(c) || is_digit(c)
 }
 
+// `~!@#$%^&*-=+|;:,.<>/?` and `'`.
 fn is_punct(c: u8) -> bool {
-	for p in "~!@#$%^&*-=+|;:,.<>/?".bytes {
-		if c == p {
-			return true
-		}
+	if c >= '#' && c <= '/' {
+		return c != '(' && c != ')'
 	}
-	return c == '\''
+	if c >= ':' && c <= '@' {
+		return true
+	}
+	return c == '!' || c == '^' || c == '|' || c == '~'
 }
 
 // --- Tokens back to text --------------------------------------------------
@@ -388,6 +568,7 @@ fn write(mut out: String, ts: ref Vec[Tok]) {
 				write(out, inner)
 				out.push_str(closing(open))
 			}
+			Tok::Text(s) => out.push_str(s)
 		}
 	}
 }
@@ -418,6 +599,8 @@ pub fn names(ts: ref Vec[Tok], word: String) -> bool {
 		let hit = match t {
 			Tok::Ident(s) => s == word
 			Tok::Group(_, inner) => names(inner, word)
+			// Generated Rust, read back as the tokens it is.
+			Tok::Text(text) => names(tokens(text.clone()), word)
 			else => false
 		}
 		if hit {
@@ -608,6 +791,7 @@ fn write_type(mut out: String, ts: ref Vec[Tok]) {
 					out.push_str(closing(open))
 				}
 			}
+			Tok::Text(s) => out.push_str(s)
 		}
 		i += 1
 	}
@@ -668,6 +852,10 @@ pub fn tok_eq(a: ref Tok, b: ref Tok) -> bool {
 		}
 		Tok::Group(d, xs) => match b {
 			Tok::Group(e, ys) => d == e && toks_eq(xs, ys)
+			else => false
+		}
+		Tok::Text(x) => match b {
+			Tok::Text(y) => x == y
 			else => false
 		}
 	}

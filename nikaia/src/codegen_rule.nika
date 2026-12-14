@@ -63,7 +63,7 @@ impl Codegen {
 		// parser and what the stream readers are made of; the entry points
 		// and the frame functions belong to the plain copy (ADR 27 §3).
 		if self.edge_copy() {
-			let stream_fns = tokens(self.generate_stream_fns(rule))
+			let stream_fns = [Tok::Text(self.generate_stream_fns(rule))]
 			return q("
 				#inner_fn
 				#stream_fns
@@ -116,7 +116,7 @@ impl Codegen {
 		let frame_fns = self.generate_frame_fns(rule)
 		let mut stream_fns: Vec[Tok] = []
 		if !self.dual {
-			stream_fns = tokens(self.generate_stream_fns(rule))
+			stream_fns = [Tok::Text(self.generate_stream_fns(rule))]
 		}
 
 		return q("
@@ -277,7 +277,7 @@ impl Codegen {
 				::core::result::Result::Ok(result)
 			}
 		"
-		let fast = q(pass_template, [("input_ty", input_ty.clone()), ("ret_type", ret_type.clone()), ("err", fast_err), ("ws_before", ws_before.clone()), ("inner_fn_name", inner_fn_name.clone()), ("args", args.clone()), ("ws_after", ws_after.clone())])
+		let fast = q(pass_template.clone(), [("input_ty", input_ty.clone()), ("ret_type", ret_type.clone()), ("err", fast_err), ("ws_before", ws_before.clone()), ("inner_fn_name", inner_fn_name.clone()), ("args", args.clone()), ("ws_after", ws_after.clone())])
 		let slow = q(pass_template, [("input_ty", input_ty.clone()), ("ret_type", ret_type.clone()), ("err", slow_err), ("ws_before", ws_before), ("inner_fn_name", inner_fn_name), ("args", args), ("ws_after", ws_after)])
 		// A `par_fold` rule replays from the item the fast pass stopped in.
 		let mut entry = q("::winnow_grammar::rt::entry", [])
