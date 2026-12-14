@@ -1,0 +1,22 @@
+# The macro's generator run inside rustc, as `grammar!` runs: a proc macro
+# that expands every `grammar! { }` of the files listed and writes the result
+# as rustc writes tokens out (`proc_macro::TokenStream::to_string`). What the
+# generator turns into text (the condition of a guard in its message) is then
+# the text the crate's users see, which the oracle outside rustc cannot print.
+[package]
+name = "oracle-inrustc"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+proc-macro = true
+
+[workspace]
+members = ["run"]
+
+[dependencies]
+proc-macro2 = "1.0"
+quote = "1.0"
+syn = { version = "2.0", features = ["full", "extra-traits", "visit-mut"] }
+winnow-grammar-model = { path = "../../../winnow-grammar-model" }

@@ -1245,3 +1245,117 @@ pub fn str_or_char_value(lit: ref Tok) -> String? {
 		else => null
 	}
 }
+
+// The tokens written out as rustc writes a `TokenStream` a proc macro turns
+// into text (`proc_macro::TokenStream::to_string`, rustc's `tts_to_string`):
+// what the crate's messages show of the Rust in a grammar. A space after a
+// token that is not joined to the next, unless the pair reads without one
+// (`space_between`): before `,` `;` `.` after a token that is no punctuation,
+// after `.` before one that is none, between a name and its `(` (not a
+// keyword's, but `fn`, `Self`, `pub` and a raw name), `#` before `[`. Inside
+// `( )` and `[ ]` no space at the ends, inside `{ }` one. A name, a literal
+// and a group's close are never joined to what follows.
+pub fn rustc_display(ts: ref Vec[Tok]) -> String {
+	let mut out = String()
+	rustc_display_into(out, ts)
+	return out
+}
+
+fn rustc_display_into(mut out: String, ts: ref Vec[Tok]) {
+	let mut i = 0
+	while i < ts.len() {
+		let mut joint = false
+		match ts[i] {
+			Tok::Ident(s) => out.push_str(s)
+			Tok::Lit(s) => out.push_str(s)
+			Tok::Punct(s, j) => {
+				out.push_str(s)
+				joint = j
+			}
+			Tok::Group(open, inner) => {
+				if open == "{" {
+					out.push_str("{")
+					if inner.len() > 0 {
+						out.push_str(" ")
+						rustc_display_into(out, inner)
+						out.push_str(" ")
+					}
+					out.push_str("}")
+				} else {
+					out.push_str(open)
+					rustc_display_into(out, inner)
+					out.push_str(closing(open))
+				}
+			}
+		}
+		if i + 1 < ts.len() && !joint && space_between(ts[i], ts[i + 1]) {
+			out.push_str(" ")
+		}
+		i += 1
+	}
+}
+
+fn space_between(a: ref Tok, b: ref Tok) -> bool {
+	let a_punct = match a {
+		Tok::Punct(_, _) => true
+		else => false
+	}
+	match a {
+		Tok::Punct(s, _) => {
+			if s == "." && !punct_tok(b) {
+				return false
+			}
+			if s == "#" {
+				match b {
+					Tok::Group(open, _) => {
+						if open == "[" {
+							return false
+						}
+					}
+					else => {}
+				}
+			}
+		}
+		else => {}
+	}
+	match b {
+		Tok::Punct(s, _) => {
+			if !a_punct && (s == "," || s == ";" || s == ".") {
+				return false
+			}
+		}
+		Tok::Group(open, _) => {
+			if open == "(" {
+				match a {
+					Tok::Ident(name) => {
+						if !reserved_word(name) || name == "fn" || name == "Self" || name == "pub" || name.starts_with("r#") {
+							return false
+						}
+					}
+					else => {}
+				}
+			}
+		}
+		else => {}
+	}
+	return true
+}
+
+fn punct_tok(t: ref Tok) -> bool {
+	return match t {
+		Tok::Punct(_, _) => true
+		else => false
+	}
+}
+
+// rustc's reserved names (`Ident::is_reserved`, edition 2021): the keywords,
+// the reserved ones and `_`.
+fn reserved_word(s: ref String) -> bool {
+	let words = ["_", "as", "break", "const", "continue", "crate", "else", "enum", "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where", "while", "async", "await", "dyn", "abstract", "become", "box", "do", "final", "macro", "override", "priv", "typeof", "unsized", "virtual", "yield", "try"]
+	for w in words {
+		if w == s {
+			return true
+		}
+	}
+	return false
+}

@@ -1865,7 +1865,7 @@ impl Codegen {
 		let c = expr_toks(cond)
 		let what = match message {
 			m => m
-			null => f"`{display(c)}`"
+			null => f"`{rustc_display(c)}`"
 		}
 		return q("
 			(|i: &mut #input_ty| ::winnow_grammar::rt::guard(i, #cond, #what))
