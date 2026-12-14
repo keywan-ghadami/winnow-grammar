@@ -25,6 +25,17 @@
   rows, one thread, 1 codegen unit, callgrind, output identical: 149.48 to
   146.67 instructions a row, 21.59 to 19.60 conditional branches a row.
 
+- **`dec<T>(digit{a,b})` with `b` at most 4 counts its optional digits
+  without a branch (Nikaia #3548).** In a fixed run's indexed match, where
+  `b` bytes are left, the required digits are tested as before and each
+  optional one is taken in with a select (`cmov`/`adc`), only while the ones
+  before it were digits; the per-digit tests stay for a field at the
+  input's end. 1BRC's temperature `dec[i32](digit{1,2})` branched on its
+  second digit, a mispredict a row in four. Callgrind `--branch-sim=yes`,
+  Nikaia's `examples/1brc.nika` at 1 codegen unit, one thread, 1,000,000
+  rows, output identical: 149.48 to 142.78 million instructions, 1,018,976
+  to 755,026 conditional mispredicts (-6.7 Ir, -0.264 mispredicts a row).
+
 - **A capture begins where its pattern does (Nikaia #3192).** The fast
   pass's first-byte guard (`first_bytes`) gave no set to `text(p)`,
   `bytes(p)`, `intern(p)` and `dec<T>(p)`, since a builtin called with

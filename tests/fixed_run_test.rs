@@ -60,6 +60,14 @@ grammar! {
         pub DEC_U8 -> (u8, u8) = a:dec<u8>(digit{2}) "-" b:dec<u8>(digit{1,3}) -> { (a, b) }
         pub DEC_U8_REF -> (u8, u8) = a:dec<u8>(digit{2}) "" "-" "" b:dec<u8>(digit{1,3}) -> { (a, b) }
 
+        // `dec<T>` of fewer digits than its most, at most four: where that
+        // many bytes are left, the optional digits are counted, not
+        // branched on. Two digits and three, then two more directly after.
+        pub DEC_SHORT -> (u16, i32, i8) =
+            a:dec<u16>(digit{1,4}) "." b:dec<i32>(digit{2,3}) c:dec<i8>(digit{1,2}) -> { (a, b, c) }
+        pub DEC_SHORT_REF -> (u16, i32, i8) =
+            a:dec<u16>(digit{1,4}) "" "." "" b:dec<i32>(digit{2,3}) "" c:dec<i8>(digit{1,2}) -> { (a, b, c) }
+
         // The 1BRC line's tail as one run - separator, sign, `dec` of a
         // bounded field, point, digit, terminator - after a scan that may
         // stop just after a two-byte character, and behind a commit point.
@@ -255,6 +263,25 @@ fn a_run_that_matches_nothing_agrees() {
 #[test]
 fn dec_of_digits_that_fit_agrees() {
     agree!(parse_DEC, parse_DEC_REF);
+}
+
+#[test]
+fn dec_of_fewer_digits_than_its_most_agrees() {
+    agree!(parse_DEC_SHORT, parse_DEC_SHORT_REF);
+}
+
+#[test]
+fn dec_of_fewer_digits_than_its_most_yields_the_number() {
+    let p = Fixed::parse_DEC_SHORT;
+    assert_eq!(run(p(), "1234.56789"), (Ok((1234, 567, 89)), 10));
+    assert_eq!(run(p(), "7.0512"), (Ok((7, 51, 2)), 6));
+    assert_eq!(run(p(), "07.0012"), (Ok((7, 1, 2)), 7));
+    // The field at the input's end: fewer bytes left than its most.
+    assert_eq!(run(p(), "99.9999"), (Ok((99, 999, 9)), 7));
+    assert_eq!(run(p(), "0.1234"), (Ok((0, 123, 4)), 6));
+    assert!(run(p(), "0.123").0.is_err());
+    assert!(run(p(), ".1234").0.is_err());
+    assert!(run(p(), "1.2x34").0.is_err());
 }
 
 #[test]
