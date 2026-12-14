@@ -166,7 +166,7 @@ signature = "(ref self) -> collections::HashMap[String, Vec[Vec[Tok]]]"
 
 [fn."Codegen::compute_shelve_rules"]
 sync = "inferred"
-panics = false
+panics = true
 places = true
 touches = []
 signature = "(ref self) -> collections::HashSet[String]"
@@ -1110,6 +1110,19 @@ panics = true
 touches = []
 signature = "(ref self) -> bool"
 
+[fn."Lexer::copy"]
+sync = "inferred"
+panics = true
+touches = []
+signature = "(ref self, mut out: String, start: i64)"
+
+[fn."Lexer::hole"]
+sync = "inferred"
+panics = true
+touches = []
+views = ["holes: borrowed"]
+signature = "(ref mut self, mut out: String, mut at: Spacing, holes: ref Vec[(String, Vec[Tok])]) -> bool"
+
 [fn."Lexer::list"]
 sync = "inferred"
 panics = true
@@ -1146,6 +1159,12 @@ panics = true
 touches = []
 signature = "(ref mut self, mut out: Vec[Tok])"
 
+[fn."Lexer::skip_ident"]
+sync = "inferred"
+panics = true
+touches = []
+signature = "(ref mut self)"
+
 [fn."Lexer::string"]
 sync = "inferred"
 panics = true
@@ -1157,6 +1176,13 @@ sync = "inferred"
 panics = true
 touches = []
 signature = "(ref mut self)"
+
+[fn."Lexer::template"]
+sync = "inferred"
+panics = true
+touches = []
+views = ["holes: borrowed"]
+signature = "(ref mut self, mut out: String, mut at: Spacing, holes: ref Vec[(String, Vec[Tok])])"
 
 [fn."ScanSet::needles"]
 sync = "inferred"
@@ -2162,13 +2188,6 @@ touches = []
 views = ["starts: borrowed"]
 signature = "(starts: ref Vec[Start]) -> Start"
 
-[fn."fill"]
-sync = "inferred"
-panics = false
-touches = []
-views = ["ts: borrowed", "holes: borrowed"]
-signature = "(ts: ref Vec[Tok], holes: ref Vec[(String, Vec[Tok])]) -> Vec[Tok]"
-
 [fn."find_cut"]
 pub = true
 sync = "inferred"
@@ -2373,6 +2392,13 @@ touches = []
 views = ["g: borrowed"]
 signature = "(g: ref GrammarDefinition) -> Vec[Tok]"
 
+[fn."group"]
+sync = "inferred"
+panics = false
+touches = []
+views = ["open: borrowed", "inside: borrowed"]
+signature = "(mut out: String, open: String, inside: String)"
+
 [fn."group_expectation"]
 sync = "inferred"
 panics = false
@@ -2508,6 +2534,12 @@ sync = "inferred"
 panics = false
 touches = []
 signature = "(c: scalar) -> bool"
+
+[fn."is_blank"]
+sync = "inferred"
+panics = false
+touches = []
+signature = "(c: u8) -> bool"
 
 [fn."is_byte_call"]
 sync = "inferred"
@@ -2942,7 +2974,7 @@ signature = "(item: ref Vec[Tok]) -> Vec[Tok]"
 [fn."names"]
 pub = true
 sync = "inferred"
-panics = false
+panics = true
 touches = []
 views = ["ts: borrowed", "word: borrowed"]
 signature = "(ts: ref Vec[Tok], word: String) -> bool"
@@ -2974,6 +3006,18 @@ panics = false
 touches = []
 views = ["run: borrowed"]
 signature = "(run: ref Vec[String], k: i64) -> i64"
+
+[fn."op_len_at"]
+sync = "inferred"
+panics = false
+touches = []
+signature = "(bs: Bytes, k: i64, end: i64) -> i64"
+
+[fn."opening"]
+sync = "inferred"
+panics = false
+touches = []
+signature = "(c: u8) -> String"
 
 [fn."opens_angle"]
 sync = "inferred"
@@ -3307,6 +3351,11 @@ touches = []
 views = ["t: borrowed"]
 signature = "(t: ref Tok) -> bool"
 
+[fn."push_ascii"]
+sync = "inferred"
+touches = []
+signature = "(mut out: String, b: u8)"
+
 [fn."push_code"]
 sync = "inferred"
 touches = []
@@ -3336,10 +3385,11 @@ signature = "(mut out: Vec[String], keep text: String)"
 [fn."q"]
 pub = true
 sync = "inferred"
+keeps = ["template"]
 panics = true
 touches = []
-views = ["template: borrowed", "holes: borrowed"]
-signature = "(template: String, holes: ref Vec[(String, Vec[Tok])]) -> Vec[Tok]"
+views = ["holes: borrowed"]
+signature = "(keep template: String, holes: ref Vec[(String, Vec[Tok])]) -> Vec[Tok]"
 
 [fn."reached_rules"]
 pub = true
@@ -3375,6 +3425,13 @@ panics = false
 touches = []
 views = ["inner: borrowed"]
 signature = "(inner: ref ModelPattern, keep message: String)"
+
+[fn."render"]
+sync = "inferred"
+panics = false
+touches = []
+views = ["ts: borrowed", "holes: borrowed"]
+signature = "(mut out: String, mut at: Spacing, ts: ref Vec[Tok], holes: ref Vec[(String, Vec[Tok])])"
 
 [fn."replace_spans"]
 pub = true
@@ -3669,6 +3726,12 @@ touches = []
 views = ["m: borrowed"]
 maps = ["m: from()"]
 signature = "(m: ref collections::HashMap[String, String]) -> Vec[String]"
+
+[fn."space"]
+sync = "inferred"
+panics = false
+touches = []
+signature = "(mut out: String, mut at: Spacing)"
 
 [fn."space_between"]
 sync = "inferred"
@@ -4161,6 +4224,13 @@ touches = []
 views = ["ts: borrowed"]
 signature = "(mut out: String, ts: ref Vec[Tok])"
 
+[fn."write_tok"]
+sync = "inferred"
+panics = false
+touches = []
+views = ["t: borrowed"]
+signature = "(mut out: String, mut at: Spacing, t: ref Tok)"
+
 [fn."write_type"]
 sync = "inferred"
 panics = false
@@ -4420,6 +4490,13 @@ compares = true
 equates = true
 hashes = true
 
+[type."Spacing"]
+fields = ["first: bool", "joint: bool"]
+compares = true
+equates = true
+hashes = true
+copies = true
+
 [type."Start"]
 pub = true
 variants = ["Consumes(ByteSet)", "Maybe(ByteSet)", "Transparent", "Unknown"]
@@ -4469,7 +4546,7 @@ hashes = true
 
 [type."Tok"]
 pub = true
-variants = ["Ident(String)", "Punct(String, bool)", "Lit(String)", "Group(String, Vec[Tok])"]
+variants = ["Ident(String)", "Punct(String, bool)", "Lit(String)", "Group(String, Vec[Tok])", "Text(String)"]
 compares = true
 equates = true
 hashes = true
