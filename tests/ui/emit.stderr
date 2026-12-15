@@ -7,7 +7,7 @@ error[E0308]: mismatched types
    |                                                 arguments to this method are incorrect
    |
 note: method defined here
-  --> src/winnow_grammar.rs
+  --> winnow-grammar-rt/src/winnow_grammar.rs
    |
    |     pub fn emit<T>(&mut self, value: T) -> bool
    |            ^^^^

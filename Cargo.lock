@@ -1093,18 +1093,14 @@ dependencies = [
 name = "winnow-grammar"
 version = "0.2.0"
 dependencies = [
- "ahash",
  "criterion",
  "lasso",
- "loom",
- "memchr",
  "paste",
- "proc-macro2",
- "quote",
  "rayon",
  "trybuild",
  "winnow",
  "winnow-grammar-macros",
+ "winnow-grammar-rt",
 ]
 
 [[package]]
@@ -1124,6 +1120,21 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "winnow-grammar-rt"
+version = "0.2.0"
+dependencies = [
+ "ahash",
+ "lasso",
+ "loom",
+ "memchr",
+ "proc-macro2",
+ "quote",
+ "rayon",
+ "winnow",
+ "winnow-grammar-macros",
 ]
 
 [[package]]

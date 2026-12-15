@@ -1,5 +1,5 @@
 [workspace]
-members = ["winnow-grammar-macros", "winnow-grammar-model"]
+members = ["winnow-grammar-macros", "winnow-grammar-model", "winnow-grammar-rt"]
 resolver = "2"
 
 # Size limits on functions, enforced as a ratchet - see `clippy.toml`.
@@ -9,7 +9,7 @@ excessive_nesting = "warn"
 
 [workspace.lints.rust]
 # `--cfg loom`: the pool's threads under the `loom` model checker
-# (`src/rt/sync.rs`, ADR 29 *Checks*).
+# (`winnow-grammar-rt/src/rt/sync.rs`, ADR 29 *Checks*).
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
 
 [package]
@@ -29,55 +29,30 @@ path = "src/winnow_grammar.rs"
 
 [features]
 default = ["ahash"]
-trace = ["winnow/debug"]
+trace = ["winnow-grammar-rt/trace"]
 # `parse_<rule>_pieces` on a `par_fold` rule runs the pieces on rayon's global
 # pool. Without it the same function runs them in sequence.
-rayon = ["dep:rayon"]
-# The interner hashes with `ahash` instead of std's `RandomState`, seeded per
-# process from the operating system (`getrandom`). On by default: it is 2.5-3.6 %
-# of a whole compile in Nikaia, where names are looked up after the parse too.
-ahash = ["dep:ahash", "ahash?/std", "ahash?/runtime-rng"]
-# The same hasher, seeded once per *build* instead of per process - for targets
-# with no random source to ask, `wasm32-unknown-unknown` above all, where
-# `getrandom` refuses to compile unless the final application picks a backend.
-# Use it instead of the default:
+rayon = ["winnow-grammar-rt/rayon"]
+# The interner's hasher; see `winnow-grammar-rt/Cargo.toml`. Use
 #     winnow-grammar = { version = "…", default-features = false, features = ["ahash-compile-time-rng"] }
-# The cost: every run of one binary hashes alike, so someone who has the binary
-# can work out colliding keys, and two builds of one source differ. With both
-# features on, `ahash` wins and this one does nothing.
-ahash-compile-time-rng = ["dep:ahash", "ahash?/std", "ahash?/compile-time-rng"]
+# for targets with no random source (`wasm32-unknown-unknown`).
+ahash = ["winnow-grammar-rt/ahash"]
+ahash-compile-time-rng = ["winnow-grammar-rt/ahash-compile-time-rng"]
 
 [dependencies]
-# `simd` routes winnow's `find_slice` through `memchr` (SIMD where the target
-# has it, the same word-at-a-time trick in portable code where it does not).
-# Without it the scans behind `until(…)` and `recover(…)` fall back to a
-# byte-at-a-time `position` and a naive substring search - see `rt::scan_to_*`.
-winnow = { version = "1", features = ["simd"] }
-# The scans for two or three single bytes keep memchr's AVX2 searcher in a
-# `static` per scan site (`rt::FindBytes2`, ADR 24 §12b); winnow already
-# depends on it through `simd`.
-memchr = "2.7"
+winnow-grammar-rt = { path = "winnow-grammar-rt", version = "0.2.0", default-features = false }
 winnow-grammar-macros = { path = "winnow-grammar-macros", version = "0.2.0" }
-proc-macro2 = "1.0"
-quote = "1.0"
-lasso = { version = "0.7", features = ["multi-threaded"] }
-# Emitted in the body of `test_case_impl!` (`src/testing.rs`), so it must be
-# available to users of the macro as well - not only to our own tests.
+# Emitted in the body of `test_case_impl!`, so it must be available to users
+# of the macro as well - not only to our own tests.
 paste = "1.0"
-rayon = { version = "1.10", optional = true }
-# No default features: which seed source it gets is the choice between the
-# `ahash` and `ahash-compile-time-rng` features above.
-ahash = { version = "0.8.12", optional = true, default-features = false }
 
 [dev-dependencies]
+# The tests and benches name these directly, beside what the runtime re-exports.
+winnow = { version = "1", features = ["simd"] }
+lasso = { version = "0.7", features = ["multi-threaded"] }
+rayon = "1.10"
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 trybuild = "1.0.116"
-
-# The pool's model under every interleaving of its threads, up to a bound:
-# `RUSTFLAGS="--cfg loom" cargo test --release --lib rt::pool::loom`
-# (ADR 29 *Checks*). Only in that build.
-[target.'cfg(loom)'.dev-dependencies]
-loom = "0.7"
 
 [[bench]]
 name = "interning"

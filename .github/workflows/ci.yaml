@@ -136,7 +136,7 @@ jobs:
       - name: Run the pool's and the reader's tests under Miri
         env:
           MIRIFLAGS: -Zmiri-strict-provenance ${{ matrix.flags }}
-        run: cargo miri test --lib -- rt::pool rt::reader
+        run: cargo miri test -p winnow-grammar-rt --lib -- rt::pool rt::reader
 
   loom:
     name: Loom (rt::pool)
@@ -145,7 +145,7 @@ jobs:
     # up to three preemptions, of a parsing thread that goes on or waits for
     # a buffer and threads that read and drop sent items (ADR 29 *Checks*).
     # Built with `--cfg loom`, the pool's `Arc`, atomics, `Mutex` and
-    # `Condvar` are `loom`'s (`src/rt/sync.rs`).
+    # `Condvar` are `loom`'s (`winnow-grammar-rt/src/rt/sync.rs`).
     env:
       RUSTFLAGS: --cfg loom
       LOOM_MAX_PREEMPTIONS: 3
@@ -164,10 +164,10 @@ jobs:
           key: loom
 
       - name: Linting (Clippy, --cfg loom)
-        run: cargo clippy --lib --profile test -- -D warnings
+        run: cargo clippy -p winnow-grammar-rt --lib --profile test -- -D warnings
 
       - name: Run the pool's model
-        run: cargo test --release --lib rt::pool::loom
+        run: cargo test --release -p winnow-grammar-rt --lib rt::pool::loom
 
   tsan:
     name: ThreadSanitizer (held parse)
@@ -195,7 +195,7 @@ jobs:
           RUSTFLAGS: -Zsanitizer=thread
         run: |
           cargo test -Zbuild-std --target x86_64-unknown-linux-gnu --test stream_held_test --test stream_shelve_test
-          cargo test -Zbuild-std --target x86_64-unknown-linux-gnu --lib rt::pool
+          cargo test -Zbuild-std --target x86_64-unknown-linux-gnu -p winnow-grammar-rt --lib rt::pool
 
   lint-preview:
     name: Lint preview (stable, non-blocking)
