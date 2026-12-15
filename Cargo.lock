@@ -1134,6 +1134,7 @@ dependencies = [
  "quote",
  "rayon",
  "winnow",
+ "winnow-grammar",
  "winnow-grammar-macros",
 ]
 

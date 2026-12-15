@@ -55,6 +55,8 @@ ahash = { version = "0.8.12", optional = true, default-features = false }
 [dev-dependencies]
 # The unit tests generate parsers with the macro (`rt/pool.rs`).
 winnow-grammar-macros = { path = "../winnow-grammar-macros", version = "0.2.0" }
+# The doc examples are written as a user writes them, through `winnow_grammar`.
+winnow-grammar = { path = "..", version = "0.2.0" }
 
 # The pool's model under every interleaving of its threads, up to a bound:
 # `RUSTFLAGS="--cfg loom" cargo test --release -p winnow-grammar-rt --lib rt::pool::loom`
