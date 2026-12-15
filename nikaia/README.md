@@ -42,7 +42,7 @@ error: Indirect left recursion detected (unsupported): a -> b -> a
 ## How it is checked
 
 **`compare.sh`** takes every file of `tests/`, `tests/ui/`, `benches/` and
-`examples/` that holds a `grammar!`: 119 files with 288 grammars. 63 of
+`examples/` that holds a `grammar!`: 120 files with 291 grammars. 63 of
 them are in `tests/ui`, and the macro refuses 54 of those. For each grammar
 it compares:
 
@@ -57,7 +57,7 @@ as `` `super :: plain(x, flow)` ``, which no program outside rustc does.
 `oracle/` holds the same generator outside rustc, for a quick look at one
 file (`oracle expand FILE.rs`).
 
-Result: **288 of 288 grammars the same, 119 of 119 files the same in
+Result: **291 of 291 grammars the same, 120 of 120 files the same in
 `check`**.
 
 **`transplant.sh`** copies the crate and replaces each `grammar!` in its
