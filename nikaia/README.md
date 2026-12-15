@@ -7,6 +7,11 @@ token for token, and refuses the same grammars with the same message. The
 crate's tests, benches and examples, with each `grammar!` replaced by the
 Rust the port wrote, build and pass as they do with the macro.
 
+**Only the macro half is here.** The runtime the generated parsers call
+(`src/`: errors, interner, the scans, streams and the thread pool; about
+12,400 lines) is still Rust. It moves to Nikaia inside Nikaia's `nikaia-std`
+(Nikaia-Foundation/Nikaia#3931, owner's decision 2026-12-16).
+
 | Rust crate | here |
 | :--- | :--- |
 | `winnow-grammar-model/src/parser.rs` (the DSL, read through `syn`) | `src/parser.nika`, over the tokens of `src/rust.nika` |
