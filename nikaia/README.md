@@ -69,7 +69,7 @@ edition (`Span::mixed_site()`), and with it the lifetimes their
 `impl Parser` results capture. The same tokens in a 2021 file would capture
 none (`ref_param_test`, E0700).
 
-Result: **598 passed, 0 failed, 38 ignored**, the same as the crate with
+Result: **604 passed, 0 failed, 38 ignored**, the same as the crate with
 the macro. The 8 benches also build (`cargo bench --no-run`).
 
 ## What the port does not carry
