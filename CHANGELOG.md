@@ -5,6 +5,37 @@
 
 ### Changed
 
+- **An `_each` item parses unwrapped where nothing emits or shelves
+  (Nikaia #3469).** Where no action below a stream rule emits (ADR 28) or
+  shelves (ADR 30), the item step of `_reader_each` no longer parses inside
+  `rt::stream::emitting`: no `Emitting` context, no sink taken from the
+  spare, drained and given back, every item. The steps around the fold
+  keep theirs; they run once a stream. Callgrind at opt-level 3 on
+  Nikaia's scrubber, 1.04M items in 5.0 MB, output identical: the driver's
+  own cost 176.6 to 101.1 million instructions, the total 587.9 to 515.0.
+
+- **`bytes(until(t))` and `text(until(t))` are the scan, without a second
+  cut (Nikaia #3550).** The skip of `until(t)` already yields what it
+  consumed, but a capture wrapped it in winnow's `take`, which resets the
+  input and cuts it again with a checked `split_at`: two bounds checks a
+  call (`cmp; ja` and `sub; jb` to the panic) the scan's end, a hit or the
+  input's length, never needs. A capture of a lone `until` with nothing
+  bound inside is now that skip (`rt::text` of it where bytes become text).
+  Nikaia's `examples/1brc.nika` (`bytes(until(";" | frame_end))`), 1,000,000
+  rows, one thread, 1 codegen unit, callgrind, output identical: 149.48 to
+  146.67 instructions a row, 21.59 to 19.60 conditional branches a row.
+
+- **`dec<T>(digit{a,b})` with `b` at most 4 counts its optional digits
+  without a branch (Nikaia #3548).** In a fixed run's indexed match, where
+  `b` bytes are left, the required digits are tested as before and each
+  optional one is taken in with a select (`cmov`/`adc`), only while the ones
+  before it were digits; the per-digit tests stay for a field at the
+  input's end. 1BRC's temperature `dec[i32](digit{1,2})` branched on its
+  second digit, a mispredict a row in four. Callgrind `--branch-sim=yes`,
+  Nikaia's `examples/1brc.nika` at 1 codegen unit, one thread, 1,000,000
+  rows, output identical: 149.48 to 142.78 million instructions, 1,018,976
+  to 755,026 conditional mispredicts (-6.7 Ir, -0.264 mispredicts a row).
+
 - **A capture begins where its pattern does (Nikaia #3192).** The fast
   pass's first-byte guard (`first_bytes`) gave no set to `text(p)`,
   `bytes(p)`, `intern(p)` and `dec<T>(p)`, since a builtin called with
