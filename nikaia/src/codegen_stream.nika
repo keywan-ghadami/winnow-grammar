@@ -843,7 +843,13 @@ impl Codegen {
 			", [])
 		}
 		let held = self.held_body
-		let (tap, untap, stopped) = each_tap(each, held)
+		// Where no action below the stream rule emits or shelves, an item
+		// parses on the window as it is: no `Emitting` context, no sink to
+		// drain and give back. Wrapped, every item paid for both - about 60
+		// instructions an item, a fifth of a short item's step (Nikaia
+		// issue 3469).
+		let sink = each && (self.rule_emit_items(stream_rule).len() > 0 || self.shelf_body)
+		let (tap, untap, stopped) = each_tap(each, sink, held)
 		let shelf_param = shelf_param(held, self.shelf_body)
 		let (bounds, at_max, short) = fold_bounds(fold.computed, fold.min, fold.max, self.async_body)
 		let item_keep = item_keep(
@@ -860,7 +866,7 @@ impl Codegen {
 		// tracked copy had one caller and was taken into it. Its fast pass
 		// runs with `EdgeEmpty`, so that what the tracked copy reaches is
 		// compiled apart from the plain copy (ADR 27 §3, *Per-mode copies*).
-		let parse_item = self.item_parse(each, item_fn, sep_arg, args)
+		let parse_item = self.item_parse(sink, item_fn, sep_arg, args)
 		let items = q("
 			__stream.items(&[#rules], &mut __n, #[inline(always)] |input: &mut #held_view, pass: &::winnow_grammar::rt::stream::Pass, __item: usize, #shelf_param| {
 				#at_max
@@ -889,10 +895,11 @@ impl Codegen {
 	}
 
 	// The item step's call of its item function, binding `__v`. Under
-	// `_each` the item parses with a sink for what its actions emit, typed by
-	// the items with the window's lifetime, bound as `__wg_sink`; the tap
+	// `_each`, where an action below the stream rule emits or shelves
+	// (`sink`), the item parses with a sink for what its actions emit, typed
+	// by the items with the window's lifetime, bound as `__wg_sink`; the tap
 	// hands it to `each` before the item, where the fold takes it (ADR 28).
-	fn item_parse(ref self, each: bool, item_fn: ref Vec[Tok], sep_arg: ref Vec[Tok], args: ref Vec[Vec[Tok]]) -> Vec[Tok] {
+	fn item_parse(ref self, sink: bool, item_fn: ref Vec[Tok], sep_arg: ref Vec[Tok], args: ref Vec[Vec[Tok]]) -> Vec[Tok] {
 		let plain_item = self.plain_item_call(item_fn, sep_arg, args)
 		let parse = q("
 			#plain_item if pass.diagnose() {
@@ -903,7 +910,7 @@ impl Codegen {
 					.map_err(::winnow_grammar::rt::stream::Fail::from)?
 			}
 		", [("plain_item", plain_item), ("item_fn", item_fn.clone()), ("sep_arg", sep_arg.clone()), ("args", joined(args, ","))])
-		if each {
+		if sink {
 			let shelf = shelf_arg(self.shelf_body)
 			// An item that fails gives the room back too: at the end of every
 			// window one does.
@@ -1458,36 +1465,45 @@ fn at_max_check(computed: FoldBounds?, max: i64?, value: Vec[Tok]) -> Vec[Tok] {
 // takes it (and stops the parse on `Break`), what gives the sink's room back
 // where the item is not taken, and the check after the loop that returns
 // that `Break`. Empty otherwise.
-fn each_tap(each: bool, held: bool) -> (Vec[Tok], Vec[Tok], Vec[Tok]) {
+fn each_tap(each: bool, sink: bool, held: bool) -> (Vec[Tok], Vec[Tok], Vec[Tok]) {
 	let see_e = see_call(held, ident("__e"))
 	let see_v = see_call(held, ident("__v"))
-	// `_reader_each`: the caller sees the item before the step takes it, and
-	// may stop the parse there - and before the item, what its parse emitted
-	// (ADR 28).
-	if each {
-		return (
-			q("
-				for __e in __wg_sink.drain() {
-					if let ::core::ops::ControlFlow::Break(__b) = #see_e {
-						__broken = ::core::option::Option::Some(__b);
-						return ::core::result::Result::Err(::winnow_grammar::rt::stream::Fail::Stop);
-					}
-				}
-				__wg_sink.recycle(&mut __wg_spare);
-				if let ::core::ops::ControlFlow::Break(__b) = #see_v {
+	let stopped = q("
+		if let ::core::option::Option::Some(__b) = __broken.take() {
+			return ::core::result::Result::Ok(::core::ops::ControlFlow::Break(__b));
+		}
+	", [])
+	if !each {
+		return ([], [], [])
+	}
+	// `_reader_each`: the caller sees the item before the step takes it,
+	// and may stop the parse there (ADR 28).
+	let see_item = q("
+		if let ::core::ops::ControlFlow::Break(__b) = #see_v {
+			__broken = ::core::option::Option::Some(__b);
+			return ::core::result::Result::Err(::winnow_grammar::rt::stream::Fail::Stop);
+		}
+	", [("see_v", see_v)])
+	// With no sink (`item_parse`) nothing was emitted: the caller sees the
+	// item alone, and there is no room to give back.
+	if !sink {
+		return (see_item, [], stopped)
+	}
+	// With one, before the item, what its parse emitted.
+	return (
+		q("
+			for __e in __wg_sink.drain() {
+				if let ::core::ops::ControlFlow::Break(__b) = #see_e {
 					__broken = ::core::option::Option::Some(__b);
 					return ::core::result::Result::Err(::winnow_grammar::rt::stream::Fail::Stop);
 				}
-			", [("see_e", see_e), ("see_v", see_v)]),
-			q("__wg_sink.recycle(&mut __wg_spare);", []),
-			q("
-				if let ::core::option::Option::Some(__b) = __broken.take() {
-					return ::core::result::Result::Ok(::core::ops::ControlFlow::Break(__b));
-				}
-			", []),
-		)
-	}
-	return ([], [], [])
+			}
+			__wg_sink.recycle(&mut __wg_spare);
+			#see_item
+		", [("see_e", see_e), ("see_item", see_item)]),
+		q("__wg_sink.recycle(&mut __wg_spare);", []),
+		stopped,
+	)
 }
 
 // The parameter of a step closure that takes what the stream's buffer hands

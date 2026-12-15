@@ -600,7 +600,7 @@ pub fn names(ts: ref Vec[Tok], word: String) -> bool {
 			Tok::Ident(s) => s == word
 			Tok::Group(_, inner) => names(inner, word)
 			// Generated Rust, read back as the tokens it is.
-			Tok::Text(text) => names(tokens(text.clone()), word)
+			Tok::Text(text) => names(tokens(text), word)
 			else => false
 		}
 		if hit {

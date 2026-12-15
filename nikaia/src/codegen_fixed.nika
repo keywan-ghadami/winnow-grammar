@@ -638,6 +638,9 @@ impl Codegen {
 			", [("step", step), ("missing", missing)]))
 			k += 1
 		}
+		if min < max && max <= 4 {
+			digits = dec_word(min, max, digits, t, fail)
+		}
 		return q("
 			let mut value: #ty = 0;
 			#[allow(unused_labels)]
@@ -891,4 +894,49 @@ pub fn text_bytes(s: String) -> Vec[u8] {
 		out.push(b)
 	}
 	return out
+}
+
+// `dec<ty>` of `min` to `max` digits, `max` at most 4, where `max`
+// bytes are left: how many of the optional digits there are is
+// counted, not branched on. A required digit is tested as before; each
+// optional one is taken into the value with a select, and only while
+// the digits before it were digits. `digits` is the test per digit,
+// for a field at the input's end.
+fn dec_word(min: i64, max: i64, digits: Vec[Tok], ty: ref Vec[Tok], fail: ref Vec[Tok]) -> Vec[Tok] {
+	let mut body: Vec[Tok] = []
+	let mut k = 0
+	while k < min {
+		let mut step = q("value = value.wrapping_mul(10).wrapping_add(d as #ty);", [("ty", ty.clone())])
+		if k == 0 {
+			step = q("value = d as #ty;", [("ty", ty.clone())])
+		}
+		append(body, q("
+			let d = (w[#k] as u32).wrapping_sub(b'0' as u32);
+			if d > 9 {
+				break 'fixed #fail;
+			}
+			#step
+		", [("k", usize_lit(k)), ("fail", fail.clone()), ("step", step)]))
+		k += 1
+	}
+	append(body, q("let mut more = true;", []))
+	while k < max {
+		append(body, q("
+			let d = (w[#k] as u32).wrapping_sub(b'0' as u32);
+			more &= d <= 9;
+			let next = value.wrapping_mul(10).wrapping_add(d as #ty);
+			value = if more { next } else { value };
+			__fixed_at += more as usize;
+		", [("k", usize_lit(k)), ("ty", ty.clone())]))
+		k += 1
+	}
+	return q("
+		match __fixed_b.get(__fixed_at..).and_then(<[u8]>::first_chunk::<#max>) {
+			::core::option::Option::Some(w) => {
+				#body
+				__fixed_at += #min;
+			}
+			::core::option::Option::None => { #digits }
+		}
+	", [("max", usize_lit(max)), ("body", body), ("min", usize_lit(min)), ("digits", digits)])
 }

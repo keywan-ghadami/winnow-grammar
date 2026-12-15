@@ -74,7 +74,7 @@ fn main() throws {
 		let spans = macro_spans(text)
 		let mut texts: Vec[String] = []
 		// The blocks are found the way the spans are: same count, same order.
-		for block in macro_blocks(tokens(text.clone())) {
+		for block in macro_blocks(tokens(text)) {
 			let rust: String = grammar_impl(block.clone()) catch {
 				f"::core::compile_error! {{ {display(str_lit(error.message()))} }}"
 			}

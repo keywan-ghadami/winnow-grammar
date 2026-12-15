@@ -709,7 +709,7 @@ pub fn q(template: String, holes: ref Vec[(String, Vec[Tok])]) -> Vec[Tok] {
 	let mut out = String()
 	let mut at = Spacing { first: true, joint: false }
 	if template.contains("//") || template.contains("/*") {
-		render(out, at, spaced(tokens(template.clone()), 0), holes)
+		render(out, at, spaced(tokens(template), 0), holes)
 	} else {
 		let mut lx = Lexer { bs: template.bytes, pos: 0 }
 		lx.template(out, at, holes)

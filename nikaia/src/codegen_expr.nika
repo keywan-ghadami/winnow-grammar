@@ -1381,6 +1381,16 @@ impl Codegen {
 				}
 				null => {}
 			}
+			// And so is `until(t)`: its skip yields what it consumed.
+			match self.until_run(only, is_lexical) {
+				skip => {
+					if self.is_bytes() {
+						return q("#rts::text(#skip)", [("rts", rts), ("skip", skip)])
+					}
+					return skip
+				}
+				null => {}
+			}
 		}
 		let inner = self.generate_sequence_parser(seq, is_lexical, true)
 		if self.is_bytes() {
@@ -1402,8 +1412,31 @@ impl Codegen {
 				null => {}
 			}
 		}
+		if seq.len() == 1 {
+			match self.until_run(seq[0], is_lexical) {
+				skip => return skip
+				null => {}
+			}
+		}
 		let inner = self.generate_sequence_parser(seq, is_lexical, true)
 		return q("::winnow::Parser::take(#inner)", [("inner", inner)])
+	}
+
+	// `until(t)` with nothing bound inside: the skip already yields the
+	// bytes it consumed, so `bytes(until(t))` is that skip and not a
+	// `take` around it. The `take` would cut the input a second time with
+	// winnow's checked `split_at`, whose bounds check the scan's own end
+	// (a hit or the input's length) never needs (Nikaia #3550).
+	fn until_run(mut self, p: ref ModelPattern, is_lexical: bool) -> Vec[Tok]? {
+		return match p {
+			ModelPattern::Until(b, pattern) => {
+				if b != null {
+					return null
+				}
+				self.generate_skip_to(pattern, is_lexical)
+			}
+			else => null
+		}
 	}
 
 	// `dec<T>(p)`: the text `p` matched, read as a number.

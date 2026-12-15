@@ -277,7 +277,7 @@ impl Codegen {
 				::core::result::Result::Ok(result)
 			}
 		"
-		let fast = q(pass_template.clone(), [("input_ty", input_ty.clone()), ("ret_type", ret_type.clone()), ("err", fast_err), ("ws_before", ws_before.clone()), ("inner_fn_name", inner_fn_name.clone()), ("args", args.clone()), ("ws_after", ws_after.clone())])
+		let fast = q(pass_template, [("input_ty", input_ty.clone()), ("ret_type", ret_type.clone()), ("err", fast_err), ("ws_before", ws_before.clone()), ("inner_fn_name", inner_fn_name.clone()), ("args", args.clone()), ("ws_after", ws_after.clone())])
 		let slow = q(pass_template, [("input_ty", input_ty.clone()), ("ret_type", ret_type.clone()), ("err", slow_err), ("ws_before", ws_before), ("inner_fn_name", inner_fn_name), ("args", args), ("ws_after", ws_after)])
 		// A `par_fold` rule replays from the item the fast pass stopped in.
 		let mut entry = q("::winnow_grammar::rt::entry", [])
