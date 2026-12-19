@@ -1,0 +1,862 @@
+// Rust as tokens: what `proc_macro2` hands winnow-grammar's reader and
+// generator. The grammar inside `grammar! { }` is read from these tokens
+// (parser.nika, as `parser.rs` reads them through `syn`), the Rust a grammar
+// carries (types, actions, guards, value arguments) stays a list of them,
+// and the generator writes its output as text the same tokens make.
+//
+// Like `proc_macro2`: an identifier (keywords and `r#raw` ones included), a
+// punctuation character with whether the next one is joined to it (`->` is
+// `-` joined, then `>`), a literal as written, and a group with its
+// delimiter. A lifetime `'a` is `'` joined, then `a`. A doc comment is the
+// attribute it stands for, `#[doc = "..."]` (`#![doc = ...]` for `//!`).
+
+pub enum Tok {
+	Ident(String),
+	Punct(String, bool),
+	Lit(String),
+	// `(`, `[` or `{`, and what is inside.
+	Group(String, Vec[Tok]),
+	// Tokens already written out as `display` writes them: what `q` builds.
+	// The generator hands its output on as text, so a fragment set into a
+	// template is copied once as text, not taken apart and rebuilt token by
+	// token. Empty text is no token at all.
+	Text(String),
+}
+
+// The text of a Rust file or snippet as tokens. What is not Rust (an
+// unclosed group) ends the list where it stops.
+pub fn tokens(text: String) -> Vec[Tok] {
+	let bs = text.bytes
+	let mut lx = Lexer { bs: bs, pos: 0 }
+	return lx.list()
+}
+
+struct Lexer {
+	bs: Bytes,
+	pos: i64,
+}
+
+impl Lexer {
+	// Tokens up to a closing delimiter (consumed), or to the end.
+	fn list(mut self) -> Vec[Tok] {
+		let mut out: Vec[Tok] = []
+		while true {
+			self.skip_blank(out)
+			if self.pos >= self.bs.len() {
+				break
+			}
+			let c = self.bs[self.pos]
+			if c == ')' || c == ']' || c == '}' {
+				self.pos += 1
+				break
+			}
+			if c == '(' || c == '[' || c == '{' {
+				self.pos += 1
+				let open = self.bs[self.pos - 1..<self.pos].text_lossy()
+				let inner = self.list()
+				out.push(Tok::Group(open, inner))
+				continue
+			}
+			if c == '\'' {
+				self.quote(out)
+				continue
+			}
+			if c == '"' {
+				out.push(Tok::Lit(self.string(self.pos)))
+				continue
+			}
+			if is_digit(c) {
+				out.push(Tok::Lit(self.number()))
+				continue
+			}
+			if is_id_start(c) {
+				let start = self.pos
+				// `r"..."`, `r#"..."#`, `b"..."`, `br"..."`, `b'x'`, `c"..."`.
+				if self.literal_prefix() {
+					out.push(Tok::Lit(self.prefixed(start)))
+					continue
+				}
+				// `r#name`
+				if c == 'r' && self.at(1) == '#' && is_id_start(self.at(2)) {
+					self.pos += 2
+				}
+				while self.pos < self.bs.len() && is_id_char(self.bs[self.pos]) {
+					self.pos += 1
+				}
+				out.push(Tok::Ident(self.bs[start..<self.pos].text_lossy()))
+				continue
+			}
+			// Punctuation: joined when the next character is punctuation too.
+			self.pos += 1
+			let joint = self.pos < self.bs.len() && is_punct(self.bs[self.pos])
+			out.push(Tok::Punct(self.bs[self.pos - 1..<self.pos].text_lossy(), joint))
+		}
+		return out
+	}
+
+	fn at(self, k: i64) -> u8 {
+		if self.pos + k < self.bs.len() {
+			return self.bs[self.pos + k]
+		}
+		return 0
+	}
+
+	// Whitespace and comments; a doc comment becomes its attribute.
+	fn skip_blank(mut self, mut out: Vec[Tok]) {
+		while self.pos < self.bs.len() {
+			let c = self.bs[self.pos]
+			if c == ' ' || c == '\n' || c == '\t' || c == '\r' {
+				self.pos += 1
+				continue
+			}
+			if c == '/' && self.at(1) == '/' {
+				let start = self.pos
+				while self.pos < self.bs.len() && self.bs[self.pos] != '\n' {
+					self.pos += 1
+				}
+				let line = self.bs[start..<self.pos].text_lossy()
+				if line.starts_with("///") && !line.starts_with("////") {
+					doc(out, false, line.bytes[3..<line.bytes.len()].text_lossy())
+				} else if line.starts_with("//!") {
+					doc(out, true, line.bytes[3..<line.bytes.len()].text_lossy())
+				}
+				continue
+			}
+			if c == '/' && self.at(1) == '*' {
+				let start = self.pos
+				let mut depth = 0
+				while self.pos < self.bs.len() {
+					if self.bs[self.pos] == '/' && self.at(1) == '*' {
+						depth += 1
+						self.pos += 2
+					} else if self.bs[self.pos] == '*' && self.at(1) == '/' {
+						depth -= 1
+						self.pos += 2
+						if depth == 0 {
+							break
+						}
+					} else {
+						self.pos += 1
+					}
+				}
+				let block = self.bs[start..<self.pos].text_lossy()
+				let n = block.bytes.len()
+				if block.starts_with("/**") && !block.starts_with("/***") && n > 4 {
+					doc(out, false, block.bytes[3..<n - 2].text_lossy())
+				} else if block.starts_with("/*!") && n > 4 {
+					doc(out, true, block.bytes[3..<n - 2].text_lossy())
+				}
+				continue
+			}
+			break
+		}
+	}
+
+	// A `q` template written out as `display` writes its tokens spaced for
+	// `quote!` (`spaced` mode 0), each `#name` as the hole's tokens, up to a
+	// closing delimiter (consumed) or the end: the template read once,
+	// straight to text, without a token for each piece. A template with a
+	// comment is not read here (`q` reads it as tokens).
+	fn template(mut self, mut out: String, mut at: Spacing, holes: ref Vec[(String, Vec[Tok])]) {
+		while true {
+			while self.pos < self.bs.len() && is_blank(self.bs[self.pos]) {
+				self.pos += 1
+			}
+			if self.pos >= self.bs.len() {
+				return
+			}
+			let c = self.bs[self.pos]
+			if c == ')' || c == ']' || c == '}' {
+				self.pos += 1
+				return
+			}
+			if c == '(' || c == '[' || c == '{' {
+				self.pos += 1
+				let mut inside = String()
+				let mut in_at = Spacing { first: true, joint: false }
+				self.template(inside, in_at, holes)
+				space(out, at)
+				group(out, opening(c), inside)
+				continue
+			}
+			if c == '\'' {
+				let mut ts: Vec[Tok] = []
+				self.quote(ts)
+				for t in ts {
+					write_tok(out, at, t)
+				}
+				continue
+			}
+			if c == '"' {
+				space(out, at)
+				out.push_str(self.string(self.pos))
+				continue
+			}
+			if is_digit(c) {
+				space(out, at)
+				out.push_str(self.number())
+				continue
+			}
+			if is_id_start(c) {
+				let start = self.pos
+				space(out, at)
+				if self.literal_prefix() {
+					out.push_str(self.prefixed(start))
+					continue
+				}
+				self.skip_ident()
+				self.copy(out, start)
+				continue
+			}
+			// A run of joined punctuation, split into Rust's operators: a
+			// space before each, its characters joined.
+			let start = self.pos
+			self.pos += 1
+			while self.pos < self.bs.len() && is_punct(self.bs[self.pos]) && self.bs[self.pos] != '\'' {
+				self.pos += 1
+			}
+			let end = self.pos
+			let mut k = start
+			while k < end {
+				let n = op_len_at(self.bs, k, end)
+				if n == 1 && self.bs[k] == '#' && k + 1 == end && self.hole(out, at, holes) {
+					k += 1
+					continue
+				}
+				space(out, at)
+				let mut m = 0
+				while m < n {
+					push_ascii(out, self.bs[k + m])
+					m += 1
+				}
+				k += n
+			}
+		}
+	}
+
+	// After a `#` that ends a run of punctuation: when an identifier follows,
+	// the hole it names written out, and true.
+	fn hole(mut self, mut out: String, mut at: Spacing, holes: ref Vec[(String, Vec[Tok])]) -> bool {
+		let mut p = self.pos
+		while p < self.bs.len() && is_blank(self.bs[p]) {
+			p += 1
+		}
+		if p >= self.bs.len() || !is_id_start(self.bs[p]) {
+			return false
+		}
+		let back = self.pos
+		self.pos = p
+		if self.literal_prefix() {
+			self.pos = back
+			return false
+		}
+		self.skip_ident()
+		let name = self.bs[p..<self.pos].text_lossy()
+		for (h, toks) in holes {
+			if h == name {
+				for t in toks {
+					write_tok(out, at, t)
+				}
+				return true
+			}
+		}
+		write_tok(out, at, Tok::Ident(f"__missing_hole_{name}"))
+		return true
+	}
+
+	// An identifier, `r#name` too: past it.
+	fn skip_ident(mut self) {
+		if self.bs[self.pos] == 'r' && self.at(1) == '#' && is_id_start(self.at(2)) {
+			self.pos += 2
+		}
+		while self.pos < self.bs.len() && is_id_char(self.bs[self.pos]) {
+			self.pos += 1
+		}
+	}
+
+	// The bytes from `start` to here, whole characters of the template's
+	// text, appended to `out`.
+	fn copy(self, mut out: String, start: i64) {
+		out.push_str(self.bs[start..<self.pos].text() catch { "" })
+	}
+
+	// `'`: a character literal, or the quote of a lifetime.
+	fn quote(mut self, mut out: Vec[Tok]) {
+		let start = self.pos
+		if self.at(1) == '\\' || (self.at(1) != 0 && self.char_then_quote()) {
+			self.pos += 1
+			if self.bs[self.pos] == '\\' {
+				self.pos += 2
+			}
+			while self.pos < self.bs.len() && self.bs[self.pos] != '\'' {
+				self.pos += 1
+			}
+			self.pos += 1
+			self.suffix()
+			out.push(Tok::Lit(self.bs[start..<self.pos].text_lossy()))
+			return
+		}
+		self.pos += 1
+		out.push(Tok::Punct("'", true))
+	}
+
+	// After `'`: one character (of however many bytes) and a closing `'`.
+	fn char_then_quote(self) -> bool {
+		let mut k = 2
+		while (self.at(k) & 0xC0) == 0x80 {
+			k += 1
+		}
+		return self.at(k) == '\''
+	}
+
+	// A `"..."` starting at `start`, with any prefix already behind it.
+	fn string(mut self, start: i64) -> String {
+		self.pos += 1
+		while self.pos < self.bs.len() && self.bs[self.pos] != '"' {
+			if self.bs[self.pos] == '\\' {
+				self.pos += 1
+			}
+			self.pos += 1
+		}
+		self.pos += 1
+		self.suffix()
+		return self.bs[start..<self.pos].text_lossy()
+	}
+
+	fn literal_prefix(self) -> bool {
+		let c = self.bs[self.pos]
+		let n1 = self.at(1)
+		if c == 'b' && (n1 == '"' || n1 == '\'') {
+			return true
+		}
+		if (c == 'r' || c == 'c') && n1 == '"' {
+			return true
+		}
+		if c == 'r' && n1 == '#' && (self.at(2) == '"' || self.at(2) == '#') {
+			return true
+		}
+		if (c == 'b' || c == 'c') && n1 == 'r' && (self.at(2) == '"' || self.at(2) == '#') {
+			return true
+		}
+		return false
+	}
+
+	fn prefixed(mut self, start: i64) -> String {
+		while self.bs[self.pos] == 'b' || self.bs[self.pos] == 'c' {
+			self.pos += 1
+		}
+		if self.bs[self.pos] == '\'' {
+			self.pos += 1
+			if self.bs[self.pos] == '\\' {
+				self.pos += 2
+			}
+			while self.pos < self.bs.len() && self.bs[self.pos] != '\'' {
+				self.pos += 1
+			}
+			self.pos += 1
+			self.suffix()
+			return self.bs[start..<self.pos].text_lossy()
+		}
+		if self.bs[self.pos] != 'r' {
+			return self.string(start)
+		}
+		// A raw string: as many `#` to close it as opened it.
+		self.pos += 1
+		let mut hashes = 0
+		while self.bs[self.pos] == '#' {
+			hashes += 1
+			self.pos += 1
+		}
+		self.pos += 1
+		while self.pos < self.bs.len() {
+			if self.bs[self.pos] == '"' {
+				let mut k = 0
+				while k < hashes && self.at(1 + k) == '#' {
+					k += 1
+				}
+				if k == hashes {
+					self.pos += 1 + hashes
+					break
+				}
+			}
+			self.pos += 1
+		}
+		self.suffix()
+		return self.bs[start..<self.pos].text_lossy()
+	}
+
+	fn number(mut self) -> String {
+		let start = self.pos
+		if self.bs[self.pos] == '0' && (self.at(1) == 'x' || self.at(1) == 'o' || self.at(1) == 'b') {
+			self.pos += 2
+			while self.pos < self.bs.len() && (is_id_char(self.bs[self.pos])) {
+				self.pos += 1
+			}
+			return self.bs[start..<self.pos].text_lossy()
+		}
+		while self.pos < self.bs.len() && (is_digit(self.bs[self.pos]) || self.bs[self.pos] == '_') {
+			self.pos += 1
+		}
+		// `1.5`, but not `1..2` or `1.max(2)`.
+		if self.pos < self.bs.len() && self.bs[self.pos] == '.' && self.at(1) != '.' && !is_id_start(self.at(1)) {
+			self.pos += 1
+			while self.pos < self.bs.len() && (is_digit(self.bs[self.pos]) || self.bs[self.pos] == '_') {
+				self.pos += 1
+			}
+		}
+		if self.pos < self.bs.len() && (self.bs[self.pos] == 'e' || self.bs[self.pos] == 'E') {
+			let k = if self.at(1) == '+' || self.at(1) == '-' { 2 } else { 1 }
+			if is_digit(self.at(k)) {
+				self.pos += k
+				while self.pos < self.bs.len() && (is_digit(self.bs[self.pos]) || self.bs[self.pos] == '_') {
+					self.pos += 1
+				}
+			}
+		}
+		self.suffix()
+		return self.bs[start..<self.pos].text_lossy()
+	}
+
+	// `u8` after `1`, any identifier after a literal.
+	fn suffix(mut self) {
+		if self.pos < self.bs.len() && is_id_start(self.bs[self.pos]) {
+			while self.pos < self.bs.len() && is_id_char(self.bs[self.pos]) {
+				self.pos += 1
+			}
+		}
+	}
+}
+
+fn closing(open: String) -> String {
+	if open == "(" {
+		return ")"
+	}
+	if open == "[" {
+		return "]"
+	}
+	return "}"
+}
+
+// `#[doc = "text"]`, or `#![doc = "text"]` for an inner one.
+fn doc(mut out: Vec[Tok], inner: bool, text: String) {
+	out.push(Tok::Punct("#", inner))
+	if inner {
+		out.push(Tok::Punct("!", false))
+	}
+	out.push(Tok::Group("[", [Tok::Ident("doc"), Tok::Punct("=", false), Tok::Lit(string_literal(text))]))
+}
+
+// `text` as a Rust string literal.
+pub fn string_literal(text: String) -> String {
+	let mut out = String()
+	out.push('"')
+	for c in text.scalars {
+		if c == '"' {
+			out.push_str("\\\"")
+		} else if c == '\\' {
+			out.push_str("\\\\")
+		} else if c == '\n' {
+			out.push_str("\\n")
+		} else if c == '\r' {
+			out.push_str("\\r")
+		} else if c == '\t' {
+			out.push_str("\\t")
+		} else if c == '\u{0}' {
+			out.push_str("\\0")
+		} else {
+			out.push(c)
+		}
+	}
+	out.push('"')
+	return out
+}
+
+// An ASCII byte appended as the character it is.
+fn push_ascii(mut out: String, b: u8) {
+	if b < 0x80 {
+		out.push(scalar::from(b as i64))
+	}
+}
+
+fn is_blank(c: u8) -> bool {
+	return c == ' ' || c == '\n' || c == '\t' || c == '\r'
+}
+
+fn opening(c: u8) -> String {
+	if c == '(' {
+		return "("
+	}
+	if c == '[' {
+		return "["
+	}
+	return "{"
+}
+
+// How many bytes from `k` (before `end`) make one operator: `op_len` on the
+// bytes of a run.
+fn op_len_at(bs: Bytes, k: i64, end: i64) -> i64 {
+	if k + 2 < end {
+		let a = bs[k]
+		let b = bs[k + 1]
+		let c = bs[k + 2]
+		if (a == '<' && b == '<' && c == '=') || (a == '>' && b == '>' && c == '=') || (a == '.' && b == '.' && (c == '.' || c == '=')) {
+			return 3
+		}
+	}
+	if k + 1 < end {
+		let a = bs[k]
+		let b = bs[k + 1]
+		if b == '=' && (a == '=' || a == '!' || a == '<' || a == '>' || a == '+' || a == '-' || a == '*' || a == '/' || a == '%' || a == '^' || a == '&' || a == '|') {
+			return 2
+		}
+		if (a == ':' && b == ':') || (a == '-' && b == '>') || (a == '=' && b == '>') || (a == '&' && b == '&') || (a == '|' && b == '|') || (a == '<' && b == '<') || (a == '>' && b == '>') || (a == '.' && b == '.') {
+			return 2
+		}
+	}
+	return 1
+}
+
+fn is_digit(c: u8) -> bool {
+	return c >= '0' && c <= '9'
+}
+
+fn is_id_start(c: u8) -> bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80
+}
+
+fn is_id_char(c: u8) -> bool {
+	return is_id_start(c) || is_digit(c)
+}
+
+// `~!@#$%^&*-=+|;:,.<>/?` and `'`.
+fn is_punct(c: u8) -> bool {
+	if c >= '#' && c <= '/' {
+		return c != '(' && c != ')'
+	}
+	if c >= ':' && c <= '@' {
+		return true
+	}
+	return c == '!' || c == '^' || c == '|' || c == '~'
+}
+
+// --- Tokens back to text --------------------------------------------------
+
+// The tokens as Rust text: a space between two tokens, none after a joined
+// punctuation character.
+pub fn show(ts: ref Vec[Tok]) -> String {
+	let mut out = String()
+	write(out, ts)
+	return out
+}
+
+fn write(mut out: String, ts: ref Vec[Tok]) {
+	let mut glue = true
+	for t in ts {
+		if !glue {
+			out.push_str(" ")
+		}
+		glue = false
+		match t {
+			Tok::Ident(s) => out.push_str(s)
+			Tok::Lit(s) => out.push_str(s)
+			Tok::Punct(s, joint) => {
+				out.push_str(s)
+				glue = joint
+			}
+			Tok::Group(open, inner) => {
+				out.push_str(open)
+				write(out, inner)
+				out.push_str(closing(open))
+			}
+			Tok::Text(s) => out.push_str(s)
+		}
+	}
+}
+
+pub fn show_tok(t: ref Tok) -> String {
+	return show([t.clone()])
+}
+
+// --- Reading tokens -------------------------------------------------------
+
+pub fn is_ident(t: ref Tok, word: String) -> bool {
+	return match t {
+		Tok::Ident(s) => s == word
+		else => false
+	}
+}
+
+pub fn is_punct_tok(t: ref Tok, p: String) -> bool {
+	return match t {
+		Tok::Punct(s, _) => s == p
+		else => false
+	}
+}
+
+// Does any identifier in `ts`, at any depth, read `word`?
+pub fn names(ts: ref Vec[Tok], word: String) -> bool {
+	for t in ts {
+		let hit = match t {
+			Tok::Ident(s) => s == word
+			Tok::Group(_, inner) => names(inner, word)
+			// Generated Rust, read back as the tokens it is.
+			Tok::Text(text) => names(tokens(text), word)
+			else => false
+		}
+		if hit {
+			return true
+		}
+	}
+	return false
+}
+
+// The value a string, raw string or character literal stands for, its
+// escapes read.
+pub fn literal_value(lit: String) -> String {
+	let bs = lit.bytes
+	let mut i = 0
+	while i < bs.len() && (bs[i] == 'b' || bs[i] == 'c') {
+		i += 1
+	}
+	if i < bs.len() && bs[i] == 'r' {
+		i += 1
+		while i < bs.len() && bs[i] == '#' {
+			i += 1
+		}
+		let end = last_quote(bs)
+		return bs[i + 1..<end].text_lossy()
+	}
+	let end = last_quote(bs)
+	if i >= end {
+		return lit.clone()
+	}
+	return unescape(bs[i + 1..<end].text_lossy())
+}
+
+fn last_quote(bs: Bytes) -> i64 {
+	let mut k = bs.len() - 1
+	while k > 0 && bs[k] != '"' && bs[k] != '\'' {
+		k -= 1
+	}
+	return k
+}
+
+// A string literal's body with its escapes read.
+pub fn unescape(t: String) -> String {
+	let mut out = String()
+	let cs: Vec[scalar] = t.scalars.collect()
+	let mut i = 0
+	while i < cs.len() {
+		let c = cs[i]
+		i += 1
+		if c != '\\' || i >= cs.len() {
+			out.push(c)
+			continue
+		}
+		let e = cs[i]
+		i += 1
+		if e == 'n' {
+			out.push('\n')
+		} else if e == 't' {
+			out.push('\t')
+		} else if e == 'r' {
+			out.push('\r')
+		} else if e == '0' {
+			out.push('\u{0}')
+		} else if e == '\n' {
+			// A line continuation: the line break and the blanks after it go.
+			while i < cs.len() && (cs[i] == ' ' || cs[i] == '\n' || cs[i] == '\t' || cs[i] == '\r') {
+				i += 1
+			}
+		} else if e == 'x' && i + 1 < cs.len() {
+			let v = hex(cs[i]) * 16 + hex(cs[i + 1])
+			i += 2
+			push_code(out, v)
+		} else if e == 'u' && i < cs.len() && cs[i] == '{' {
+			i += 1
+			let mut v = 0
+			while i < cs.len() && cs[i] != '}' {
+				if cs[i] != '_' {
+					v = v * 16 + hex(cs[i])
+				}
+				i += 1
+			}
+			i += 1
+			push_code(out, v)
+		} else {
+			out.push(e)
+		}
+	}
+	return out
+}
+
+fn hex(c: scalar) -> i64 {
+	if c >= '0' && c <= '9' {
+		return c as i64 - '0' as i64
+	}
+	if c >= 'a' && c <= 'f' {
+		return c as i64 - 'a' as i64 + 10
+	}
+	if c >= 'A' && c <= 'F' {
+		return c as i64 - 'A' as i64 + 10
+	}
+	return 0
+}
+
+// The scalar with the code `v`, where `v` is one.
+fn push_code(mut out: String, v: i64) {
+	if v >= 0 && v <= 0x10FFFF && (v < 0xD800 || v > 0xDFFF) {
+		out.push(scalar::from(v))
+	}
+}
+
+// --- Rust's own renderings ------------------------------------------------
+
+// `format!("{:?}", text)`: the text as Rust's `Debug` writes a `str`, in
+// quotes, with `"`, `\`, the line and tab characters, NUL and the other
+// control characters escaped.
+pub fn debug_str(text: String) -> String {
+	let mut out = String()
+	out.push('"')
+	for c in text.scalars {
+		if c == '"' {
+			out.push_str("\\\"")
+		} else if c == '\\' {
+			out.push_str("\\\\")
+		} else if c == '\n' {
+			out.push_str("\\n")
+		} else if c == '\r' {
+			out.push_str("\\r")
+		} else if c == '\t' {
+			out.push_str("\\t")
+		} else if c == '\u{0}' {
+			out.push_str("\\0")
+		} else if (c as i64) < 0x20 || c as i64 == 0x7F {
+			out.push_str("\\u{")
+			out.push_str(hex_digits(c as i64))
+			out.push_str("}")
+		} else {
+			out.push(c)
+		}
+	}
+	out.push('"')
+	return out
+}
+
+// `v` in lowercase hexadecimal, without leading zeros.
+fn hex_digits(v: i64) -> String {
+	let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+	if v <= 0 {
+		return "0"
+	}
+	let mut out = ""
+	let mut n = v
+	while n > 0 {
+		out = digits[n % 16] + out
+		n = n / 16
+	}
+	return out
+}
+
+// A type as `ty.to_token_stream().to_string()` writes it, `syn` having
+// printed it again: a space between every two tokens but inside a lifetime
+// (`'a`), a `::` and a `->`; a brace group with a space inside each brace.
+pub fn type_text(ts: ref Vec[Tok]) -> String {
+	let mut out = String()
+	write_type(out, ts)
+	return out
+}
+
+fn write_type(mut out: String, ts: ref Vec[Tok]) {
+	let mut i = 0
+	while i < ts.len() {
+		if i > 0 && !type_glued(ts, i - 1) {
+			out.push_str(" ")
+		}
+		match ts[i] {
+			Tok::Ident(s) => out.push_str(s)
+			Tok::Lit(s) => out.push_str(s)
+			Tok::Punct(s, _) => out.push_str(s)
+			Tok::Group(open, inner) => {
+				if open == "{" {
+					out.push_str("{ ")
+					write_type(out, inner)
+					if inner.len() > 0 {
+						out.push_str(" ")
+					}
+					out.push_str("}")
+				} else {
+					out.push_str(open)
+					write_type(out, inner)
+					out.push_str(closing(open))
+				}
+			}
+			Tok::Text(s) => out.push_str(s)
+		}
+		i += 1
+	}
+}
+
+// Does `syn` print the token at `i` joined to the next?
+fn type_glued(ts: ref Vec[Tok], i: i64) -> bool {
+	if i + 1 >= ts.len() {
+		return false
+	}
+	if is_punct_tok(ts[i], "'") {
+		return true
+	}
+	if is_punct_tok(ts[i], ":") && is_punct_tok(ts[i + 1], ":") {
+		return match ts[i] {
+			Tok::Punct(_, joint) => joint
+			else => false
+		}
+	}
+	if is_punct_tok(ts[i], "-") && is_punct_tok(ts[i + 1], ">") {
+		return match ts[i] {
+			Tok::Punct(_, joint) => joint
+			else => false
+		}
+	}
+	return false
+}
+
+// Are two token lists the same Rust, whatever the spacing of their
+// punctuation (what `syn`'s `==` on a type, an expression or a path says)?
+pub fn toks_eq(a: ref Vec[Tok], b: ref Vec[Tok]) -> bool {
+	if a.len() != b.len() {
+		return false
+	}
+	let mut i = 0
+	while i < a.len() {
+		if !tok_eq(a[i], b[i]) {
+			return false
+		}
+		i += 1
+	}
+	return true
+}
+
+pub fn tok_eq(a: ref Tok, b: ref Tok) -> bool {
+	return match a {
+		Tok::Ident(x) => match b {
+			Tok::Ident(y) => x == y
+			else => false
+		}
+		Tok::Lit(x) => match b {
+			Tok::Lit(y) => x == y
+			else => false
+		}
+		Tok::Punct(x, _) => match b {
+			Tok::Punct(y, _) => x == y
+			else => false
+		}
+		Tok::Group(d, xs) => match b {
+			Tok::Group(e, ys) => d == e && toks_eq(xs, ys)
+			else => false
+		}
+		Tok::Text(x) => match b {
+			Tok::Text(y) => x == y
+			else => false
+		}
+	}
+}

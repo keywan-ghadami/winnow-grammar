@@ -20,6 +20,9 @@ rust-version = "1.88"
 description = "A parser generator for winnow: grammars as a DSL, compiled to winnow parsers."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/keywan-ghadami/winnow-grammar"
+# The Nikaia port of the macro and its oracle: tools beside the crate, not
+# part of what it publishes.
+exclude = ["nikaia/"]
 
 [lints]
 workspace = true

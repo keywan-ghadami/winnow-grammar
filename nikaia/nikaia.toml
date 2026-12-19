@@ -1,0 +1,6 @@
+[package]
+name = "winnow_grammar"
+version = "0.1.0"
+
+[allow]
+untrusted-paths-read = ["args"]

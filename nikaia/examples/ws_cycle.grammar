@@ -1,0 +1,7 @@
+grammar! {
+    grammar Test {
+        WS = (multispace1 | comment)* -> { }
+        comment = "//" until(line_ending) -> { }
+        pub start -> () = "x" missing -> { () }
+    }
+}

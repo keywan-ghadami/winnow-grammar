@@ -1,0 +1,942 @@
+// A run of fixed-shape elements in a lexical rule, matched by index - ADR 24 §8.
+// `winnow-grammar-macros/src/codegen/fixed.rs`.
+//
+// `"-"? digit{1,2} "." digit` is four parser calls, one of them a repetition
+// with a checkpoint per element. Its width is bounded (three to five bytes)
+// and every element is a byte test, so the same match is a few comparisons
+// on the input's bytes and one advance at the end. That is what this
+// generates, for the elements below, in a lexical rule, wherever two or more
+// of them stand next to each other.
+//
+// **Only the fast pass's accepting path is new.** When the indexed match
+// fails, the input is where it was and the elements run again as they always
+// did, so a failure - its position, a `cut` after a `=>` - comes from exactly
+// the code that produced it before. `hex_digit` is matched like `digit`, by
+// its byte, alone, optional or in a bounded run (`hex_digit{2}`).
+// `dec<T>(digit{m,n})` joins a run when
+// `n` digits always fit in `T` (ADR 24 §8c): the value is accumulated as the
+// digits are matched, and a wider bound keeps `rt::dec` and its overflow
+// error. The diagnosing pass (ADR 17) does not
+// take the indexed path at all: an optional element that did not match
+// records what it expected ("also possible here"), and that record is the
+// elements' to make. The two paths agree on every input the fast one accepts
+// because each element is matched greedily in both, and a sequence does not
+// backtrack into an element that matched.
+//
+// A call of a rule whose whole body is such a run is an element too (ADR 24
+// §8d, `inlined_rule`): its elements stand in the call's place and its action
+// runs on what they bound once the run matched. The rule keeps its own
+// parser, and the fallback calls it, so its errors name it as before.
+
+// The one-byte digit classes the indexed match tests: the built-ins `digit`
+// and `hex_digit`.
+pub enum DigitClass {
+	Dec,
+	Hex,
+}
+
+impl DigitClass {
+	// The built-in that is one digit of the class.
+	fn builtin(ref self) -> String {
+		return match self {
+			DigitClass::Dec => "digit"
+			DigitClass::Hex => "hex_digit"
+		}
+	}
+
+	// `u8`'s test for the class, a path usable as `fn(&u8) -> bool`.
+	fn class_test(ref self) -> Vec[Tok] {
+		return match self {
+			DigitClass::Dec => q("u8::is_ascii_digit", [])
+			DigitClass::Hex => q("u8::is_ascii_hexdigit", [])
+		}
+	}
+
+	// The `AsciiClass` that makes a run of the class text over bytes.
+	fn ascii_class(ref self) -> Vec[Tok] {
+		return match self {
+			DigitClass::Dec => q("::winnow_grammar::ascii::AsciiClass::DIGIT", [])
+			DigitClass::Hex => q("::winnow_grammar::ascii::AsciiClass::HEX_DIGIT", [])
+		}
+	}
+}
+
+// One element the indexed match understands, and the value its binding gets
+// - the same type the element's own parser yields.
+pub enum Fixed {
+	// A string or char literal: `&'a str`.
+	Lit(Vec[u8], String?),
+	// `"…"?`: `Option<&'a str>`.
+	OptLit(Vec[u8], String?),
+	// The built-in `digit` or `hex_digit`: `char`.
+	Digit(DigitClass, String?),
+	// `digit?`, `hex_digit?`: `Option<char>`.
+	OptDigit(DigitClass, String?),
+	// `digit{min,max}`, `hex_digit{min,max}` with an upper bound: `&'a str`
+	// when bound.
+	Digits(DigitClass, i64, i64, String?),
+	// `dec<T>(digit{min,max})` where `max` digits always fit in `T`: `T`.
+	Dec(Vec[Tok], i64, i64, String?),
+	// `=>` between two elements: it matches nothing, and the elements as
+	// written - the fallback - carry it.
+	Cut,
+	// The call of a rule whose whole body is one run (ADR 24 §8d): its
+	// elements, the rule, and the call's binding, the value of the rule's
+	// action on what they bound.
+	Call(Vec[Fixed], Rule, String?),
+}
+
+impl Fixed {
+	// The most bytes the element matches.
+	fn width(ref self) -> i64 {
+		return match self {
+			Fixed::Lit(bytes, _) => bytes.len()
+			Fixed::OptLit(bytes, _) => bytes.len()
+			Fixed::Digit(_, _) => 1
+			Fixed::OptDigit(_, _) => 1
+			Fixed::Digits(_, _, max, _) => max
+			Fixed::Dec(_, _, max, _) => max
+			Fixed::Cut => 0
+			Fixed::Call(elements, _, _) => {
+				let mut w = 0
+				for e in elements {
+					w += e.width()
+				}
+				w
+			}
+		}
+	}
+
+	fn binding(ref self) -> String? {
+		return match self {
+			Fixed::Lit(_, b) => b?.clone()
+			Fixed::OptLit(_, b) => b?.clone()
+			Fixed::Digit(_, b) => b?.clone()
+			Fixed::OptDigit(_, b) => b?.clone()
+			Fixed::Digits(_, _, _, b) => b?.clone()
+			Fixed::Dec(_, _, _, b) => b?.clone()
+			Fixed::Call(_, _, b) => b?.clone()
+			Fixed::Cut => null
+		}
+	}
+
+	fn is_fixed_cut(ref self) -> bool {
+		return match self {
+			Fixed::Cut => true
+			else => false
+		}
+	}
+
+	fn is_call(ref self) -> bool {
+		return match self {
+			Fixed::Call(_, _, _) => true
+			else => false
+		}
+	}
+}
+
+// Whether an action can run where a caller's run stands instead of in its
+// rule (ADR 24 §8d): an expression that cannot leave early - no `return`,
+// no `?`, no macro, which might hide either - and that names nothing the
+// rule's own function has and the caller's has differently: the input, a
+// span.
+fn action_inlines(action: ref Vec[Tok], input: String) -> bool {
+	let mut k = 0
+	while k < action.len() {
+		let ok = match action[k] {
+			Tok::Ident(i) => {
+				let is_macro = k + 2 < action.len() && is_punct_tok(action[k + 1], "!") && is_group(action[k + 2])
+				!(is_macro || i == "return" || i == "_span" || i == "self" || i == input)
+			}
+			Tok::Punct(p, _) => p != "?"
+			Tok::Group(_, inner) => action_inlines(inner, input)
+			Tok::Lit(_) => true
+			// Generated Rust; an action is read from the grammar.
+			Tok::Text(_) => false
+		}
+		if !ok {
+			return false
+		}
+		k += 1
+	}
+	return true
+}
+
+fn is_group(t: ref Tok) -> bool {
+	return match t {
+		Tok::Group(_, _) => true
+		else => false
+	}
+}
+
+// The widest run that reads its first bytes as an array (ADR 24 §8e):
+// its match is generated twice, and past this the second copy costs more
+// code than the length tests it saves.
+fn max_head() -> i64 {
+	return 64
+}
+
+// Longer runs of digits than this are left to the repetition: the point is
+// a bounded field, not a number of any length.
+fn max_digits() -> i64 {
+	return 16
+}
+
+// How many decimal digits always fit in the integer type `ty`: one fewer
+// than its largest value has. `null` for anything else, `usize` and `isize`
+// included - their width is the target's, which a proc macro does not know.
+fn digits_that_fit(ty: ref Vec[Tok]) -> i64? {
+	let name = path_get_ident(ty) ?? return null
+	if name == "u8" || name == "i8" {
+		return 2
+	}
+	if name == "u16" || name == "i16" {
+		return 4
+	}
+	if name == "u32" || name == "i32" {
+		return 9
+	}
+	if name == "u64" {
+		return 19
+	}
+	if name == "i64" {
+		return 18
+	}
+	if name == "u128" || name == "i128" {
+		return 38
+	}
+	return null
+}
+
+fn literal_bytes(lit: ref Tok) -> Vec[u8]? {
+	let text = str_or_char_value(lit) ?? return null
+	let mut out: Vec[u8] = []
+	for b in text.bytes {
+		out.push(b)
+	}
+	return out
+}
+
+impl Codegen {
+	// Is `p` the built-in `digit` or `hex_digit` (not a rule of the
+	// grammar's own by that name), which, and with what binding?
+	fn builtin_digit(ref self, p: ref ModelPattern) -> (DigitClass, String?)? {
+		return match p {
+			ModelPattern::RuleCall(binding, path, generics, args) => {
+				if generics.len() > 0 || args.len() > 0 {
+					return null
+				}
+				let mut class: DigitClass? = null
+				if path_is_ident(path, "digit") {
+					class = DigitClass::Dec
+				} else if path_is_ident(path, "hex_digit") {
+					class = DigitClass::Hex
+				}
+				let c = class ?? return null
+				if self.user_rules.contains(c.builtin()) {
+					return null
+				}
+				(c, binding?.clone())
+			}
+			else => null
+		}
+	}
+
+	// What `p` is as an element of a run, if it is one. `outer` is false for
+	// the elements of a called rule (§8d): those take in no call of their
+	// own, and no `frame_end`, which stands for the caller's boundary here.
+	fn fixed_element(ref self, p: ref ModelPattern, outer: bool) -> Fixed? {
+		match p {
+			ModelPattern::Cut => return Fixed::Cut
+			ModelPattern::RuleCall(binding, path, generics, args) => {
+				if outer && generics.len() == 0 && args.len() == 0 {
+					// The frame boundary, a literal the frame check resolved for this
+					// rule (§8a).
+					if path_is_ident(path, frame_end_name()) && !self.user_rules.contains(frame_end_name()) {
+						let b = self.current_boundary ?? return null
+						if b == "" {
+							return null
+						}
+						return Fixed::Lit(text_bytes(b), binding?.clone())
+					}
+					match path_get_ident(path) {
+						name => {
+							for rule in self.grammar_.rules {
+								if rule.name == name {
+									match self.inlined_rule(rule) {
+										elements => return Fixed::Call(elements, rule.clone(), binding?.clone())
+										null => {}
+									}
+								}
+							}
+						}
+						null => {}
+					}
+					return match self.builtin_digit(p) {
+						d => Fixed::Digit(d.0, d.1)
+						null => null
+					}
+				}
+				if path_is_ident(path, "dec") && !self.user_rules.contains("dec") {
+					if generics.len() != 1 || args.len() != 1 {
+						return null
+					}
+					let ty = generics[0]
+					let arg = match args[0] {
+						Argument::Positional(a) => a
+						else => return null
+					}
+					match arg {
+						ModelPattern::Bounded(pattern, min, max_opt, _) => {
+							let max = max_opt ?? return null
+							// `dec` reads base 10: a run of hex digits is left to it.
+							let d = self.builtin_digit(pattern) ?? return null
+							match d.0 {
+								DigitClass::Dec => {}
+								DigitClass::Hex => return null
+							}
+							let fit = digits_that_fit(ty) ?? return null
+							if min <= max && max > 0 && max <= fit {
+								let lo = if min > 1 { min } else { 1 }
+								return Fixed::Dec(ty.clone(), lo, max, binding?.clone())
+							}
+							return null
+						}
+						else => return null
+					}
+				}
+				return match self.builtin_digit(p) {
+					d => Fixed::Digit(d.0, d.1)
+					null => null
+				}
+			}
+			ModelPattern::Lit(binding, lit) => {
+				let bytes = literal_bytes(lit) ?? return null
+				if bytes.len() == 0 {
+					return null
+				}
+				return Fixed::Lit(bytes, binding?.clone())
+			}
+			ModelPattern::Optional(inner) => {
+				match inner {
+					ModelPattern::Lit(binding, lit) => {
+						let bytes = literal_bytes(lit) ?? return null
+						if bytes.len() == 0 {
+							return null
+						}
+						return Fixed::OptLit(bytes, binding?.clone())
+					}
+					else => {
+						return match self.builtin_digit(inner) {
+							d => Fixed::OptDigit(d.0, d.1)
+							null => null
+						}
+					}
+				}
+			}
+			ModelPattern::Bounded(pattern, min, max_opt, _) => {
+				match max_opt {
+					max => if max <= max_digits() && min <= max && max > 0 {
+						return match self.builtin_digit(pattern) {
+							d => Fixed::Digits(d.0, min, max, d.1)
+							null => null
+						}
+					}
+					null => {}
+				}
+				return match self.builtin_digit(p) {
+					d => Fixed::Digit(d.0, d.1)
+					null => null
+				}
+			}
+			else => {
+				return match self.builtin_digit(p) {
+					d => Fixed::Digit(d.0, d.1)
+					null => null
+				}
+			}
+		}
+	}
+
+	// The elements of `rule` if a caller's run may take them in place of a
+	// call (ADR 24 §8d): a lexical rule of one alternative, no parameters,
+	// no span, whose body is a run of the elements above and nothing else,
+	// and whose action can run where the call stood.
+	fn inlined_rule(ref self, rule: ref Rule) -> Vec[Fixed]? {
+		if rule.variants.len() != 1 {
+			return null
+		}
+		let v = rule.variants[0]
+		if !rule.is_lexical || rule.params.len() > 0 || generic_params(rule.generics).len() > 0 || where_predicates(rule.generics) != null || v.with_span || !action_inlines(v.action, self.input_ident) {
+			return null
+		}
+		let mut elements: Vec[Fixed] = []
+		for p in v.pattern {
+			let f = self.fixed_element(p, false) ?? return null
+			elements.push(f)
+		}
+		for f in elements {
+			if !f.is_fixed_cut() {
+				return elements
+			}
+		}
+		return null
+	}
+
+	// The steps of a lexical sequence, with every run of two or more
+	// fixed-shape elements matched by index (see the module comment).
+	// `null` when there is no such run, so the caller generates the
+	// sequence as before.
+	pub fn fixed_sequence_steps(mut self, patterns: ref Vec[ModelPattern], in_cut_in: bool) -> Vec[Tok]? {
+		let mut shapes: Vec[Fixed?] = []
+		for p in patterns {
+			shapes.push(self.fixed_element(p, true))
+		}
+		let runs = fixed_runs(shapes)
+		if runs.len() == 0 {
+			return null
+		}
+		let mut steps: Vec[Tok] = []
+		let mut in_cut = in_cut_in
+		let mut next_run = 0
+		let mut i = 0
+		while i < patterns.len() {
+			if next_run < runs.len() && runs[next_run].0 == i {
+				let a = runs[next_run].0
+				let z = runs[next_run].1
+				next_run += 1
+				let mut run: Vec[Fixed] = []
+				let mut run_patterns: Vec[ModelPattern] = []
+				let mut k = a
+				while k < z {
+					match shapes[k] {
+						f => run.push(f.clone())
+						null => {}
+					}
+					run_patterns.push(patterns[k].clone())
+					k += 1
+				}
+				append(steps, self.fixed_run(run, run_patterns, in_cut))
+				for f in run {
+					if f.is_fixed_cut() {
+						in_cut = true
+					}
+				}
+				i = z
+				continue
+			}
+			if is_cut(patterns[i]) {
+				in_cut = true
+			}
+			append(steps, self.generate_step(patterns[i], in_cut, true))
+			i += 1
+		}
+		return steps
+	}
+
+	// The text of the one ASCII byte at `at` of the run's slice `s`: a
+	// checked slice over bytes, `rt::ascii_at` over text, whose check the
+	// compare just made answers.
+	fn byte_text(ref self) -> Vec[Tok] {
+		if self.is_bytes() {
+			return q("&__fixed_s[__fixed_at..__fixed_at + 1]", [])
+		}
+		return q("::winnow_grammar::rt::ascii_at(__fixed_s, __fixed_at)", [])
+	}
+
+	// The indexed match of one element `f`, its value in `v`. What the
+	// match yields is pushed to `yields`; what has to run once the whole
+	// run matched - a called rule's action (§8d) - goes to `after`.
+	fn fixed_match(ref self, f: ref Fixed, v: String, fail: ref Vec[Tok], mut yields: Vec[String], mut after: Vec[Tok]) -> Vec[Tok] {
+		let bound = f.binding() != null
+		if bound && !f.is_call() {
+			yields.push(v.clone())
+		}
+		// An element nobody named is matched and not kept.
+		let mut v_pat = q("_", [])
+		if bound {
+			v_pat = ident(v)
+		}
+		return match f {
+			Fixed::Cut => []
+			// The called rule's elements stand in the call's place; its
+			// action runs on what they bound once the whole run matched, so
+			// that a mismatch after it leaves nothing done twice when the
+			// elements run as written.
+			Fixed::Call(elements, rule, _) => self.fixed_call_match(elements, rule, v, v_pat, fail, yields, after)
+			Fixed::Lit(_, _) => self.lit_match(f, v, v_pat, fail)
+			Fixed::OptLit(_, _) => self.lit_match(f, v, v_pat, fail)
+			Fixed::Digit(class, _) => q("
+				let #v_pat = match __fixed_b.get(__fixed_at) {
+					::core::option::Option::Some(c) if #test(c) => { __fixed_at += 1; *c as char }
+					_ => break 'fixed #fail,
+				};
+			", [("v_pat", v_pat), ("test", class.class_test()), ("fail", fail.clone())])
+			Fixed::OptDigit(class, _) => q("
+				let #v_pat = match __fixed_b.get(__fixed_at) {
+					::core::option::Option::Some(c) if #test(c) => { __fixed_at += 1; ::core::option::Option::Some(*c as char) }
+					_ => ::core::option::Option::None,
+				};
+			", [("v_pat", v_pat), ("test", class.class_test())])
+			Fixed::Digits(class, min, max, b_) => {
+				// A run of digits is text in both kinds of grammar; over
+				// bytes the class makes it so (ADR 25 D2).
+				let mut value: Vec[Tok] = []
+				if b_ != null {
+					if self.is_bytes() {
+						value = q("let #v = ::winnow_grammar::rt::bytes::class_text(#ascii, &__fixed_s[start..__fixed_at]);", [("v", ident(v)), ("ascii", class.ascii_class())])
+					} else {
+						value = q("let #v = &__fixed_s[start..__fixed_at];", [("v", ident(v))])
+					}
+				}
+				q("
+					let start = __fixed_at;
+					while __fixed_at - start < #max && __fixed_b.get(__fixed_at).is_some_and(#test) {
+						__fixed_at += 1;
+					}
+					if __fixed_at - start < #min { break 'fixed #fail; }
+					#value
+				", [("max", usize_lit(max)), ("test", class.class_test()), ("min", usize_lit(min)), ("fail", fail.clone()), ("value", value)])
+			}
+			Fixed::Dec(ty, min, max, _) => self.dec_match(ty, min, max, v_pat, fail)
+		}
+	}
+
+	// The match of a literal, optional or not, its text in `v` when it is
+	// bound.
+	fn lit_match(ref self, f: ref Fixed, v: String, v_pat: ref Vec[Tok], fail: ref Vec[Tok]) -> Vec[Tok] {
+		return match f {
+			// An element nobody named is matched and not sliced: a cut
+			// of the text is two character-boundary checks (#23).
+			// One ASCII byte, the usual separator or sign: compared as a
+			// byte, its text cut where the compare shows a boundary, and
+			// an optional one taken without a branch on whether it is
+			// there - a sign is as often there as not.
+			Fixed::Lit(bytes, b_) => {
+				if bytes.len() == 1 {
+					let mut value: Vec[Tok] = []
+					if b_ != null {
+						value = q("let #v = #cut;", [("v", ident(v)), ("cut", self.byte_text())])
+					}
+					return q("
+						if __fixed_b.get(__fixed_at) != ::core::option::Option::Some(&#byte) { break 'fixed #fail; }
+						#value
+						__fixed_at += 1;
+					", [("byte", u8_lit(bytes[0] as i64)), ("fail", fail.clone()), ("value", value)])
+				}
+				let n = usize_lit(bytes.len())
+				let lit = [Tok::Lit(lit_byte_str(bytes))]
+				let mut value: Vec[Tok] = []
+				if b_ != null {
+					value = q("let #v = &__fixed_s[__fixed_at..__fixed_at + #n];", [("v", ident(v)), ("n", n.clone())])
+				}
+				q("
+					if !__fixed_b[__fixed_at..].starts_with(#lit) { break 'fixed #fail; }
+					#value
+					__fixed_at += #n;
+				", [("lit", lit), ("fail", fail.clone()), ("value", value), ("n", n)])
+			}
+			Fixed::OptLit(bytes, b_) => {
+				if bytes.len() == 1 {
+					let mut value: Vec[Tok] = []
+					if b_ != null {
+						value = q("
+							let #v = if hit { ::core::option::Option::Some(#cut) } else { ::core::option::Option::None };
+						", [("v", ident(v)), ("cut", self.byte_text())])
+					}
+					return q("
+						let hit = __fixed_b.get(__fixed_at) == ::core::option::Option::Some(&#byte);
+						#value
+						__fixed_at += usize::from(hit);
+					", [("byte", u8_lit(bytes[0] as i64)), ("value", value)])
+				}
+				let n = usize_lit(bytes.len())
+				let lit = [Tok::Lit(lit_byte_str(bytes))]
+				if b_ == null {
+					return q("
+						if __fixed_b[__fixed_at..].starts_with(#lit) { __fixed_at += #n; }
+					", [("lit", lit), ("n", n)])
+				}
+				q("
+					let #v_pat = if __fixed_b[__fixed_at..].starts_with(#lit) {
+						let v = &__fixed_s[__fixed_at..__fixed_at + #n];
+						__fixed_at += #n;
+						::core::option::Option::Some(v)
+					} else {
+						::core::option::Option::None
+					};
+				", [("v_pat", v_pat.clone()), ("lit", lit), ("n", n)])
+			}
+			// only literals reach here
+			else => []
+		}
+	}
+
+	// The match of a called rule taken in (ADR 24 §8d): its elements in
+	// the call's place, and its action pushed to `after`, to run on what
+	// they bound once the whole run matched.
+	fn fixed_call_match(ref self, elements: ref Vec[Fixed], rule: ref Rule, v: String, v_pat: ref Vec[Tok], fail: ref Vec[Tok], mut yields: Vec[String], mut after: Vec[Tok]) -> Vec[Tok] {
+		let mut matches: Vec[Tok] = []
+		let mut lets: Vec[Tok] = []
+		let mut k = 0
+		while k < elements.len() {
+			let inner = elements[k]
+			let w = f"{v}_{k}"
+			append(matches, self.fixed_match(inner, w, fail, yields, after))
+			match inner.binding() {
+				name => append(lets, q("
+					#[allow(unused_variables)]
+					let #name = #w;
+				", [("name", ident(name)), ("w", ident(w))]))
+				null => {}
+			}
+			k += 1
+		}
+		let ret = ty_toks(rule.return_type)
+		let action = rule.variants[0].action.clone()
+		// The rule's action sees what it sees in its own function:
+		// its bindings and the context (`variants.rs`).
+		let state = self.state_binding(ident("input"))
+		append(after, q("
+			let #v_pat: #ret = {
+				#lets
+				#state
+				{ #action }
+			};
+		", [("v_pat", v_pat.clone()), ("ret", ret), ("lets", lets), ("state", state), ("action", action)]))
+		return matches
+	}
+
+	// The value of `dec<ty>` as its digits are matched: `max` of them
+	// always fit, so the wrapping operations never wrap, and the result is
+	// the one `str::parse` gives. No digit at all is `dec`'s error, left
+	// to the elements (`min` is at least one), and `max` is at most 38,
+	// the most any type takes.
+	fn dec_match(ref self, ty: ref Vec[Tok], min: i64, max: i64, v_pat: ref Vec[Tok], fail: ref Vec[Tok]) -> Vec[Tok] {
+		let t = ty_toks(ty)
+		// One test per digit, written out: a short field is a
+		// few compares, not a loop with a counter.
+		let mut digits: Vec[Tok] = []
+		let mut k = 0
+		while k < max {
+			let mut step = q("value = value.wrapping_mul(10).wrapping_add((c - b'0') as #ty);", [("ty", t.clone())])
+			if k == 0 {
+				step = q("value = (c - b'0') as #ty;", [("ty", t.clone())])
+			}
+			let mut missing = q("break 'dec", [])
+			if k < min {
+				missing = q("break 'fixed #fail", [("fail", fail.clone())])
+			}
+			append(digits, q("
+				match __fixed_b.get(__fixed_at) {
+					::core::option::Option::Some(&c) if c.is_ascii_digit() => {
+						#step
+						__fixed_at += 1;
+					}
+					_ => #missing,
+				}
+			", [("step", step), ("missing", missing)]))
+			k += 1
+		}
+		if min < max && max <= 4 {
+			digits = dec_word(min, max, digits, t, fail)
+		}
+		return q("
+			let mut value: #ty = 0;
+			#[allow(unused_labels)]
+			'dec: {
+				#digits
+			}
+			let #v_pat = value;
+		", [("ty", t), ("digits", digits), ("v_pat", v_pat.clone())])
+	}
+
+	// Binds the rest of the input: `__fixed_s` as text or bytes, and
+	// `__fixed_b` as its bytes, which the indexed match reads.
+	fn slice_of_rest(ref self) -> Vec[Tok] {
+		let rts = self.rts()
+		if self.is_bytes() {
+			return q("
+				let __fixed_s: &'a [u8] = #rts::rest(input);
+				let __fixed_b = __fixed_s;
+			", [("rts", rts)])
+		}
+		return q("
+			let __fixed_s: &'a str = #rts::rest(input);
+			let __fixed_b = __fixed_s.as_bytes();
+		", [("rts", rts)])
+	}
+
+	// The indexed match `matches` ending in `ok`, as a block that breaks
+	// out of `'fixed` with the failure. A run at most `head` bytes wide
+	// (ADR 24 §8e) is matched twice over: over the first `head` bytes as an
+	// array where that many are left, so that every index is below a
+	// constant and LLVM drops its length test, and over the rest as a
+	// slice, with the tests, where fewer are.
+	fn indexed(ref self, head: i64?, matches: ref Vec[Tok], ok: ref Vec[Tok]) -> Vec[Tok] {
+		let block = q("'fixed: { #matches #ok }", [("matches", matches.clone()), ("ok", ok.clone())])
+		let w = head ?? return block
+		return q("
+			match __fixed_b.first_chunk::<#w>() {
+				::core::option::Option::Some(head) => {
+					let __fixed_b: &[u8; #w] = head;
+					#block
+				}
+				::core::option::Option::None => #block,
+			}
+		", [("w", usize_lit(w)), ("block", block)])
+	}
+
+	// The run's elements generated as they always were, a `=>` among them
+	// included: what runs when the indexed match does not.
+	fn fixed_fallback(mut self, patterns: ref Vec[ModelPattern], in_cut: bool) -> Vec[Tok] {
+		let mut cut = in_cut
+		let mut out: Vec[Tok] = []
+		for p in patterns {
+			if is_cut(p) {
+				cut = true
+			}
+			append(out, self.generate_step(p, cut, true))
+		}
+		return out
+	}
+
+	// A run of fixed-shape elements (ADR 24 §8): matched by index over the
+	// rest of the input on the fast pass, and as written otherwise or when
+	// the indexed match fails.
+	fn fixed_run(mut self, run: ref Vec[Fixed], patterns: ref Vec[ModelPattern], in_cut: bool) -> Vec[Tok] {
+		let rts = self.rts()
+
+		let slice_of_rest = self.slice_of_rest()
+		// The widest the run can match, where it reads its first bytes as an
+		// array (ADR 24 §8e).
+		let mut width = 0
+		for f in run {
+			width += f.width()
+		}
+		let mut head: i64? = null
+		if width >= 1 && width <= max_head() {
+			head = width
+		}
+		// What a failed match breaks out with: the run either yields its
+		// values or, with none, only whether it matched.
+		let mut fail = q("false", [])
+		for f in run {
+			if yields_values(f) {
+				fail = q("::core::option::Option::None", [])
+			}
+		}
+		let mut matches: Vec[Tok] = []
+		let mut yields: Vec[String] = []
+		let mut after: Vec[Tok] = []
+		// The run's bindings, and the value each is handed.
+		let mut names_: Vec[Vec[Tok]] = []
+		let mut values: Vec[Vec[Tok]] = []
+		let mut k = 0
+		while k < run.len() {
+			let f = run[k]
+			let v = f"__fixed_{k}"
+			append(matches, self.fixed_match(f, v, fail, yields, after))
+			match f.binding() {
+				name => {
+					names_.push(ident(name))
+					values.push(ident(v))
+				}
+				null => {}
+			}
+			k += 1
+		}
+		// The fallback: the same elements, generated as they always were,
+		// a `=>` among them included, their bindings handed out as the
+		// indexed match's would be.
+		let fallback = self.fixed_fallback(patterns, in_cut)
+		let prelude = q("
+			#slice_of_rest
+			let mut __fixed_at = 0usize;
+		", [("slice_of_rest", slice_of_rest)])
+		// The diagnosing pass keeps the elements: an optional one that did
+		// not match leaves "also possible here" behind, which the indexed
+		// match has no reason to know about.
+		let fast_pass = q("!<__WgEr as ::winnow_grammar::Diagnostics>::RECORDING", [])
+		// The advance is part of each copy of the match, where what the
+		// match compared is still known: LLVM then drops its test of the
+		// byte before the cut.
+		append(matches, q("#rts::advance(input, __fixed_at);", [("rts", rts)]))
+		let mut yield_toks: Vec[Vec[Tok]] = []
+		for y in yields {
+			yield_toks.push(ident(y))
+		}
+		let yields_tuple = each_followed(yield_toks, ",")
+		let indexed_bare = self.indexed(head, matches, q("true", []))
+		let indexed_yields = self.indexed(head, matches, q("::core::option::Option::Some((#yields))", [("yields", yields_tuple.clone())]))
+		if yields.len() == 0 {
+			// Nothing yielded: no tuple, so no `()` for Clippy to point at.
+			return q("
+				{
+					#prelude
+					let found = #fast_pass && #indexed_bare;
+					if found {
+						#after
+					} else {
+						#fallback
+					}
+				}
+			", [("prelude", prelude), ("fast_pass", fast_pass), ("indexed_bare", indexed_bare), ("after", after), ("fallback", fallback)])
+		}
+		let found = q("
+			#prelude
+			let found = if #fast_pass {
+				#indexed_yields
+			} else {
+				::core::option::Option::None
+			};
+		", [("prelude", prelude), ("fast_pass", fast_pass), ("indexed_yields", indexed_yields)])
+		if names_.len() == 0 {
+			return q("
+				{
+					#found
+					match found {
+						::core::option::Option::Some((#yields)) => {
+							#after
+						}
+						::core::option::Option::None => {
+							#fallback
+						}
+					}
+				}
+			", [("found", found), ("yields", yields_tuple), ("after", after), ("fallback", fallback)])
+		}
+		let names_tuple = each_followed(names_, ",")
+		return q("
+			let (#names) = {
+				#found
+				match found {
+					::core::option::Option::Some((#yields)) => {
+						#after
+						(#values)
+					}
+					::core::option::Option::None => {
+						#fallback
+						(#names)
+					}
+				}
+			};
+		", [("names", names_tuple), ("found", found), ("yields", yields_tuple), ("after", after), ("values", each_followed(values, ",")), ("fallback", fallback)])
+	}
+}
+
+// The runs among `shapes`: maximal stretches of elements, without a
+// `=>` at either end, that hold at least two elements other than `=>`.
+fn fixed_runs(shapes: ref Vec[Fixed?]) -> Vec[(i64, i64)] {
+	let mut runs: Vec[(i64, i64)] = []
+	let mut i = 0
+	while i < shapes.len() {
+		if shapes[i] == null {
+			i += 1
+			continue
+		}
+		let mut j = i
+		while j < shapes.len() && shapes[j] != null {
+			j += 1
+		}
+		let next = j
+		let mut a = i
+		let mut z = j
+		while a < z && shape_is_cut(shapes[a]) {
+			a += 1
+		}
+		while z > a && shape_is_cut(shapes[z - 1]) {
+			z -= 1
+		}
+		let mut count = 0
+		let mut k = a
+		while k < z {
+			if !shape_is_cut(shapes[k]) {
+				count += 1
+			}
+			k += 1
+		}
+		if count >= 2 {
+			runs.push((a, z))
+		}
+		i = next
+	}
+	return runs
+}
+
+fn shape_is_cut(s: ref Fixed?) -> bool {
+	return match s {
+		f => f.is_fixed_cut()
+		null => false
+	}
+}
+
+// Does the run yield anything from its indexed match - a bound element,
+// or one a called rule's action reads?
+fn yields_values(f: ref Fixed) -> bool {
+	return match f {
+		Fixed::Call(elements, _, _) => {
+			for e in elements {
+				if yields_values(e) {
+					return true
+				}
+			}
+			false
+		}
+		else => f.binding() != null
+	}
+}
+
+// A text's bytes as a list.
+pub fn text_bytes(s: String) -> Vec[u8] {
+	let mut out: Vec[u8] = []
+	for b in s.bytes {
+		out.push(b)
+	}
+	return out
+}
+
+// `dec<ty>` of `min` to `max` digits, `max` at most 4, where `max`
+// bytes are left: how many of the optional digits there are is
+// counted, not branched on. A required digit is tested as before; each
+// optional one is taken into the value with a select, and only while
+// the digits before it were digits. `digits` is the test per digit,
+// for a field at the input's end.
+fn dec_word(min: i64, max: i64, digits: Vec[Tok], ty: ref Vec[Tok], fail: ref Vec[Tok]) -> Vec[Tok] {
+	let mut body: Vec[Tok] = []
+	let mut k = 0
+	while k < min {
+		let mut step = q("value = value.wrapping_mul(10).wrapping_add(d as #ty);", [("ty", ty.clone())])
+		if k == 0 {
+			step = q("value = d as #ty;", [("ty", ty.clone())])
+		}
+		append(body, q("
+			let d = (w[#k] as u32).wrapping_sub(b'0' as u32);
+			if d > 9 {
+				break 'fixed #fail;
+			}
+			#step
+		", [("k", usize_lit(k)), ("fail", fail.clone()), ("step", step)]))
+		k += 1
+	}
+	append(body, q("let mut more = true;", []))
+	while k < max {
+		append(body, q("
+			let d = (w[#k] as u32).wrapping_sub(b'0' as u32);
+			more &= d <= 9;
+			let next = value.wrapping_mul(10).wrapping_add(d as #ty);
+			value = if more { next } else { value };
+			__fixed_at += more as usize;
+		", [("k", usize_lit(k)), ("ty", ty.clone())]))
+		k += 1
+	}
+	return q("
+		match __fixed_b.get(__fixed_at..).and_then(<[u8]>::first_chunk::<#max>) {
+			::core::option::Option::Some(w) => {
+				#body
+				__fixed_at += #min;
+			}
+			::core::option::Option::None => { #digits }
+		}
+	", [("max", usize_lit(max)), ("body", body), ("min", usize_lit(min)), ("digits", digits)])
+}

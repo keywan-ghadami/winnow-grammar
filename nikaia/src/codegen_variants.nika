@@ -1,0 +1,324 @@
+// A rule's alternatives: `winnow-grammar-macros/src/codegen/variants.rs`.
+
+impl Codegen {
+	pub fn generate_variants_body(mut self, variants: ref Vec[RuleVariant], ret_type: ref Vec[Tok], is_lexical: bool, is_rule_start: bool, label: String?) -> Vec[Tok] {
+		let ws = self.ws()
+
+		// A rule-level `# "…"` substitutes for the expectations of *every*
+		// alternative, and only when the rule failed where it began. So the
+		// whitespace a syntactic rule skips at its start has to happen outside
+		// the label: skipped inside, the failure sits past the blank, the
+		// offsets no longer match and the label never substitutes.
+		//
+		// **And a rule with several alternatives hoists it for a second
+		// reason, which turns out to be the larger one.** Left inside, every
+		// alternative skips the same whitespace again: a sixteen-way rule pays
+		// sixteen skips at one position to consume one blank. Hoisted, it is
+		// done once. Measured on Nikaia parsing 2000 functions, hoisting it out
+		// of one such rule was **8.8 % of the whole parse** - instructions,
+		// branches and mispredicts all moving together.
+		let hoist = is_rule_start && (label != null || variants.len() > 1)
+		let skip_inside = is_rule_start && !hoist
+
+		if variants.len() == 1 {
+			let body = self.single_variant_body(variants[0], ret_type, is_lexical, skip_inside)
+			return self.wrap_in_rule_label(body, label, is_rule_start, is_lexical)
+		}
+		let mut variant_parsers: Vec[Vec[Tok]] = []
+		for v in variants {
+			variant_parsers.push(self.alternative_parser(v, ret_type, is_lexical, hoist, skip_inside))
+		}
+		let alt = alt_of(variant_parsers)
+		let mut body = q("#alt.parse_next(input)", [("alt", alt)])
+		// Hoisted without a label to wrap it: the skip still happens once,
+		// before the alternation, rather than once inside each of its
+		// arms.
+		if hoist && label == null && !is_lexical {
+			body = q("
+				{
+					::winnow_grammar::rt::skip_trivia(#ws, input)?;
+					#body
+				}
+			", [("ws", ws), ("body", body)])
+		}
+		return self.wrap_in_rule_label(body, label, is_rule_start, is_lexical)
+	}
+
+	// The steps of one alternative before its action: the leading skip
+	// when it is its own, its elements, and the `_span` they cover when the
+	// alternative asked for it.
+	fn variant_steps(mut self, v: ref RuleVariant, is_lexical: bool, skip_inside: bool) -> Vec[Tok] {
+		let ws = self.ws()
+		let origin = self.origin()
+		let mut steps_code: Vec[Tok] = []
+
+		// 1. Optional Leading WS
+		if skip_inside && !is_lexical {
+			append(steps_code, q("::winnow_grammar::rt::skip_trivia(#ws, input)?;", [("ws", ws)]))
+		}
+
+		// 2. Capture Start
+		if v.with_span {
+			append(steps_code, q("let start = ::winnow::combinator::empty.with_span().parse_next(input).map(|(_, s)| s.start)? #origin;", [("origin", origin.clone())]))
+		}
+
+		// 3. Parse Steps
+		append(steps_code, self.generate_sequence_steps(v.pattern, false, is_lexical))
+
+		// 4. Capture End and Define _span
+		if v.with_span {
+			append(steps_code, q("let end = ::winnow::combinator::empty.with_span().parse_next(input).map(|(_, s)| s.start)? #origin;", [("origin", origin)]))
+			append(steps_code, q("#[allow(unused_variables)] let _span = start..end;", []))
+		}
+		return steps_code
+	}
+
+	// Every action gets the context, whether or not it uses it: the `_`
+	// prefix silences the unused binding, and the alternative - searching
+	// the action's token text for `_state` - fired on the word inside a
+	// string literal or a comment and made the binding's name a hidden part
+	// of the API. `&mut` so that an action can both read the context and
+	// intern into it (ADR 18 §2). `Stateful` keeps its state in a public
+	// field; it has no `state_mut()`.
+	fn state_injection(ref self) -> Vec[Tok] {
+		return self.state_binding(ident("input"))
+	}
+
+	// One alternative of several, as the parser `alt` tries: labelled,
+	// guarded by the bytes it can begin with, and kept when it had begun.
+	fn alternative_parser(mut self, v: ref RuleVariant, ret_type: ref Vec[Tok], is_lexical: bool, hoist: bool, skip_inside: bool) -> Vec[Tok] {
+		let input_ty = self.input_ty()
+		let steps_code = self.variant_steps(v, is_lexical, skip_inside)
+		let action = v.action.clone()
+		let state_injection = self.state_injection()
+
+		let mut final_expr: Vec[Tok] = []
+		if v.with_span && !v.is_explicit {
+			// Implicit action -> use WithSpan
+			final_expr = q("::core::result::Result::Ok(<#ret_type as ::winnow_grammar::WithSpan<_>>::with_span({ #action }, _span))", [("ret_type", ty_toks(ret_type)), ("action", action)])
+		} else {
+			// Explicit action (user handles _span if needed) OR no span requested
+			final_expr = q("::core::result::Result::Ok({ #action })", [("action", action)])
+		}
+
+		let closure = q("
+			|input: &mut #input_ty| {
+				#steps_code
+				#state_injection
+				#final_expr
+			}
+		", [("input_ty", input_ty), ("steps_code", steps_code), ("state_injection", state_injection), ("final_expr", final_expr)])
+		// `# "…"`: if the alternative fails at its starting position, its
+		// name counts as the expectation. Until now the label was parsed
+		// and discarded.
+		let labelled = match v.label {
+			label => q("::winnow_grammar::rt::labelled(#label, #closure)", [("label", str_lit(label)), ("closure", closure)])
+			null => closure
+		}
+		// An alternative that cannot begin with the next byte is not tried
+		// in the fast pass - see `first_bytes`. Only where the position is
+		// known: a lexical rule's own, or a syntactic rule's after its
+		// hoisted skip.
+		let mut guard: ByteSet? = null
+		if is_lexical || hoist {
+			guard = self.first_bytes.alternative(v.pattern, !is_lexical)
+		}
+		let guarded = match guard {
+			set => q("::winnow_grammar::rt::first_byte(::winnow_grammar::rt::ByteSet([#a, #b, #c, #d]), #labelled)", [("a", u64_lit(set.w0)), ("b", u64_lit(set.w1)), ("c", u64_lit(set.w2)), ("d", u64_lit(set.w3)), ("labelled", labelled)])
+			null => labelled
+		}
+		// What an alternative found is kept when it had begun - see
+		// `rt::alternative`.
+		return q("::winnow_grammar::rt::alternative(#guarded)", [("guarded", guarded)])
+	}
+
+	// The body of a rule of one alternative: its steps and action inline,
+	// no closure for `alt` to call.
+	fn single_variant_body(mut self, v: ref RuleVariant, ret_type: ref Vec[Tok], is_lexical: bool, skip_inside: bool) -> Vec[Tok] {
+		let input_ty = self.input_ty()
+		let steps_code = self.variant_steps(v, is_lexical, skip_inside)
+		let action = v.action.clone()
+		let state_injection = self.state_injection()
+
+		let mut final_expr: Vec[Tok] = []
+		if v.with_span && !v.is_explicit {
+			final_expr = q("::core::result::Result::Ok(<#ret_type as ::winnow_grammar::WithSpan<_>>::with_span({ #action }, _span))", [("ret_type", ty_toks(ret_type)), ("action", action)])
+		} else if v.is_explicit {
+			// An action written by the user comes without its braces and
+			// may contain statements (`-> { let x = …; x }`); it gets the
+			// braces back here - previously its tokens ended up in
+			// expression position ("expected expression, found `let`
+			// statement"). An action synthesized by the parser is always a
+			// single expression (`()`, a binding, a tuple) and stays
+			// unbraced - `{ () }` would be a Clippy finding.
+			final_expr = q("::core::result::Result::Ok({ #action })", [("action", action)])
+		} else {
+			final_expr = q("::core::result::Result::Ok(#action)", [("action", action)])
+		}
+
+		let body = q("
+			{
+				#steps_code
+				#state_injection
+				#final_expr
+			}
+		", [("steps_code", steps_code), ("state_injection", state_injection), ("final_expr", final_expr)])
+		// A single-variant rule may be labelled too (`# "…"`): if it fails
+		// at its starting position, its name is the expectation.
+		return match v.label {
+			label => q("
+				{
+					let mut __labelled = ::winnow_grammar::rt::labelled(
+						#label,
+						|input: &mut #input_ty| #body,
+					);
+					::winnow::Parser::parse_next(&mut __labelled, input)
+				}
+			", [("label", str_lit(label)), ("input_ty", input_ty), ("body", body)])
+			null => body
+		}
+	}
+
+	// `rule primary_expr -> Expr # "expression" = a | b | …`
+	//
+	// The rule's own name for itself, reported when it fails at the position
+	// it started at - the case where listing what each alternative could have
+	// begun with says the least. If it got further, whatever it was in the
+	// middle of is the more informative message and stays.
+	//
+	// The leading whitespace skip is emitted here, outside the label, for the
+	// reason `skip_inside` gives.
+	fn wrap_in_rule_label(ref self, body: Vec[Tok], label: String?, is_rule_start: bool, is_lexical: bool) -> Vec[Tok] {
+		let ws = self.ws()
+		let input_ty = self.input_ty()
+		let l = label ?? return body
+		let mut lead: Vec[Tok] = []
+		if is_rule_start && !is_lexical {
+			lead = q("::winnow_grammar::rt::skip_trivia(#ws, input)?;", [("ws", ws)])
+		}
+		return q("
+			{
+				#lead
+				let mut __rule_labelled = ::winnow_grammar::rt::labelled(
+					#label,
+					|input: &mut #input_ty| { #body },
+				);
+				::winnow::Parser::parse_next(&mut __rule_labelled, input)
+			}
+		", [("lead", lead), ("label", str_lit(l)), ("input_ty", input_ty), ("body", body)])
+	}
+
+	pub fn generate_recursive_loop_body(mut self, variants: ref Vec[RuleVariant], ret_type: ref Vec[Tok], lhs_ident: ref Vec[Tok], is_lexical: bool) -> Vec[Tok] {
+		let ws = self.ws()
+		let origin = self.origin()
+
+		let mut arms: Vec[Tok] = []
+		for v in variants {
+			let lhs_binding = match v.pattern[0] {
+				ModelPattern::RuleCall(b, _, _, _) => b
+				else => null
+			}
+
+			let bind_lhs = match lhs_binding {
+				b => q("let #b = #lhs.clone();", [("b", ident(b)), ("lhs", lhs_ident.clone())])
+				null => []
+			}
+
+			// pattern[0] is LHS
+			let mut patterns: Vec[ModelPattern] = []
+			let mut i = 1
+			while i < v.pattern.len() {
+				patterns.push(v.pattern[i].clone())
+				i += 1
+			}
+
+			let mut steps_code: Vec[Tok] = []
+			let use_with_span = v.with_span
+			let is_explicit = v.is_explicit
+
+			// In recursive step, LHS is already parsed.
+			// pattern[1] follows LHS.
+			// If !is_lexical, we must consume ws between LHS and pattern[1].
+			if !is_lexical {
+				append(steps_code, q("::winnow_grammar::rt::skip_trivia(#ws, input)?;", [("ws", ws.clone())]))
+			}
+
+			append(steps_code, self.generate_sequence_steps(patterns, false, is_lexical))
+
+			// Capture end and define _span
+			if use_with_span {
+				append(steps_code, q("let end = ::winnow::combinator::empty.with_span().parse_next(input).map(|(_, s)| s.start)? #origin;", [("origin", origin.clone())]))
+				// For recursive steps, _span refers to the suffix extension.
+				append(steps_code, q("#[allow(unused_variables)] let _span = start..end;", []))
+			}
+
+			let action = v.action.clone()
+			// Every action gets the context, whether or not it uses it: the
+			// `_` prefix silences the unused binding, and the alternative -
+			// searching the action's token text for `_state` - fired on the
+			// word inside a string literal or a comment and made the binding's
+			// name a hidden part of the API. `&mut` so that an action can both
+			// read the context and intern into it (ADR 18 §2). `Stateful`
+			// keeps its state in a public field; it has no `state_mut()`.
+			let state_injection = self.state_binding(ident("input"))
+
+			let mut final_expr: Vec[Tok] = []
+			if use_with_span && !is_explicit {
+				// If implicit action, use WithSpan.
+				// NOTE: Here we probably want the span of LHS + Suffix.
+				// But _span is just Suffix.
+				// We rely on lhs_ident.span (if it exists) to get full span.
+				// This assumes implicit action types implement .span().
+				final_expr = q("
+					let full_span = #lhs.span.start .. end;
+					::core::result::Result::Ok(<#ret_type as ::winnow_grammar::WithSpan<_>>::with_span({ #action }, full_span))
+				", [("lhs", lhs_ident.clone()), ("ret_type", ty_toks(ret_type)), ("action", action)])
+			} else if v.is_explicit {
+				// An action written by the user comes without its braces and
+				// may contain statements (`-> { let x = …; x }`); it gets the
+				// braces back here - previously its tokens ended up in
+				// expression position ("expected expression, found `let`
+				// statement"). An action synthesized by the parser is always a
+				// single expression (`()`, a binding, a tuple) and stays
+				// unbraced - `{ () }` would be a Clippy finding.
+				final_expr = q("::core::result::Result::Ok({ #action })", [("action", action)])
+			} else {
+				final_expr = q("::core::result::Result::Ok(#action)", [("action", action)])
+			}
+
+			// Start capture needs to happen before steps_code
+			// 'start' here refers to start of suffix
+			let mut start_capture: Vec[Tok] = []
+			if use_with_span {
+				start_capture = q("let start = ::winnow::combinator::empty.with_span().parse_next(input).map(|(_, s)| s.start)? #origin;", [("origin", origin.clone())])
+			}
+
+			append(arms, q("
+				{
+					let checkpoint = ::winnow::stream::Stream::checkpoint(input);
+					let lr_start = ::winnow::stream::Location::current_token_start(& * input);
+					#start_capture
+					let attempt = (|| {
+						#steps_code
+						#bind_lhs
+						#state_injection
+						#final_expr
+					})();
+
+					match attempt {
+						::core::result::Result::Ok(val) => {
+							#lhs = val;
+							continue;
+						},
+						::core::result::Result::Err(::winnow::error::ErrMode::Backtrack(e)) => {
+							<__WgEr as ::winnow_grammar::Diagnostics>::record_if_begun(&e, ::winnow_grammar::Ctx::cx_mut(&mut input.state), lr_start);
+							::winnow::stream::Stream::reset(input, &checkpoint);
+						}
+						::core::result::Result::Err(e) => return ::core::result::Result::Err(e),
+					}
+				}
+			", [("start_capture", start_capture), ("steps_code", steps_code), ("bind_lhs", bind_lhs), ("state_injection", state_injection), ("final_expr", final_expr), ("lhs", lhs_ident.clone())]))
+		}
+		return arms
+	}
+}

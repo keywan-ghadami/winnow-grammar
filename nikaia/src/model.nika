@@ -1,0 +1,335 @@
+// The model of a grammar: `winnow-grammar-model/src/model.rs`, field for
+// field. What `syn` holds as a type, an expression, a path, generics, a
+// visibility, an attribute or a `use` item is the list of its tokens here
+// (rust.nika); an identifier is its text; a literal is its token. Spans are
+// not kept: an error names its place in words, as the crate's messages do.
+
+pub struct GrammarDefinition {
+	pub name: String,
+	pub rules: Vec[Rule],
+	pub extern_rules: Vec[ExternRule],
+	// `state T;`
+	pub state: Vec[Tok]?,
+	// `interner I;`
+	pub interner: Vec[Tok]?,
+	pub input: InputKind,
+	// `collect L;`: the path, `None` is `Vec`.
+	pub collect: Vec[Tok]?,
+	pub imports: Vec[ImportedGrammar],
+	// The `use` items, each with its `use` and `;`; an inherited grammar's
+	// `use super::Name::*;` first.
+	pub uses: Vec[Vec[Tok]],
+}
+
+pub enum InputKind {
+	Text,
+	Bytes,
+}
+
+pub struct ExternRule {
+	pub name: String,
+	pub generics: Vec[Tok],
+	pub params: Vec[RuleParameter],
+	pub return_type: Vec[Tok],
+	// Each attribute's tokens, `#` and the bracket group.
+	pub attrs: Vec[Vec[Tok]],
+}
+
+pub struct ImportedGrammar {
+	pub path: Vec[Tok],
+	pub alias: String,
+}
+
+pub struct Rule {
+	pub name: String,
+	// `<…>` with its angle brackets, and a `where` clause after them if one
+	// was written; empty where there are none.
+	pub generics: Vec[Tok],
+	pub params: Vec[RuleParameter],
+	pub return_type: Vec[Tok],
+	pub return_type_kind: ReturnTypeKind,
+	pub label: String?,
+	pub variants: Vec[RuleVariant],
+	// `pub`, `pub(crate)`, …; empty for a private rule.
+	pub vis: Vec[Tok],
+	pub is_lexical: bool,
+	pub attrs: Vec[Vec[Tok]],
+}
+
+pub enum ReturnTypeKind {
+	Empty,
+	Primitive,
+	Borrowed,
+}
+
+pub struct RuleParameter {
+	pub name: String,
+	pub ty: Vec[Tok]?,
+}
+
+pub struct RuleVariant {
+	pub pattern: Vec[ModelPattern],
+	// The action's tokens, without its braces; for a variant without one,
+	// what the parser made of its bindings (`()`, `x` or `(x, y)`).
+	pub action: Vec[Tok],
+	pub label: String?,
+	pub with_span: bool,
+	pub is_explicit: bool,
+}
+
+// One alternative of a group: its patterns, its action, its label.
+pub struct GroupAlt {
+	pub seq: Vec[ModelPattern],
+	pub action: Vec[Tok]?,
+	pub label: String?,
+}
+
+pub enum ModelPattern {
+	Cut,
+	Lit(String?, Tok),
+	// binding, path, generics, arguments
+	RuleCall(String?, Vec[Tok], Vec[Vec[Tok]], Vec[Argument]),
+	Group(String?, Vec[GroupAlt]),
+	Bracketed(Vec[ModelPattern]),
+	Braced(Vec[ModelPattern]),
+	Parenthesized(Vec[ModelPattern]),
+	Optional(ModelPattern),
+	Repeat(ModelPattern),
+	Plus(ModelPattern),
+	// pattern, min, max, dynamic bounds
+	Bounded(ModelPattern, i64, i64?, DynBounds?),
+	SpanBinding(ModelPattern, String),
+	// binding, body, sync
+	Recover(String?, ModelPattern, ModelPattern),
+	Peek(ModelPattern, String?),
+	Not(ModelPattern),
+	Until(String?, ModelPattern),
+	Count(String?, ModelPattern),
+	Fold(Fold),
+	LexicalScope(ModelPattern),
+	SpacedScope(ModelPattern),
+	// message
+	Fail(Tok?),
+	// condition, message
+	Guard(Vec[Tok], String?),
+}
+
+pub struct Fold {
+	pub binding: String?,
+	pub pattern: ModelPattern,
+	pub init: Vec[Tok],
+	pub step: Vec[Tok],
+	pub merge: Vec[Tok]?,
+	pub sep: ModelPattern?,
+	pub min: i64,
+	pub max: i64?,
+	pub computed: FoldBounds?,
+}
+
+pub struct FoldBounds {
+	pub min: Vec[Tok]?,
+	pub max: Vec[Tok]?,
+}
+
+pub struct DynBounds {
+	pub min: Vec[Tok],
+	pub max: DynMax,
+}
+
+pub enum DynMax {
+	Exact,
+	Open,
+	To(Vec[Tok]),
+}
+
+pub enum Argument {
+	Positional(ModelPattern),
+	Named(String, ModelPattern),
+	Value(String?, Vec[Tok]),
+}
+
+impl Argument {
+	pub fn pattern(ref self) -> ModelPattern? {
+		return match self {
+			Argument::Positional(p) => p.clone()
+			Argument::Named(_, p) => p.clone()
+			Argument::Value(_, _) => null
+		}
+	}
+}
+
+// --- What `model.rs` and `parser.rs` work out on a pattern ----------------
+
+// `Pattern::collect_bindings`: the names a pattern binds, in order.
+pub fn collect_bindings(p: ref ModelPattern, mut acc: Vec[String]) {
+	match p {
+		ModelPattern::Lit(b, _) => push_some(acc, b)
+		ModelPattern::RuleCall(b, _, _, _) => push_some(acc, b)
+		ModelPattern::Group(b, alts) => {
+			if b != null {
+				push_some(acc, b)
+			} else {
+				for a in alts {
+					if a.action == null {
+						for q in a.seq {
+							collect_bindings(q, acc)
+						}
+					}
+				}
+			}
+		}
+		ModelPattern::Bracketed(ps) => for_each_bound(ps, acc)
+		ModelPattern::Braced(ps) => for_each_bound(ps, acc)
+		ModelPattern::Parenthesized(ps) => for_each_bound(ps, acc)
+		ModelPattern::Recover(b, body, _) => {
+			if b != null {
+				push_some(acc, b)
+			} else {
+				collect_bindings(body, acc)
+			}
+		}
+		ModelPattern::Peek(q, b) => {
+			if b != null {
+				push_some(acc, b)
+			} else {
+				collect_bindings(q, acc)
+			}
+		}
+		ModelPattern::Until(b, q) => {
+			if b != null {
+				push_some(acc, b)
+			} else {
+				collect_bindings(q, acc)
+			}
+		}
+		ModelPattern::Count(b, q) => {
+			if b != null {
+				push_some(acc, b)
+			} else {
+				collect_bindings(q, acc)
+			}
+		}
+		ModelPattern::Fold(f) => {
+			if f.binding != null {
+				push_some(acc, f.binding)
+			} else {
+				collect_bindings(f.pattern, acc)
+			}
+		}
+		ModelPattern::Optional(q) => collect_bindings(q, acc)
+		ModelPattern::Repeat(q) => collect_bindings(q, acc)
+		ModelPattern::Plus(q) => collect_bindings(q, acc)
+		ModelPattern::Bounded(q, _, _, _) => collect_bindings(q, acc)
+		ModelPattern::Not(q) => collect_bindings(q, acc)
+		ModelPattern::LexicalScope(q) => collect_bindings(q, acc)
+		ModelPattern::SpacedScope(q) => collect_bindings(q, acc)
+		ModelPattern::SpanBinding(q, id) => {
+			acc.push(id.clone())
+			collect_bindings(q, acc)
+		}
+		ModelPattern::Fail(_) => {}
+		ModelPattern::Guard(_, _) => {}
+		ModelPattern::Cut => {}
+	}
+}
+
+fn for_each_bound(ps: ref Vec[ModelPattern], mut acc: Vec[String]) {
+	for q in ps {
+		collect_bindings(q, acc)
+	}
+}
+
+fn push_some(mut acc: Vec[String], b: String?) {
+	match b {
+		s => acc.push(s.clone())
+		null => {}
+	}
+}
+
+pub fn bindings_of(p: ref ModelPattern) -> Vec[String] {
+	let mut acc: Vec[String] = []
+	collect_bindings(p, acc)
+	return acc
+}
+
+// `Pattern::has_binding`.
+pub fn has_binding(p: ref ModelPattern) -> bool {
+	return match p {
+		ModelPattern::Lit(b, _) => b != null
+		ModelPattern::RuleCall(b, _, _, _) => b != null
+		ModelPattern::Group(b, alts) => {
+			if b != null {
+				return true
+			}
+			for a in alts {
+				if a.action == null && any_bound(a.seq) {
+					return true
+				}
+			}
+			false
+		}
+		ModelPattern::Bracketed(ps) => any_bound(ps)
+		ModelPattern::Braced(ps) => any_bound(ps)
+		ModelPattern::Parenthesized(ps) => any_bound(ps)
+		ModelPattern::Optional(q) => has_binding(q)
+		ModelPattern::Repeat(q) => has_binding(q)
+		ModelPattern::Plus(q) => has_binding(q)
+		ModelPattern::Bounded(q, _, _, _) => has_binding(q)
+		ModelPattern::SpanBinding(_, _) => true
+		ModelPattern::Recover(b, body, sync_) => b != null || has_binding(body) || has_binding(sync_)
+		ModelPattern::Peek(q, b) => b != null || has_binding(q)
+		ModelPattern::Not(q) => has_binding(q)
+		ModelPattern::Until(b, q) => b != null || has_binding(q)
+		ModelPattern::Count(b, q) => b != null || has_binding(q)
+		ModelPattern::Fold(f) => f.binding != null || has_binding(f.pattern)
+		ModelPattern::LexicalScope(q) => has_binding(q)
+		ModelPattern::SpacedScope(q) => has_binding(q)
+		ModelPattern::Fail(_) => false
+		ModelPattern::Guard(_, _) => false
+		ModelPattern::Cut => false
+	}
+}
+
+fn any_bound(ps: ref Vec[ModelPattern]) -> bool {
+	for q in ps {
+		if has_binding(q) {
+			return true
+		}
+	}
+	return false
+}
+
+// `analysis::determine_return_type_kind`: a type naming `'a` borrows the
+// input, `()` is empty, anything else is a value.
+pub fn determine_return_type_kind(ty: ref Vec[Tok]) -> ReturnTypeKind {
+	if names_lifetime(ty, "a") {
+		return ReturnTypeKind::Borrowed
+	}
+	if ty.len() == 1 {
+		match ty[0] {
+			Tok::Group(d, inner) => if d == "(" && inner.len() == 0 {
+				return ReturnTypeKind::Empty
+			}
+			else => {}
+		}
+	}
+	return ReturnTypeKind::Primitive
+}
+
+// Does `'name` occur in the tokens, at any depth?
+pub fn names_lifetime(ts: ref Vec[Tok], name: String) -> bool {
+	let mut i = 0
+	while i < ts.len() {
+		match ts[i] {
+			Tok::Punct(p, _) => if p == "'" && i + 1 < ts.len() && is_ident(ts[i + 1], name) {
+				return true
+			}
+			Tok::Group(_, inner) => if names_lifetime(inner, name) {
+				return true
+			}
+			else => {}
+		}
+		i += 1
+	}
+	return false
+}

@@ -1,0 +1,30 @@
+// JSON in winnow-grammar's DSL: lexical rules, a `WS` of its own with
+// comments, cuts and repetitions.
+grammar! {
+    grammar Json {
+        WS = (multispace1 | COMMENT)* -> { }
+        COMMENT = "//" until(line_ending) -> { }
+
+        pub value -> Value =
+            o:object -> { Value::Object(o) }
+          | a:array -> { Value::Array(a) }
+          | s:string -> { Value::Str(s.to_string()) }
+          | n:NUMBER -> { Value::Num(n) }
+          | "true" -> { Value::Bool(true) }
+          | "false" -> { Value::Bool(false) }
+          | "null" -> { Value::Null }
+
+        object -> Vec<(String, Value)> = "{" => ms:members? "}" -> { ms.unwrap_or_default() }
+        members -> Vec<(String, Value)> =
+            m:member rest:("," n:member -> { n })* -> { let mut all = vec![m]; all.extend(rest); all }
+        member -> (String, Value) = k:string ":" => v:value -> { (k.to_string(), v) }
+        array -> Vec<Value> = "[" => xs:values? "]" -> { xs.unwrap_or_default() }
+        values -> Vec<Value> =
+            x:value rest:("," y:value -> { y })* -> { let mut all = vec![x]; all.extend(rest); all }
+
+        // `digit1 ("." digit1)?` would be a call `digit1(...)`, as in the Rust
+        // crate: a name followed by `(` takes it as its arguments.
+        NUMBER -> f64 # "number" = t:text("-"? digit1 FRACTION?) -> { t.parse().unwrap() }
+        FRACTION = "." digit1 -> { }
+    }
+}

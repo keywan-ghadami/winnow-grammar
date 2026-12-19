@@ -1,0 +1,1590 @@
+// Reading a grammar: `winnow-grammar-model/src/parser.rs` over the tokens of
+// rust.nika instead of `syn`'s. Every decision is the crate's: what a token
+// is taken for, where a pattern ends, which parentheses are arguments, and
+// the messages of what it refuses. `syn`'s own parsers the crate calls (a
+// type, an expression, generics, a visibility, attributes, a `use` item, a
+// path) read here as far as `syn` would, and keep the tokens.
+//
+// `parse_grammar(tokens)` is `syn::parse2::<GrammarDefinition>` followed by
+// `model::GrammarDefinition::from`: it hands back the model.
+
+pub struct GrammarError {
+	pub message: String,
+}
+
+impl Error for GrammarError {
+	fn message(ref self) -> String {
+		return self.message.clone()
+	}
+}
+
+fn fail(keep message: String) -> GrammarError {
+	return GrammarError { message: message }
+}
+
+// --- A cursor over tokens: `syn`'s `ParseStream` ------------------------
+
+pub struct Stream {
+	pub ts: Vec[Tok],
+	pub pos: i64,
+}
+
+pub fn stream(keep ts: Vec[Tok]) -> Stream {
+	return Stream { ts: ts, pos: 0 }
+}
+
+impl Stream {
+	pub fn is_empty(ref self) -> bool {
+		return self.pos >= self.ts.len()
+	}
+
+	pub fn nth(ref self, k: i64) -> Tok? {
+		if self.pos + k < self.ts.len() {
+			return self.ts[self.pos + k].clone()
+		}
+		return null
+	}
+
+	// The token `k` places ahead is the identifier `word` (a keyword too).
+	pub fn peek_word(ref self, k: i64, word: String) -> bool {
+		if self.pos + k >= self.ts.len() {
+			return false
+		}
+		return is_ident(self.ts[self.pos + k], word)
+	}
+
+	// `peek(Ident)` k places ahead: an identifier that is no keyword.
+	pub fn peek_ident(ref self, k: i64) -> bool {
+		if self.pos + k >= self.ts.len() {
+			return false
+		}
+		return match self.ts[self.pos + k] {
+			Tok::Ident(s) => !is_keyword(s)
+			else => false
+		}
+	}
+
+	// `peek(Token![..])` for the punctuation `p` starting k tokens ahead:
+	// every character but the last joined to the next, as `syn` checks.
+	pub fn peek_punct_at(ref self, k: i64, p: String) -> bool {
+		let cs = p.bytes
+		let mut i = 0
+		while i < cs.len() {
+			if self.pos + k + i >= self.ts.len() {
+				return false
+			}
+			let ok = match self.ts[self.pos + k + i] {
+				Tok::Punct(s, joint) => s.bytes[0] == cs[i] && (i == cs.len() - 1 || joint)
+				else => false
+			}
+			if !ok {
+				return false
+			}
+			i += 1
+		}
+		return true
+	}
+
+	pub fn peek_punct(ref self, p: String) -> bool {
+		return self.peek_punct_at(0, p)
+	}
+
+	// The group `k` places ahead has delimiter `d`.
+	pub fn peek_group_at(ref self, k: i64, d: String) -> bool {
+		if self.pos + k >= self.ts.len() {
+			return false
+		}
+		return match self.ts[self.pos + k] {
+			Tok::Group(open, _) => open == d
+			else => false
+		}
+	}
+
+	pub fn peek_group(ref self, d: String) -> bool {
+		return self.peek_group_at(0, d)
+	}
+
+	// `peek(Lit)`: a literal, `true` or `false`.
+	pub fn peek_lit(ref self) -> bool {
+		if self.pos >= self.ts.len() {
+			return false
+		}
+		return match self.ts[self.pos] {
+			Tok::Lit(_) => true
+			Tok::Ident(s) => s == "true" || s == "false"
+			else => false
+		}
+	}
+
+	// `peek(LitStr)` k places ahead.
+	pub fn peek_lit_str_at(ref self, k: i64) -> bool {
+		if self.pos + k >= self.ts.len() {
+			return false
+		}
+		return match self.ts[self.pos + k] {
+			Tok::Lit(s) => is_str_lit(s)
+			else => false
+		}
+	}
+
+	// `peek(LitInt)`
+	pub fn peek_lit_int(ref self) -> bool {
+		if self.pos >= self.ts.len() {
+			return false
+		}
+		return match self.ts[self.pos] {
+			Tok::Lit(s) => is_int_lit(s)
+			else => false
+		}
+	}
+
+	pub fn next(mut self) -> Tok? {
+		if self.pos < self.ts.len() {
+			self.pos += 1
+			return self.ts[self.pos - 1].clone()
+		}
+		return null
+	}
+
+	// `parse::<Token![..]>()`
+	pub fn punct(mut self, p: String) throws {
+		if !self.peek_punct(p) {
+			throw self.error(f"expected `{p}`")
+		}
+		self.pos += p.bytes.len()
+	}
+
+	pub fn word(mut self, w: String) throws {
+		if !self.peek_word(0, w) {
+			throw self.error(f"expected `{w}`")
+		}
+		self.pos += 1
+	}
+
+	// `parse::<Ident>()`: an identifier that is no keyword.
+	pub fn ident(mut self) -> String throws {
+		if !self.peek_ident(0) {
+			throw self.ident_error()
+		}
+		return match self.next() ?? Tok::Punct("", false) {
+			Tok::Ident(s) => s
+			else => ""
+		}
+	}
+
+	// `Ident::parse_any`: keywords too.
+	pub fn ident_any(mut self) -> String throws {
+		return match self.nth(0) ?? Tok::Punct("", false) {
+			Tok::Ident(s) => {
+				self.pos += 1
+				s
+			}
+			else => {
+				throw self.error("expected ident")
+			}
+		}
+	}
+
+	// What `parse::<Ident>()` says where no identifier comes: a keyword is
+	// named.
+	pub fn ident_error(ref self) -> GrammarError {
+		return match self.nth(0) ?? Tok::Punct("", false) {
+			Tok::Ident(k) => self.error(f"expected identifier, found keyword `{k}`")
+			else => self.error("expected identifier")
+		}
+	}
+
+	// The inside of the group with delimiter `d` (`syn::parenthesized!` and
+	// its kin), as a stream of its own.
+	pub fn group(mut self, d: String) -> Stream throws {
+		return match self.nth(0) ?? Tok::Punct("", false) {
+			Tok::Group(open, inner) => {
+				if open != d {
+					throw self.error(group_expectation(d))
+				}
+				self.pos += 1
+				stream(inner)
+			}
+			else => {
+				throw self.error(group_expectation(d))
+			}
+		}
+	}
+
+	// `syn`'s error at the cursor: at the end of a group's tokens the
+	// message says so first.
+	pub fn error(ref self, keep message: String) -> GrammarError {
+		if self.is_empty() {
+			return fail(f"unexpected end of input, {message}")
+		}
+		return fail(message)
+	}
+
+	pub fn lit(mut self) -> Tok throws {
+		if !self.peek_lit() {
+			throw self.error("expected literal")
+		}
+		return self.next() ?? Tok::Punct("", false)
+	}
+
+	pub fn lit_str(mut self) -> String throws {
+		if !self.peek_lit_str_at(0) {
+			throw self.error("expected string literal")
+		}
+		return match self.next() ?? Tok::Punct("", false) {
+			Tok::Lit(s) => literal_value(s)
+			else => ""
+		}
+	}
+
+	// The tokens from `start` to the cursor.
+	pub fn since(ref self, start: i64) -> Vec[Tok] {
+		let mut out: Vec[Tok] = []
+		let mut i = start
+		while i < self.pos {
+			out.push(self.ts[i].clone())
+			i += 1
+		}
+		return out
+	}
+
+	// The tokens from the cursor to the end.
+	pub fn rest(ref self) -> Vec[Tok] {
+		let mut out: Vec[Tok] = []
+		let mut i = self.pos
+		while i < self.ts.len() {
+			out.push(self.ts[i].clone())
+			i += 1
+		}
+		return out
+	}
+}
+
+fn group_expectation(d: String) -> String {
+	if d == "(" {
+		return "expected parentheses"
+	}
+	if d == "[" {
+		return "expected square brackets"
+	}
+	return "expected curly braces"
+}
+
+// The words `syn` does not take for an identifier.
+pub fn is_keyword(s: String) -> bool {
+	for k in ["_", "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "crate", "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "if", "impl", "in", "let", "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "ref", "return", "Self", "self", "static", "struct", "super", "trait", "true", "try", "type", "typeof", "unsafe", "unsized", "use", "virtual", "where", "while", "yield"] {
+		if s == k {
+			return true
+		}
+	}
+	return false
+}
+
+pub fn is_str_lit(s: String) -> bool {
+	return s.starts_with("\"") || s.starts_with("r\"") || s.starts_with("r#")
+}
+
+pub fn is_char_lit(s: String) -> bool {
+	return s.starts_with("'")
+}
+
+pub fn is_int_lit(s: String) -> bool {
+	let bs = s.bytes
+	if bs.len() == 0 || bs[0] < '0' || bs[0] > '9' {
+		return false
+	}
+	if s.starts_with("0x") || s.starts_with("0o") || s.starts_with("0b") {
+		return true
+	}
+	for c in bs {
+		if c == '.' || c == 'e' || c == 'E' {
+			return false
+		}
+	}
+	return !s.ends_with("f32") && !s.ends_with("f64")
+}
+
+// An integer literal's value, its suffix and `_`s left out.
+pub fn int_value(s: String) -> i64 {
+	let mut v = 0
+	for c in s.bytes {
+		if c >= '0' && c <= '9' {
+			v = v * 10 + (c - '0') as i64
+		} else if c != '_' {
+			break
+		}
+	}
+	return v
+}
+
+// --- What `syn` reads as one item -----------------------------------------
+
+// `Attribute::parse_outer`: `#[…]` as long as one follows.
+pub fn parse_attrs(mut s: Stream) -> Vec[Vec[Tok]] {
+	let mut out: Vec[Vec[Tok]] = []
+	while s.peek_punct("#") && !s.peek_punct("#!") && s.peek_group_at(1, "[") {
+		let start = s.pos
+		s.pos += 2
+		out.push(s.since(start))
+	}
+	return out
+}
+
+// `syn::Visibility`: `pub`, `pub(crate)`, `pub(self)`, `pub(super)`,
+// `pub(in path)`; nothing otherwise.
+pub fn parse_vis(mut s: Stream) -> Vec[Tok] {
+	let start = s.pos
+	if !s.peek_word(0, "pub") {
+		return []
+	}
+	s.pos += 1
+	match s.nth(0) ?? Tok::Punct("", false) {
+		Tok::Group(d, inner) => if d == "(" && inner.len() > 0 {
+			let first = inner[0].clone()
+			if (inner.len() == 1 && (is_ident(first, "crate") || is_ident(first, "self") || is_ident(first, "super"))) || is_ident(first, "in") {
+				s.pos += 1
+			}
+		}
+		else => {}
+	}
+	return s.since(start)
+}
+
+// `syn::Generics` as `parse` reads it: `<…>` or nothing.
+pub fn parse_generics(mut s: Stream) -> Vec[Tok] throws {
+	let start = s.pos
+	if !s.peek_punct("<") {
+		return []
+	}
+	skip_angles(s)
+	return s.since(start)
+}
+
+// From a `<` to the `>` that closes it; `->` and `=>` hold no bracket.
+fn skip_angles(mut s: Stream) throws {
+	let mut depth = 0
+	while !s.is_empty() {
+		if s.peek_punct("->") || s.peek_punct("=>") {
+			s.pos += 2
+			continue
+		}
+		if s.peek_punct("<") {
+			depth += 1
+		} else if s.peek_punct(">") {
+			depth -= 1
+			if depth == 0 {
+				s.pos += 1
+				return
+			}
+		}
+		s.pos += 1
+	}
+	throw s.error("expected `>`")
+}
+
+// `syn::Type`: one type, as far as `syn` reads it.
+pub fn parse_type(mut s: Stream) -> Vec[Tok] throws {
+	let start = s.pos
+	type_at(s)
+	return s.since(start)
+}
+
+fn type_at(mut s: Stream) throws {
+	if s.is_empty() {
+		throw s.error("expected one of: `for`, parentheses, `fn`, `unsafe`, `extern`, identifier, `::`, `<`, `dyn`, square brackets, `*`, `&`, `!`, `impl`, `_`, lifetime")
+	}
+	if s.peek_punct("&&") {
+		s.pos += 2
+		lifetime_opt(s)
+		if s.peek_word(0, "mut") {
+			s.pos += 1
+		}
+		type_at(s)
+		return
+	}
+	if s.peek_punct("&") {
+		s.pos += 1
+		lifetime_opt(s)
+		if s.peek_word(0, "mut") {
+			s.pos += 1
+		}
+		type_at(s)
+		return
+	}
+	if s.peek_punct("*") {
+		s.pos += 1
+		if s.peek_word(0, "const") || s.peek_word(0, "mut") {
+			s.pos += 1
+		}
+		type_at(s)
+		return
+	}
+	if s.peek_group("(") || s.peek_group("[") {
+		s.pos += 1
+		return
+	}
+	if s.peek_punct("!") || s.peek_word(0, "_") {
+		s.pos += 1
+		return
+	}
+	if s.peek_word(0, "fn") || s.peek_word(0, "unsafe") || s.peek_word(0, "extern") {
+		while !s.is_empty() && !s.peek_group("(") {
+			s.pos += 1
+		}
+		s.pos += 1
+		if s.peek_punct("->") {
+			s.pos += 2
+			type_at(s)
+		}
+		return
+	}
+	if s.peek_word(0, "dyn") || s.peek_word(0, "impl") {
+		s.pos += 1
+		bounds(s)
+		return
+	}
+	if s.peek_punct("<") {
+		// `<T as Trait>::Name`
+		skip_angles(s)
+	}
+	path_type(s)
+	// `Box<dyn Fn() + Send>`'s `+` belongs to the bounds above, not here.
+}
+
+fn lifetime_opt(mut s: Stream) {
+	if s.peek_punct("'") {
+		s.pos += 2
+	}
+}
+
+// Trait bounds after `dyn` / `impl`: paths and lifetimes joined by `+`.
+fn bounds(mut s: Stream) throws {
+	while true {
+		if s.peek_punct("'") {
+			s.pos += 2
+		} else if s.peek_punct("?") {
+			s.pos += 1
+			path_type(s)
+		} else if s.peek_group("(") {
+			s.pos += 1
+		} else {
+			path_type(s)
+		}
+		if s.peek_punct("+") && !s.peek_punct("+=") {
+			s.pos += 1
+			continue
+		}
+		break
+	}
+}
+
+// A path type: segments with their generic arguments, `Fn(A) -> B` sugar.
+fn path_type(mut s: Stream) throws {
+	if s.peek_punct("::") {
+		s.pos += 2
+	}
+	while true {
+		// `PathSegment::parse_helper`: `super`, `self`, `Self`, `crate` and
+		// `try` by `Ident::parse_any`, any other segment by `parse::<Ident>()`.
+		let path_keyword = s.peek_word(0, "super") || s.peek_word(0, "self") || s.peek_word(0, "Self") || s.peek_word(0, "crate") || s.peek_word(0, "try")
+		if !path_keyword && !s.peek_ident(0) {
+			throw s.ident_error()
+		}
+		s.pos += 1
+		if s.peek_punct("::") && s.peek_punct_at(2, "<") {
+			s.pos += 2
+		}
+		if s.peek_punct("<") && !s.peek_punct("<=") {
+			skip_angles(s)
+		} else if s.peek_group("(") {
+			// `Fn(u8) -> u8`
+			s.pos += 1
+			if s.peek_punct("->") {
+				s.pos += 2
+				type_at(s)
+			}
+		}
+		if s.peek_punct("::") && !s.peek_punct_at(2, "<") {
+			s.pos += 2
+			continue
+		}
+		break
+	}
+}
+
+// `Path::parse_mod_style`: `::`? identifiers joined by `::`.
+pub fn parse_mod_path(mut s: Stream) -> Vec[Tok] throws {
+	let start = s.pos
+	if s.peek_punct("::") {
+		s.pos += 2
+	}
+	while true {
+		s.ident_any()
+		if s.peek_punct("::") {
+			s.pos += 2
+			continue
+		}
+		break
+	}
+	return s.since(start)
+}
+
+// `syn::Expr` where the crate reads one: a grammar's expressions always
+// stand before a `,` or the end of their group, so one runs to the next
+// `,` outside brackets; a closure's `|a, b|` is part of it.
+pub fn parse_expr(mut s: Stream) -> Vec[Tok] throws {
+	let start = s.pos
+	let mut operand = true
+	while !s.is_empty() && !s.peek_punct(",") {
+		if operand && (s.peek_word(0, "move")) {
+			s.pos += 1
+			continue
+		}
+		if operand && s.peek_punct("||") {
+			s.pos += 2
+			continue
+		}
+		if operand && s.peek_punct("|") {
+			s.pos += 1
+			while !s.is_empty() && !s.peek_punct("|") {
+				s.pos += 1
+			}
+			s.pos += 1
+			continue
+		}
+		let t = s.next() ?? Tok::Punct("", false)
+		operand = match t {
+			Tok::Punct(p, joint) => !joint && p != "?" && p != "."
+			else => false
+		}
+	}
+	if s.pos == start {
+		throw s.error("expected an expression")
+	}
+	return s.since(start)
+}
+
+// --- The grammar ----------------------------------------------------------
+
+// What a parse has in scope (`parser.rs`'s `scope`): the rule's typed
+// parameters and the bindings written before the current pattern.
+pub struct Scope {
+	pub values: Vec[String],
+}
+
+impl Scope {
+	fn enter_rule(mut self, params: ref Vec[RuleParameter]) {
+		self.values = []
+		for p in params {
+			match p.ty {
+				t => if !is_rule_type(t) {
+					self.values.push(p.name.clone())
+				}
+				null => {}
+			}
+		}
+	}
+
+	fn mark(ref self) -> i64 {
+		return self.values.len()
+	}
+
+	fn reset(mut self, mark: i64) {
+		while self.values.len() > mark {
+			self.values.pop()
+		}
+	}
+
+	fn bind(mut self, p: ref ModelPattern) {
+		for n in bindings_of(p) {
+			self.values.push(n)
+		}
+	}
+
+	fn contains(ref self, name: String) -> bool {
+		for v in self.values {
+			if v == name {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+// `is_rule_type`: `Rule<…>`, the type of a parser parameter.
+pub fn is_rule_type(ty: ref Vec[Tok]) -> bool {
+	// The last segment of a path type: the last identifier before its
+	// generic arguments.
+	let mut last: String = ""
+	let mut i = 0
+	let mut depth = 0
+	while i < ty.len() {
+		match ty[i] {
+			Tok::Ident(s) => if depth == 0 {
+				last = s.clone()
+			}
+			Tok::Punct(p, _) => {
+				if p == "<" {
+					depth += 1
+				} else if p == ">" {
+					depth -= 1
+				} else if depth == 0 && p != ":" {
+					return false
+				}
+			}
+			Tok::Group(_, _) => if depth == 0 {
+				return false
+			}
+			Tok::Lit(_) => if depth == 0 {
+				return false
+			}
+			Tok::Text(_) => if depth == 0 {
+				return false
+			}
+		}
+		i += 1
+	}
+	return last == "Rule"
+}
+
+pub fn parse_grammar(keep ts: Vec[Tok]) -> GrammarDefinition throws {
+	let mut s = stream(ts)
+	let mut cx = Scope { values: [] }
+	let mut imports: Vec[ImportedGrammar] = []
+	while s.peek_word(0, "import") {
+		imports.push(parse_import(s))
+	}
+	s.word("grammar")
+	let name = s.ident_any()
+	let mut inherits: String? = null
+	if s.peek_punct(":") {
+		s.punct(":")
+		inherits = s.ident_any()
+	}
+	let mut content = s.group("{")
+	let mut uses: Vec[Vec[Tok]] = []
+	let mut rules: Vec[Rule] = []
+	let mut extern_rules: Vec[ExternRule] = []
+	let mut nested: Vec[ImportedGrammar] = []
+	let mut state: Vec[Tok]? = null
+	let mut interner: Vec[Tok]? = null
+	let mut input: InputKind? = null
+	let mut collect: Vec[Tok]? = null
+	while !content.is_empty() {
+		if content.peek_word(0, "use") {
+			uses.push(parse_use(content))
+		} else if content.peek_word(0, "import") {
+			nested.push(parse_import(content))
+		} else if content.peek_word(0, "state") && !content.peek_punct_at(1, "->") {
+			content.pos += 1
+			let ty = parse_type(content)
+			content.punct(";")
+			if state != null {
+				throw fail("a grammar declares at most one `state`; a grammar that needs two things in its state declares the type that holds both")
+			}
+			state = ty
+		} else if content.peek_word(0, "interner") && !content.peek_punct_at(1, "->") {
+			content.pos += 1
+			let ty = parse_type(content)
+			content.punct(";")
+			if interner != null {
+				throw fail("a grammar declares at most one `interner`")
+			}
+			interner = ty
+		} else if content.peek_word(0, "input") && !content.peek_punct_at(1, "->") {
+			content.pos += 1
+			if !content.peek_word(0, "bytes") {
+				throw content.error("expected `bytes`: a grammar reads `input bytes;`")
+			}
+			content.pos += 1
+			content.punct(";")
+			if input != null {
+				throw fail("a grammar declares its `input` at most once")
+			}
+			input = InputKind::Bytes
+		} else if peek_collect_decl(content) {
+			content.pos += 1
+			let path = parse_mod_path(content)
+			content.punct(";")
+			if collect != null {
+				throw fail("a grammar declares at most one `collect`")
+			}
+			collect = path
+		} else if peek_extern_rule(content) {
+			extern_rules.push(parse_extern_rule(content))
+		} else {
+			rules.push(parse_rule(content, cx))
+		}
+	}
+	for i in nested {
+		imports.push(i.clone())
+	}
+	resolve_value_arguments(rules, extern_rules)
+	match inherits {
+		parent => {
+			let mut with_parent: Vec[Vec[Tok]] = [tokens(f"use super::{parent}::*;")]
+			for u in uses {
+				with_parent.push(u.clone())
+			}
+			uses = with_parent
+		}
+		null => {}
+	}
+	return GrammarDefinition {
+		name: name,
+		rules: rules,
+		extern_rules: extern_rules,
+		state: state,
+		interner: interner,
+		input: input ?? InputKind::Text,
+		collect: collect,
+		imports: imports,
+		uses: uses,
+	}
+}
+
+fn parse_use(mut s: Stream) -> Vec[Tok] throws {
+	let start = s.pos
+	while !s.is_empty() && !s.peek_punct(";") {
+		s.pos += 1
+	}
+	s.punct(";")
+	return s.since(start)
+}
+
+fn parse_import(mut s: Stream) -> ImportedGrammar throws {
+	s.word("import")
+	let path = parse_mod_path(s)
+	s.word("as")
+	let alias = s.ident()
+	s.punct(";")
+	return ImportedGrammar { path: path, alias: alias }
+}
+
+fn peek_collect_decl(s: ref Stream) -> bool {
+	let mut f = s.clone()
+	if !f.peek_word(0, "collect") {
+		return false
+	}
+	f.pos += 1
+	parse_mod_path(f) catch {
+		return false
+	}
+	return f.peek_punct(";")
+}
+
+fn peek_extern_rule(s: ref Stream) -> bool {
+	let mut f = s.clone()
+	parse_attrs(f)
+	return f.peek_word(0, "extern")
+}
+
+fn parse_params(mut s: Stream) -> Vec[RuleParameter] throws {
+	let mut params: Vec[RuleParameter] = []
+	if s.peek_group("(") {
+		let mut content = s.group("(")
+		while !content.is_empty() {
+			let name = content.ident()
+			let mut ty: Vec[Tok]? = null
+			if content.peek_punct(":") {
+				content.punct(":")
+				ty = parse_type(content)
+			}
+			params.push(RuleParameter { name: name, ty: ty })
+			if content.peek_punct(",") {
+				content.punct(",")
+			}
+		}
+	}
+	return params
+}
+
+fn parse_extern_rule(mut s: Stream) -> ExternRule throws {
+	let attrs = parse_attrs(s)
+	s.word("extern")
+	s.word("rule")
+	let name = s.ident_any()
+	let generics = parse_generics(s)
+	let params = parse_params(s)
+	s.punct("->")
+	let ret = parse_type(s)
+	s.punct(";")
+	return ExternRule { name: name, generics: generics, params: params, return_type: ret, attrs: attrs }
+}
+
+fn parse_rule(mut s: Stream, mut cx: Scope) -> Rule throws {
+	let attrs = parse_attrs(s)
+	let vis = parse_vis(s)
+	if s.peek_word(0, "rule") {
+		s.pos += 1
+	}
+	let name = s.ident_any()
+	let generics = parse_generics(s)
+	let params = parse_params(s)
+	let mut ret: Vec[Tok] = [Tok::Group("(", [])]
+	if s.peek_punct("->") {
+		s.punct("->")
+		ret = parse_type(s)
+	}
+	let mut label: String? = null
+	if s.peek_punct("#") && s.peek_lit_str_at(1) {
+		s.pos += 1
+		label = s.lit_str()
+	}
+	let mut capture = false
+	if s.peek_punct("@") && s.peek_punct_at(1, "=") {
+		s.pos += 2
+		capture = true
+	} else {
+		s.punct("=")
+	}
+	cx.enter_rule(params)
+	let variants = parse_variants(s, capture, cx)
+	let lexical = name.bytes.len() > 0 && name.bytes[0] >= 'A' && name.bytes[0] <= 'Z'
+	let kind = determine_return_type_kind(ret)
+	return Rule {
+		name: name,
+		generics: generics,
+		params: params,
+		return_type: ret,
+		return_type_kind: kind,
+		label: label,
+		variants: variants,
+		vis: vis,
+		is_lexical: lexical,
+		attrs: attrs,
+	}
+}
+
+fn parse_variants(mut s: Stream, capture: bool, mut cx: Scope) -> Vec[RuleVariant] throws {
+	let mut variants: Vec[RuleVariant] = []
+	let rule_scope = cx.mark()
+	while true {
+		cx.reset(rule_scope)
+		let mut pattern: Vec[ModelPattern] = []
+		while !s.is_empty() && !s.peek_punct("->") && !s.peek_punct("|") && !s.peek_punct("#") && !s.peek_word(0, "rule") {
+			if s.peek_ident(0) && s.peek_punct_at(1, "=") && !s.peek_punct_at(1, "=>") {
+				break
+			}
+			if s.peek_ident(0) && s.peek_punct_at(1, "@") && s.peek_punct_at(2, "=") {
+				break
+			}
+			if s.peek_word(0, "pub") {
+				break
+			}
+			let p = parse_pattern(s, cx)
+			cx.bind(p)
+			pattern.push(p)
+		}
+		let mut label: String? = null
+		if s.peek_punct("#") && s.peek_lit_str_at(1) {
+			s.pos += 1
+			label = s.lit_str()
+		}
+		let mut explicit = false
+		let mut action: Vec[Tok] = []
+		if s.peek_punct("->") {
+			explicit = true
+			s.punct("->")
+			action = s.group("{").rest()
+		} else {
+			let mut bindings: Vec[String] = []
+			for p in pattern {
+				collect_bindings(p, bindings)
+			}
+			if bindings.len() == 0 {
+				action = [Tok::Group("(", [])]
+			} else if bindings.len() == 1 {
+				action = [Tok::Ident(bindings[0].clone())]
+			} else {
+				let mut inner: Vec[Tok] = []
+				let mut first = true
+				for b in bindings {
+					if !first {
+						inner.push(Tok::Punct(",", false))
+					}
+					first = false
+					inner.push(Tok::Ident(b.clone()))
+				}
+				action = [Tok::Group("(", inner)]
+			}
+		}
+		variants.push(RuleVariant {
+			pattern: pattern,
+			action: action,
+			label: label,
+			with_span: capture,
+			is_explicit: explicit,
+		})
+		if s.peek_punct("|") {
+			s.punct("|")
+		} else {
+			break
+		}
+	}
+	return variants
+}
+
+// `Argument::parse`
+fn parse_argument(mut s: Stream, mut cx: Scope) -> Argument throws {
+	let mut name: String? = null
+	if s.peek_ident(0) && s.peek_punct_at(1, "=") && !s.peek_punct_at(1, "==") {
+		name = s.ident()
+		s.punct("=")
+	}
+	if mentions_value(s, cx) {
+		return Argument::Value(name, parse_expr(s))
+	}
+	let mut f = s.clone()
+	let pattern_ends = parses_to_end(f, cx)
+	if name != null && !pattern_ends {
+		if expr_to_end(s.clone()) {
+			return Argument::Value(name, parse_expr(s))
+		}
+	}
+	let val = parse_pattern(s, cx)
+	return match name {
+		n => Argument::Named(n, val)
+		null => Argument::Positional(val)
+	}
+}
+
+// Does an expression parse here and end at a `,` or the end of the group?
+fn expr_to_end(mut g: Stream) -> bool {
+	parse_expr(g) catch {
+		return false
+	}
+	return g.is_empty() || g.peek_punct(",")
+}
+
+// Does a pattern parse here and end at a `,` or the end of the group?
+fn parses_to_end(mut f: Stream, mut cx: Scope) -> bool {
+	parse_pattern(f, cx) catch {
+		return false
+	}
+	return f.is_empty() || f.peek_punct(",")
+}
+
+// `mentions_value`: up to the next `,`, an identifier in scope as an
+// operand, not inside a bracket or brace group or a call's parentheses.
+fn mentions_value(s: ref Stream, cx: ref Scope) -> bool {
+	let mut after_ident = false
+	let mut i = s.pos
+	while i < s.ts.len() {
+		let t = s.ts[i]
+		if is_punct_tok(t, ",") {
+			return false
+		}
+		if operand(t, after_ident, cx) {
+			return true
+		}
+		after_ident = match t {
+			Tok::Ident(_) => true
+			else => false
+		}
+		i += 1
+	}
+	return false
+}
+
+fn operand(t: ref Tok, after_ident: bool, cx: ref Scope) -> bool {
+	return match t {
+		Tok::Ident(s) => cx.contains(s)
+		Tok::Group(d, inner) => {
+			if d != "(" || after_ident {
+				return false
+			}
+			let mut after = false
+			for u in inner {
+				if operand(u, after, cx) {
+					return true
+				}
+				after = match u {
+					Tok::Ident(_) => true
+					else => false
+				}
+			}
+			false
+		}
+		else => false
+	}
+}
+
+// `Pattern::parse`: an atom and its suffixes.
+pub fn parse_pattern(mut s: Stream, mut cx: Scope) -> ModelPattern throws {
+	let mut pat = parse_atom(s, cx)
+	while true {
+		if s.peek_punct("*") {
+			s.pos += 1
+			pat = ModelPattern::Repeat(pat)
+		} else if s.peek_punct("+") {
+			s.pos += 1
+			pat = ModelPattern::Plus(pat)
+		} else if s.peek_punct("?") {
+			s.pos += 1
+			pat = ModelPattern::Optional(pat)
+		} else if starts_repeat_bounds(s, cx) {
+			pat = parse_repeat_bounds(s, pat)
+		} else if s.peek_punct("@") {
+			s.pos += 1
+			let id = s.ident()
+			pat = ModelPattern::SpanBinding(pat, id)
+		} else {
+			break
+		}
+	}
+	return pat
+}
+
+fn starts_repeat_bounds(s: ref Stream, cx: ref Scope) -> bool {
+	return match s.nth(0) ?? Tok::Punct("", false) {
+		Tok::Group(d, inner) => {
+			if d != "{" || inner.len() == 0 {
+				return false
+			}
+			match inner[0] {
+				Tok::Lit(l) => is_int_lit(l)
+				Tok::Ident(n) => !is_keyword(n) && cx.contains(n)
+				else => false
+			}
+		}
+		else => false
+	}
+}
+
+fn parse_repeat_bounds(mut s: Stream, keep pat: ModelPattern) -> ModelPattern throws {
+	let mut content = s.group("{")
+	let mut literal = true
+	for t in content.ts {
+		let ok = match t {
+			Tok::Lit(_) => true
+			Tok::Punct(p, _) => p == ","
+			else => false
+		}
+		if !ok {
+			literal = false
+		}
+	}
+	if !literal {
+		let min = parse_expr(content)
+		let mut max = DynMax::Exact
+		if content.peek_punct(",") {
+			content.punct(",")
+			if content.is_empty() {
+				max = DynMax::Open
+			} else {
+				max = DynMax::To(parse_expr(content))
+			}
+		}
+		if !content.is_empty() {
+			throw fail("expected the end of the repetition bound: `{n}`, `{n,}` or `{n,m}`")
+		}
+		return ModelPattern::Bounded(pat, 0, null, DynBounds { min: min, max: max })
+	}
+	let min = int_value(lit_int(content))
+	let mut max: i64? = null
+	if content.peek_punct(",") {
+		content.punct(",")
+		if !content.is_empty() {
+			let m = int_value(lit_int(content))
+			if m == 0 {
+				throw fail("an upper bound of 0 matches nothing - remove the pattern instead")
+			}
+			if m < min {
+				throw fail(f"upper bound {m} is below the lower bound {min}")
+			}
+			max = m
+		}
+	} else {
+		if min == 0 {
+			throw fail("`{0}` matches nothing - remove the pattern instead")
+		}
+		max = min
+	}
+	if !content.is_empty() {
+		throw fail("expected the end of the repetition bound: `{n}`, `{n,}` or `{n,m}`")
+	}
+	return ModelPattern::Bounded(pat, min, max, null)
+}
+
+fn lit_int(mut s: Stream) -> String throws {
+	if !s.peek_lit_int() {
+		throw s.error("expected integer literal")
+	}
+	return match s.next() ?? Tok::Punct("", false) {
+		Tok::Lit(l) => l
+		else => ""
+	}
+}
+
+// One pattern as a sequence of several: a group of one alternative.
+fn wrap_sequence(keep ps: Vec[ModelPattern]) -> ModelPattern {
+	if ps.len() == 1 {
+		return ps[0].clone()
+	}
+	return ModelPattern::Group(null, [GroupAlt { seq: ps, action: null, label: null }])
+}
+
+fn reject_inner_binding(inner: ref ModelPattern, keep message: String) throws {
+	if has_binding(inner) {
+		throw fail(message)
+	}
+}
+
+fn parse_atom(mut s: Stream, mut cx: Scope) -> ModelPattern throws {
+	let mut binding: String? = null
+	if s.peek_ident(0) && s.peek_punct_at(1, ":") {
+		binding = s.ident()
+		s.pos += 1
+	}
+	if s.peek_punct("=>") {
+		if binding != null {
+			throw s.error("Cut operator cannot be bound.")
+		}
+		s.pos += 2
+		return ModelPattern::Cut
+	}
+	if s.peek_punct("!") {
+		throw s.error("The '!' operator is not supported. Use 'not(pattern)' for negative lookahead.")
+	}
+	if s.peek_punct("&") {
+		throw s.error("The '&' operator is not supported. Use 'peek(pattern)' for positive lookahead.")
+	}
+	if s.peek_punct("~") {
+		throw s.error("The '~' operator is not supported. Use the '=>' cut operator instead")
+	}
+	if s.peek_lit() {
+		return ModelPattern::Lit(binding, s.lit())
+	}
+	if s.peek_group("[") || s.peek_group("{") || s.peek_word(0, "paren") || s.peek_word(0, "brace") || s.peek_group("(") {
+		return parse_delimited(s, binding, cx)
+	}
+	if s.peek_word(0, "recover") {
+		s.pos += 1
+		let mut content = s.group("(")
+		let body = parse_pattern(content, cx)
+		content.punct(",")
+		let sync_ = parse_pattern(content, cx)
+		return ModelPattern::Recover(binding, body, sync_)
+	}
+	if s.peek_word(0, "if") {
+		if binding != null {
+			throw s.error("A guard cannot be bound: it matches nothing.")
+		}
+		s.pos += 1
+		let mut content = s.group("(")
+		let cond = parse_expr(content)
+		let mut message: String? = null
+		if content.peek_punct(",") {
+			content.punct(",")
+			message = content.lit_str()
+		}
+		if !content.is_empty() {
+			throw content.error("expected `if(condition)` or `if(condition, \"message\")`")
+		}
+		return ModelPattern::Guard(cond, message)
+	}
+	if s.peek_word(0, "peek") {
+		s.pos += 1
+		let mut content = s.group("(")
+		let inner = parse_pattern(content, cx)
+		reject_inner_binding(inner, "bind the lookahead instead: write `name:peek(…)`, not `peek(name:…)`")
+		return ModelPattern::Peek(inner, binding)
+	}
+	if s.peek_word(0, "not") {
+		if binding != null {
+			throw s.error("`not(…)` cannot be bound: it succeeds only when nothing matched")
+		}
+		s.pos += 1
+		let mut content = s.group("(")
+		let inner = parse_pattern(content, cx)
+		reject_inner_binding(inner, "a binding inside `not(…)` has no value: `not` succeeds only when nothing matched")
+		return ModelPattern::Not(inner)
+	}
+	if s.peek_word(0, "until") {
+		s.pos += 1
+		let mut content = s.group("(")
+		let alts = parse_group_content(content, cx)
+		if alts.len() == 1 && alts[0].seq.len() == 1 && alts[0].action == null {
+			return ModelPattern::Until(binding, alts[0].seq[0].clone())
+		}
+		return ModelPattern::Until(binding, ModelPattern::Group(null, alts))
+	}
+	if s.peek_word(0, "fold") || s.peek_word(0, "par_fold") {
+		return parse_fold(s, binding, cx)
+	}
+	if s.peek_word(0, "count") {
+		s.pos += 1
+		let mut content = s.group("(")
+		let inner = parse_pattern(content, cx)
+		return ModelPattern::Count(binding, inner)
+	}
+	if s.peek_word(0, "lex") {
+		s.pos += 1
+		let mut content = s.group("(")
+		return ModelPattern::LexicalScope(wrap_sequence(parse_pattern_list(content, cx)))
+	}
+	if s.peek_word(0, "spaced") {
+		s.pos += 1
+		let mut content = s.group("(")
+		return ModelPattern::SpacedScope(wrap_sequence(parse_pattern_list(content, cx)))
+	}
+	if s.peek_word(0, "fail") {
+		if binding != null {
+			throw s.error("Fail cannot be bound.")
+		}
+		s.pos += 1
+		let mut message: Tok? = null
+		if s.peek_group("(") {
+			let mut content = s.group("(")
+			if !content.is_empty() {
+				message = content.lit()
+			}
+		}
+		return ModelPattern::Fail(message)
+	}
+	return parse_rule_call(s, binding, cx)
+}
+
+fn parse_delimited(mut s: Stream, keep binding: String?, mut cx: Scope) -> ModelPattern throws {
+	// Groups keep a binding; the model drops it on `[..]`, `{..}` and
+	// `paren(..)` (`ModelPattern::from_nested`).
+	if s.peek_group("[") {
+		let mut content = s.group("[")
+		return ModelPattern::Bracketed(parse_pattern_list(content, cx))
+	}
+	if s.peek_group("{") {
+		let mut content = s.group("{")
+		return ModelPattern::Braced(parse_pattern_list(content, cx))
+	}
+	if s.peek_word(0, "paren") {
+		s.pos += 1
+		let mut content = s.group("(")
+		return ModelPattern::Parenthesized(parse_pattern_list(content, cx))
+	}
+	if s.peek_word(0, "brace") {
+		s.pos += 1
+		let mut content = s.group("(")
+		return ModelPattern::Braced(parse_pattern_list(content, cx))
+	}
+	let mut content = s.group("(")
+	return ModelPattern::Group(binding, parse_group_content(content, cx))
+}
+
+fn parse_fold(mut s: Stream, keep binding: String?, mut cx: Scope) -> ModelPattern throws {
+	let parallel = s.peek_word(0, "par_fold")
+	s.pos += 1
+	let mut content = s.group("(")
+	let pattern = parse_pattern(content, cx)
+	content.punct(",")
+	let init = parse_expr(content)
+	content.punct(",")
+	let step = parse_expr(content)
+	let mut merge: Vec[Tok]? = null
+	if parallel {
+		if !content.peek_punct(",") {
+			throw content.error("`par_fold` takes a fourth argument, the merge: `par_fold(rule, init, step, merge)`")
+		}
+		content.punct(",")
+		merge = parse_expr(content)
+	}
+	let mut sep: ModelPattern? = null
+	let mut min: i64? = null
+	let mut max: i64? = null
+	let mut dyn_min: Vec[Tok]? = null
+	let mut dyn_max: Vec[Tok]? = null
+	while content.peek_punct(",") {
+		content.punct(",")
+		if !content.peek_ident(0) {
+			throw fail("after `step`, a fold takes only the named arguments `sep = pattern`, `min = n` and `max = n`")
+		}
+		let name = content.ident()
+		if parallel {
+			throw fail("`par_fold` takes no `sep`, `min` or `max`: a frame is cut between items, which a separator or a count would have to cross")
+		}
+		content.punct("=")
+		if name == "sep" && sep == null {
+			sep = parse_pattern(content, cx)
+		} else if name == "min" && min == null && dyn_min == null {
+			let e = parse_expr(content)
+			if e.len() == 1 && int_literal(e[0]) {
+				min = int_value(show(e))
+			} else {
+				dyn_min = e
+			}
+		} else if name == "max" && max == null && dyn_max == null {
+			let e = parse_expr(content)
+			if e.len() == 1 && int_literal(e[0]) {
+				let n = int_value(show(e))
+				if n == 0 {
+					throw fail("`max = 0` matches nothing; a fold takes at least one item")
+				}
+				max = n
+			} else {
+				dyn_max = e
+			}
+		} else if name == "sep" || name == "min" || name == "max" {
+			throw fail(f"`{name}` is given twice")
+		} else {
+			throw fail(f"unknown fold argument `{name}`: a fold takes `sep = pattern`, `min = n` and `max = n`")
+		}
+	}
+	let lo = min ?? 0
+	match max {
+		m => if lo > m {
+			throw fail(f"this fold's `min = {lo}` is above its `max = {m}`")
+		}
+		null => {}
+	}
+	let mut computed: FoldBounds? = null
+	if dyn_min != null || dyn_max != null {
+		computed = FoldBounds { min: dyn_min, max: dyn_max }
+	}
+	return ModelPattern::Fold(Fold {
+		binding: binding,
+		pattern: pattern,
+		init: init,
+		step: step,
+		merge: merge,
+		sep: sep,
+		min: lo,
+		max: max,
+		computed: computed,
+	})
+}
+
+fn int_literal(t: ref Tok) -> bool {
+	return match t {
+		Tok::Lit(l) => is_int_lit(l)
+		else => false
+	}
+}
+
+fn parse_rule_call(mut s: Stream, keep binding: String?, mut cx: Scope) -> ModelPattern throws {
+	let path = parse_path_no_args(s)
+	let mut generics: Vec[Vec[Tok]] = []
+	if s.peek_punct("<") {
+		s.punct("<")
+		if !s.peek_punct(">") {
+			while true {
+				generics.push(parse_type(s))
+				if s.peek_punct(",") {
+					s.punct(",")
+					if s.peek_punct(">") {
+						break
+					}
+				} else {
+					break
+				}
+			}
+		}
+		s.punct(">")
+	}
+	let mut args: Vec[Argument] = []
+	if generics.len() > 0 {
+		if s.peek_group("(") {
+			args = parse_args(s, cx)
+		}
+	} else if s.peek_group("(") {
+		let mut f = s.clone()
+		let content = f.group("(")
+		let named = content.peek_ident(0) && content.peek_punct_at(1, "=")
+		let simple = path.len() == 1
+		let word = if simple { show(path) } else { "" }
+		let builtin = simple && (word == "separated" || word == "repeated" || word == "intern" || word == "text" || word == "bytes" || word == "dec")
+		if named || builtin || mentions_value(content, cx) {
+			args = parse_args(s, cx)
+		}
+	}
+	return ModelPattern::RuleCall(binding, path, generics, args)
+}
+
+fn parse_path_no_args(mut s: Stream) -> Vec[Tok] throws {
+	let start = s.pos
+	if s.peek_punct("::") {
+		s.pos += 2
+	}
+	while true {
+		s.ident_any()
+		if s.peek_punct("::") {
+			s.pos += 2
+		} else {
+			break
+		}
+	}
+	return s.since(start)
+}
+
+fn parse_args(mut s: Stream, mut cx: Scope) -> Vec[Argument] throws {
+	let mut args: Vec[Argument] = []
+	if s.peek_group("(") {
+		let mut content = s.group("(")
+		while !content.is_empty() {
+			args.push(parse_argument(content, cx))
+			if content.peek_punct(",") {
+				content.punct(",")
+			}
+		}
+	}
+	return args
+}
+
+fn parse_pattern_list(mut s: Stream, mut cx: Scope) -> Vec[ModelPattern] throws {
+	let mut list: Vec[ModelPattern] = []
+	let outer = cx.mark()
+	while !s.is_empty() {
+		let p = parse_pattern(s, cx)
+		cx.bind(p)
+		list.push(p)
+	}
+	cx.reset(outer)
+	return list
+}
+
+fn parse_group_content(mut s: Stream, mut cx: Scope) -> Vec[GroupAlt] throws {
+	let mut alts: Vec[GroupAlt] = []
+	let outer = cx.mark()
+	while true {
+		cx.reset(outer)
+		let mut seq: Vec[ModelPattern] = []
+		while !s.is_empty() && !s.peek_punct("|") && !s.peek_punct("#") && !s.peek_punct("->") {
+			let p = parse_pattern(s, cx)
+			cx.bind(p)
+			seq.push(p)
+		}
+		let mut action: Vec[Tok]? = null
+		if s.peek_punct("->") {
+			s.punct("->")
+			action = s.group("{").rest()
+		}
+		let mut label: String? = null
+		if s.peek_punct("#") && s.peek_lit_str_at(1) {
+			s.pos += 1
+			label = s.lit_str()
+		}
+		alts.push(GroupAlt { seq: seq, action: action, label: label })
+		cx.reset(outer)
+		if s.peek_punct("|") {
+			s.punct("|")
+		} else {
+			break
+		}
+	}
+	return alts
+}
+
+// `resolve_value_arguments`: a named argument for a typed parameter of the
+// rule called is a value (ADR 26 D2).
+fn resolve_value_arguments(mut rules: Vec[Rule], extern_rules: ref Vec[ExternRule]) throws {
+	let mut names: Vec[String] = []
+	let mut typed: Vec[Vec[bool]] = []
+	for r in rules {
+		names.push(r.name.clone())
+		typed.push(value_flags(r.params))
+	}
+	for r in extern_rules {
+		names.push(r.name.clone())
+		typed.push(value_flags(r.params))
+	}
+	let mut i = 0
+	while i < rules.len() {
+		let mut j = 0
+		while j < rules[i].variants.len() {
+			let mut k = 0
+			while k < rules[i].variants[j].pattern.len() {
+				rules[i].variants[j].pattern[k] = resolve_walk(rules[i].variants[j].pattern[k], names, typed)
+				k += 1
+			}
+			j += 1
+		}
+		i += 1
+	}
+}
+
+fn value_flags(params: ref Vec[RuleParameter]) -> Vec[bool] {
+	let mut out: Vec[bool] = []
+	for p in params {
+		out.push(match p.ty {
+			t => !is_rule_type(t)
+			null => false
+		})
+	}
+	return out
+}
+
+fn resolve_walk(p: ref ModelPattern, names: ref Vec[String], typed: ref Vec[Vec[bool]]) -> ModelPattern throws {
+	return match p {
+		ModelPattern::RuleCall(b, path, gs, args) => {
+			let mut callee: Vec[bool]? = null
+			if path.len() == 1 {
+				let n = show(path)
+				let mut i = 0
+				while i < names.len() {
+					if names[i] == n {
+						callee = typed[i].clone()
+					}
+					i += 1
+				}
+			}
+			let mut out: Vec[Argument] = []
+			let mut i = 0
+			let flags = callee ?? []
+			for a in args {
+				let is_value = i < flags.len() && flags[i]
+				out.push(match a {
+					Argument::Named(n, q) => {
+						if is_value {
+							Argument::Value(n.clone(), pattern_tokens(q))
+						} else {
+							Argument::Named(n.clone(), resolve_walk(q, names, typed))
+						}
+					}
+					Argument::Positional(q) => Argument::Positional(resolve_walk(q, names, typed))
+					Argument::Value(n, e) => Argument::Value(n?.clone(), e.clone())
+				})
+				i += 1
+			}
+			ModelPattern::RuleCall(b?.clone(), path.clone(), gs.clone(), out)
+		}
+		ModelPattern::Group(b, alts) => {
+			let mut out: Vec[GroupAlt] = []
+			for a in alts {
+				out.push(GroupAlt { seq: resolve_all(a.seq, names, typed), action: a.action?.clone(), label: a.label?.clone() })
+			}
+			ModelPattern::Group(b?.clone(), out)
+		}
+		ModelPattern::Bracketed(ps) => ModelPattern::Bracketed(resolve_all(ps, names, typed))
+		ModelPattern::Braced(ps) => ModelPattern::Braced(resolve_all(ps, names, typed))
+		ModelPattern::Parenthesized(ps) => ModelPattern::Parenthesized(resolve_all(ps, names, typed))
+		ModelPattern::Optional(q) => ModelPattern::Optional(resolve_walk(q, names, typed))
+		ModelPattern::Repeat(q) => ModelPattern::Repeat(resolve_walk(q, names, typed))
+		ModelPattern::Plus(q) => ModelPattern::Plus(resolve_walk(q, names, typed))
+		ModelPattern::SpanBinding(q, n) => ModelPattern::SpanBinding(resolve_walk(q, names, typed), n.clone())
+		ModelPattern::Peek(q, b) => ModelPattern::Peek(resolve_walk(q, names, typed), b?.clone())
+		ModelPattern::Not(q) => ModelPattern::Not(resolve_walk(q, names, typed))
+		ModelPattern::LexicalScope(q) => ModelPattern::LexicalScope(resolve_walk(q, names, typed))
+		ModelPattern::SpacedScope(q) => ModelPattern::SpacedScope(resolve_walk(q, names, typed))
+		ModelPattern::Bounded(q, lo, hi, d) => ModelPattern::Bounded(resolve_walk(q, names, typed), lo, hi, d?.clone())
+		ModelPattern::Until(b, q) => ModelPattern::Until(b?.clone(), resolve_walk(q, names, typed))
+		ModelPattern::Count(b, q) => ModelPattern::Count(b?.clone(), resolve_walk(q, names, typed))
+		ModelPattern::Fold(f) => {
+			let mut g = f.clone()
+			g.pattern = resolve_walk(f.pattern, names, typed)
+			match f.sep {
+				q => g.sep = resolve_walk(q, names, typed)
+				null => {}
+			}
+			ModelPattern::Fold(g)
+		}
+		ModelPattern::Recover(b, body, sync_) => ModelPattern::Recover(b?.clone(), resolve_walk(body, names, typed), resolve_walk(sync_, names, typed))
+		else => p.clone()
+	}
+}
+
+fn resolve_all(ps: ref Vec[ModelPattern], names: ref Vec[String], typed: ref Vec[Vec[bool]]) -> Vec[ModelPattern] throws {
+	let mut out: Vec[ModelPattern] = []
+	for q in ps {
+		out.push(resolve_walk(q, names, typed))
+	}
+	return out
+}

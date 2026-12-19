@@ -1,0 +1,495 @@
+// Edge tracking for a grammar with a `#[stream]` rule (ADR 27 §3): every
+// parser the generator writes is wrapped in `rt::edge`, which notes in the
+// context when the parser may have depended on where its input ends.
+// `winnow-grammar-macros/src/codegen/edge.rs`.
+//
+// The note is sound when `k` is at least how far any parser of the grammar
+// looks past the position it stops at, and past the position it began at
+// when it fails. Every position a parse reaches it reaches through a parser
+// that stopped there, and that parser checked `k` bytes; so whatever looks
+// at most `k` bytes on from there was checked already. Only a scan with no
+// bound - `string`'s search for its closing quote - fails further away, and
+// it has a check of its own (`rt::edge_quoted`).
+
+use std::collections
+
+// The `k` of a grammar: the longest literal, and the furthest a built-in it
+// uses looks.
+pub fn lookahead(g: ref GrammarDefinition) -> i64 {
+	let mut k = 1
+	for r in g.rules {
+		for v in r.variants {
+			for p in v.pattern {
+				k = edge_walk(p, k)
+			}
+		}
+	}
+	return k
+}
+
+fn max_of(a: i64, b: i64) -> i64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// `walk`: the `k` after `p`, from the `k` before it.
+fn edge_walk(p: ref ModelPattern, k_in: i64) -> i64 {
+	let mut k = k_in
+	match p {
+		ModelPattern::Lit(_, lit) => {
+			let n = match lit {
+				Tok::Lit(s) => {
+					if is_str_lit(s) || is_char_lit(s) {
+						literal_value(s).bytes.len()
+					} else {
+						1
+					}
+				}
+				else => 1
+			}
+			k = max_of(k, n)
+		}
+		ModelPattern::RuleCall(_, path, _, args) => {
+			let name = path_last(path) ?? ""
+			let mut n = 1
+			// A character decoded from UTF-8, or a run that stops at
+			// one: up to four bytes.
+			if name == "any" || name == "alpha1" || name == "ident" || name == "raw_ident" || name == "string" {
+				n = 4
+			} else if name == "char" {
+				// `'\n'`, `'𝄞'`: the quotes and four bytes.
+				n = 6
+			} else if name == "f32" || name == "f64" {
+				// `infinity`.
+				n = 8
+			} else if name == "bool" {
+				n = 5
+			} else if name == "line_ending" {
+				n = 2
+			} else if is_int_builtin(name) {
+				n = 2
+			}
+			k = max_of(k, n)
+			for a in args {
+				match a.pattern() {
+					q => k = edge_walk(q, k)
+					null => {}
+				}
+			}
+		}
+		ModelPattern::Group(_, alts) => {
+			for a in alts {
+				for q in a.seq {
+					k = edge_walk(q, k)
+				}
+			}
+		}
+		ModelPattern::Bracketed(seq) => k = edge_walk_all(seq, k)
+		ModelPattern::Braced(seq) => k = edge_walk_all(seq, k)
+		ModelPattern::Parenthesized(seq) => k = edge_walk_all(seq, k)
+		ModelPattern::Optional(q) => k = edge_walk(q, k)
+		ModelPattern::Repeat(q) => k = edge_walk(q, k)
+		ModelPattern::Plus(q) => k = edge_walk(q, k)
+		ModelPattern::SpanBinding(q, _) => k = edge_walk(q, k)
+		ModelPattern::Peek(q, _) => k = edge_walk(q, k)
+		ModelPattern::Not(q) => k = edge_walk(q, k)
+		ModelPattern::LexicalScope(q) => k = edge_walk(q, k)
+		ModelPattern::SpacedScope(q) => k = edge_walk(q, k)
+		ModelPattern::Bounded(q, _, _, _) => k = edge_walk(q, k)
+		ModelPattern::Until(_, q) => k = edge_walk(q, k)
+		ModelPattern::Count(_, q) => k = edge_walk(q, k)
+		ModelPattern::Fold(f) => {
+			k = edge_walk(f.pattern, k)
+			match f.sep {
+				s => k = edge_walk(s, k)
+				null => {}
+			}
+		}
+		ModelPattern::Recover(_, body, sync_) => {
+			k = edge_walk(body, k)
+			k = edge_walk(sync_, k)
+		}
+		ModelPattern::Cut => {}
+		ModelPattern::Fail(_) => {}
+		ModelPattern::Guard(_, _) => {}
+	}
+	return k
+}
+
+fn edge_walk_all(seq: ref Vec[ModelPattern], k_in: i64) -> i64 {
+	let mut k = k_in
+	for q in seq {
+		k = edge_walk(q, k)
+	}
+	return k
+}
+
+pub fn is_int_builtin(name: String) -> bool {
+	for t in ["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"] {
+		if name == t {
+			return true
+		}
+	}
+	return false
+}
+
+// Whether an item of a stream may record a failure past its own end, so
+// that an error further on has to be diagnosed with it (ADR 27 §3,
+// *Errors*). The parse in memory records a failure where a repetition, an
+// option, a `fold`, a `recover` or a rule's alternatives swallow it; one of
+// them reaches past where the item ends only when the attempt it gave up
+// could have read more than one token first. A grammar without such an
+// attempt in what its stream rules reach - rows, `n:i64 ","?` - records
+// nothing an item further on has to beat, and is generated without the
+// tracking (`rt::edge_reach`) that tells which items do.
+//
+// Conservative: a call of a rule of the grammar, a hand-written parser and
+// `string` (whose errors may lie inside it) count as reading more than a
+// token, and lookahead counts like anything else.
+pub fn reaches(g: ref GrammarDefinition, streams: ref Streams) -> bool {
+	if !streams.any() {
+		return false
+	}
+	let mut rules: collections::HashMap[String, Rule] = collections::HashMap()
+	for r in g.rules {
+		rules.insert(r.name.clone(), r.clone())
+	}
+	let mut todo: Vec[String] = []
+	for (root, _) in streams.paths {
+		todo.push(root.clone())
+	}
+	// The implicit whitespace skip is reached by every syntactic rule.
+	if rules.contains_key("WS") {
+		todo.push("WS")
+	}
+	let mut seen: collections::HashSet[String] = collections::HashSet()
+	while todo.len() > 0 {
+		let name = todo.pop() ?? ""
+		if seen.contains(name) {
+			continue
+		}
+		seen.insert(name.clone())
+		let rule = rules[name]?.clone() ?? continue
+		if rule.variants.len() > 1 {
+			for v in rule.variants {
+				if !begins_only(v.pattern, rules) {
+					return true
+				}
+			}
+		}
+		// The fold a stream hands out: its last attempt ends it, and the
+		// driver diagnoses that one itself. Only its item is looked into.
+		let mut fold_at = -1
+		let mut found = false
+		for (_, path) in streams.paths {
+			let n = path.levels.len()
+			if !found && n > 0 && path.levels[n - 1].rule == name {
+				fold_at = path.levels[n - 1].at
+				found = true
+			}
+		}
+		for v in rule.variants {
+			let mut i = 0
+			while i < v.pattern.len() {
+				let p = v.pattern[i]
+				let far = match p {
+					ModelPattern::Fold(f) => {
+						if i == fold_at {
+							swallows_far(f.pattern, rules, todo) || match f.sep {
+								s => swallows_far(s, rules, todo)
+								null => false
+							}
+						} else {
+							swallows_far(p, rules, todo)
+						}
+					}
+					else => swallows_far(p, rules, todo)
+				}
+				if far {
+					return true
+				}
+				i += 1
+			}
+		}
+	}
+	return false
+}
+
+// A sequence that fails only where it begins: its first element does, and
+// what follows cannot fail.
+fn begins_only(seq: ref Vec[ModelPattern], rules: ref collections::HashMap[String, Rule]) -> bool {
+	let mut i = 0
+	while i < seq.len() && is_cut(seq[i]) {
+		i += 1
+	}
+	if i >= seq.len() {
+		return true
+	}
+	if !atomic(seq[i], rules) {
+		return false
+	}
+	i += 1
+	while i < seq.len() {
+		if !infallible(seq[i]) {
+			return false
+		}
+		i += 1
+	}
+	return true
+}
+
+pub fn is_cut(p: ref ModelPattern) -> bool {
+	return match p {
+		ModelPattern::Cut => true
+		else => false
+	}
+}
+
+// A pattern that matches, if only nothing.
+fn infallible(p: ref ModelPattern) -> bool {
+	return match p {
+		ModelPattern::Optional(_) => true
+		ModelPattern::Repeat(_) => true
+		ModelPattern::Count(_, _) => true
+		ModelPattern::Cut => true
+		ModelPattern::Fold(f) => f.min == 0
+		ModelPattern::Bounded(_, min, _, dynamic) => min == 0 && dynamic == null
+		ModelPattern::SpanBinding(q, _) => infallible(q)
+		ModelPattern::LexicalScope(q) => infallible(q)
+		ModelPattern::SpacedScope(q) => infallible(q)
+		else => false
+	}
+}
+
+// A pattern that fails only where it begins: a literal, a built-in token,
+// or a group of sequences that do.
+fn atomic(p: ref ModelPattern, rules: ref collections::HashMap[String, Rule]) -> bool {
+	return match p {
+		ModelPattern::Lit(_, _) => true
+		ModelPattern::RuleCall(_, path, _, args) => {
+			let name = path_last(path)
+			let user = match name {
+				n => rules.contains_key(n)
+				null => false
+			}
+			let string_or_none = match name {
+				n => n == "string"
+				null => true
+			}
+			path_segments(path) == 1 && args.len() == 0 && !user && !string_or_none
+		}
+		ModelPattern::SpanBinding(q, _) => atomic(q, rules)
+		ModelPattern::LexicalScope(q) => atomic(q, rules)
+		ModelPattern::SpacedScope(q) => atomic(q, rules)
+		ModelPattern::Group(_, alts) => {
+			for a in alts {
+				if !begins_only(a.seq, rules) {
+					return false
+				}
+			}
+			true
+		}
+		else => false
+	}
+}
+
+// Does `p` hold a swallowing point whose attempt is not atomic? Collects the
+// rules it calls.
+fn swallows_far(p: ref ModelPattern, rules: ref collections::HashMap[String, Rule], mut todo: Vec[String]) -> bool {
+	return match p {
+		ModelPattern::Optional(q) => !atomic(q, rules) || swallows_far(q, rules, todo)
+		ModelPattern::Repeat(q) => !atomic(q, rules) || swallows_far(q, rules, todo)
+		ModelPattern::Plus(q) => !atomic(q, rules) || swallows_far(q, rules, todo)
+		ModelPattern::Bounded(q, _, _, _) => !atomic(q, rules) || swallows_far(q, rules, todo)
+		ModelPattern::Count(_, q) => !atomic(q, rules) || swallows_far(q, rules, todo)
+		ModelPattern::Fold(f) => {
+			if !atomic(f.pattern, rules) || swallows_far(f.pattern, rules, todo) {
+				return true
+			}
+			match f.sep {
+				s => !atomic(s, rules) || swallows_far(s, rules, todo)
+				null => false
+			}
+		}
+		ModelPattern::Recover(_, _, _) => true
+		ModelPattern::RuleCall(_, path, _, args) => {
+			match path_last(path) {
+				s => if rules.contains_key(s) {
+					todo.push(s.clone())
+				}
+				null => {}
+			}
+			for a in args {
+				match a.pattern() {
+					q => if swallows_far(q, rules, todo) {
+						return true
+					}
+					null => {}
+				}
+			}
+			false
+		}
+		ModelPattern::Group(_, alts) => {
+			for a in alts {
+				for q in a.seq {
+					if swallows_far(q, rules, todo) {
+						return true
+					}
+				}
+			}
+			false
+		}
+		ModelPattern::Bracketed(seq) => swallows_far_any(seq, rules, todo)
+		ModelPattern::Braced(seq) => swallows_far_any(seq, rules, todo)
+		ModelPattern::Parenthesized(seq) => swallows_far_any(seq, rules, todo)
+		ModelPattern::SpanBinding(q, _) => swallows_far(q, rules, todo)
+		ModelPattern::Peek(q, _) => swallows_far(q, rules, todo)
+		ModelPattern::Not(q) => swallows_far(q, rules, todo)
+		ModelPattern::LexicalScope(q) => swallows_far(q, rules, todo)
+		ModelPattern::SpacedScope(q) => swallows_far(q, rules, todo)
+		ModelPattern::Until(_, q) => swallows_far(q, rules, todo)
+		ModelPattern::Lit(_, _) => false
+		ModelPattern::Cut => false
+		ModelPattern::Fail(_) => false
+		ModelPattern::Guard(_, _) => false
+	}
+}
+
+fn swallows_far_any(seq: ref Vec[ModelPattern], rules: ref collections::HashMap[String, Rule], mut todo: Vec[String]) -> bool {
+	for q in seq {
+		if swallows_far(q, rules, todo) {
+			return true
+		}
+	}
+	return false
+}
+
+// Whether `p`, when it succeeds, looked at nothing past where it stopped: a
+// literal, or a group, or a call of a rule of this grammar, whose every
+// alternative ends with such a pattern. What it parsed before its last part
+// is wrapped in `rt::edge` itself, so a success of `p` that ends at the end
+// of its input does not depend on it, and `rt::edge_exact` notes only its
+// failures: an item of a stream that ends where the input read so far ends
+// is taken before the next read.
+pub fn ends_exact(p: ref ModelPattern, rules: ref Vec[Rule], mut seen: Vec[String]) -> bool {
+	return match p {
+		ModelPattern::Lit(_, _) => true
+		ModelPattern::Group(_, alts) => {
+			if alts.len() == 0 {
+				return false
+			}
+			for a in alts {
+				if !seq_ends_exact(a.seq, rules, seen) {
+					return false
+				}
+			}
+			true
+		}
+		ModelPattern::SpanBinding(q, _) => ends_exact(q, rules, seen)
+		ModelPattern::RuleCall(_, path, _, args) => {
+			let name = path_get_ident(path) ?? return false
+			if args.len() > 0 {
+				return false
+			}
+			for s in seen {
+				if s == name {
+					return false
+				}
+			}
+			let mut rule: Rule? = null
+			for r in rules {
+				if rule == null && r.name == name {
+					rule = r.clone()
+				}
+			}
+			let target = rule ?? return false
+			seen.push(name.clone())
+			let mut exact = target.variants.len() > 0
+			for v in target.variants {
+				if exact && !seq_ends_exact(v.pattern, rules, seen) {
+					exact = false
+				}
+			}
+			seen.pop()
+			exact
+		}
+		else => false
+	}
+}
+
+fn seq_ends_exact(seq: ref Vec[ModelPattern], rules: ref Vec[Rule], mut seen: Vec[String]) -> bool {
+	let n = seq.len()
+	if n == 0 {
+		return false
+	}
+	return ends_exact(seq[n - 1], rules, seen)
+}
+
+impl Codegen {
+	// `in_repetition(f)`: `f` with `inexact` set, for the inner pattern of a
+	// repetition. Here its two halves: `in_repetition_begin` sets the flag
+	// and hands back what it was, `in_repetition_end` puts that back.
+	pub fn in_repetition_begin(mut self) -> bool {
+		let was = self.inexact
+		self.inexact = true
+		return was
+	}
+
+	pub fn in_repetition_end(mut self, was: bool) {
+		self.inexact = was
+	}
+
+	// `p` wrapped in `rt::edge`, in a grammar that tracks edges; `p` as it
+	// is otherwise. `pattern` is what it parses, where that is known.
+	pub fn edge(ref self, p: ref Vec[Tok], pattern: ModelPattern?) -> Vec[Tok] {
+		if !self.streaming {
+			return p.clone()
+		}
+		let k = usize_lit(self.edge_k)
+		let quoted = match pattern {
+			pat => match pat {
+				ModelPattern::RuleCall(_, path, _, _) => path_is_ident(path, "string") && !self.user_rules.contains("string")
+				else => false
+			}
+			null => false
+		}
+		let mut edge = q("::winnow_grammar::rt::edge", [])
+		if self.reach {
+			edge = q("::winnow_grammar::rt::edge_reach", [])
+		}
+		if quoted {
+			return q("::winnow_grammar::rt::edge_quoted(#k, b'\"', #edge(#k, #p))", [("k", k), ("edge", edge), ("p", p.clone())])
+		}
+		let exact = match pattern {
+			pat => !self.inexact && ends_exact(pat, self.grammar_.rules, [])
+			null => false
+		}
+		if exact {
+			let mut edge_ex = q("::winnow_grammar::rt::edge_exact", [])
+			if self.reach {
+				edge_ex = q("::winnow_grammar::rt::edge_reach_exact", [])
+			}
+			return q("#edge(#k, #p)", [("edge", edge_ex), ("k", k), ("p", p.clone())])
+		}
+		return q("#edge(#k, #p)", [("edge", edge), ("k", k), ("p", p.clone())])
+	}
+
+	// Whether spans are moved to the whole input's positions: in a
+	// stream's steps, and in every copy of a grammar with a `#[stream]`
+	// rule, whose plain copy a stream runs once its input is all there
+	// (`Pass::last`). In memory `origin` is 0.
+	pub fn moves_spans(ref self) -> bool {
+		return self.streaming || self.dual
+	}
+
+	// `+ input.state.origin` where spans are moved to the whole input's
+	// positions - in a stream's steps.
+	pub fn origin(ref self) -> Vec[Tok] {
+		if !self.moves_spans() {
+			return []
+		}
+		return q("+ ::winnow_grammar::Ctx::cx(&input.state).origin", [])
+	}
+}

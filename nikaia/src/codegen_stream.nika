@@ -1,0 +1,1635 @@
+// `parse_<rule>_reader` for a `#[stream]` rule (ADR 27 §3):
+// `winnow-grammar-macros/src/codegen/stream.rs`.
+//
+// The path from the stream rule to its fold is cut into steps, each a
+// function generic over the input's lifetime and the error type like every
+// rule's: a **prefix** per rule (its elements before the call the path
+// continues in, returning what crosses and the arguments of that call), an
+// **item** (one element of the fold), and a **suffix** per rule (its
+// elements after, returning what its action needs). The reader function
+// runs them through `rt::stream::Stream` in order, the fold's loop and every
+// action of the path in between, where no view into the input is alive.
+//
+// `quote!` is `q` (codegen.nika): a `usize` the macro interpolates is
+// `usize_lit` (`3usize`), a `&str` is `str_lit`, a doc comment inside
+// `quote!` the attribute `#[doc = r" …"]` it stands for, a type `ty_toks`
+// and an expression `expr_toks`, spaced as `syn` writes them.
+
+impl Codegen {
+	pub fn generate_stream_fns(mut self, rule: ref Rule) -> String {
+		let ws = self.ws()
+		let path: StreamPath = self.streams.paths[rule.name]?.clone() ?? return ""
+		let state_bound = self.state_bound()
+		let input_ty = self.input_ty()
+		let vis = rule.vis.clone()
+		let kind = self.stream_kind()
+		let view = self.stream_view()
+		let k = usize_lit(self.edge_k)
+		let reach = bool_lit(self.reach)
+		let reader_fn = ident(f"parse_{rule.name}_reader")
+		let ret = ty_toks(rule.return_type)
+		let mut params: Vec[Vec[Tok]] = []
+		for p in rule.params {
+			let t = p.ty?.clone() ?? panic("a stream rule's parameters are values")
+			params.push(q("#n: #t", [("n", ident(p.name)), ("t", ty_toks(t))]))
+		}
+		let mut names: Vec[Vec[Tok]] = []
+		for p in rule.params {
+			names.push(ident(p.name))
+		}
+		let rt_error = self.rt_error()
+		let emits_bound = self.path_emits_bound(path)
+		let end_fn = self.step_name(f"__stream_{rule.name}_end")
+		let mut helpers = end_def(end_fn, ws, state_bound, emits_bound, rt_error, input_ty)
+		// The reader's body: a prefix, a suffix and the end call their plain
+		// copy under `Pass::last`, the fold's item does not (`plain_items`).
+		let body = self.with_plain_calls(false, fn(mut c) {
+			c.stream_level(path, 0, view, helpers, false)
+		})
+		// The slice entry's body: the same steps, calling the plain step
+		// functions once the input is all there. The reader's body does not
+		// call them, so that a program with the reader and the parse in
+		// memory but no slice entry does not instantiate them: a plain rule
+		// with a second caller is no longer taken into the fold in memory
+		// (cut_profile `stmts_*`, one call per item).
+		let slice_body = self.with_plain_calls(true, fn(mut c) {
+			let mut scratch: Vec[Tok] = []
+			c.stream_level(path, 0, view, scratch, false)
+		})
+		if self.dual {
+			// The same steps again from the plain rules, for an input that is
+			// all there (`step_call`); their calls are already in `body`.
+			self.plain_steps = true
+			self.streaming = false
+			let plain_end = self.step_name(f"__stream_{rule.name}_end")
+			append(helpers, end_def(plain_end, self.ws(), state_bound, emits_bound, rt_error, input_ty))
+			self.stream_level(path, 0, view, helpers, false)
+			self.streaming = true
+			self.plain_steps = false
+		}
+		let async_finish: Vec[Tok]? = if path.asynch { finish_of(kind, view, end_fn, self.dual, true) } else { null }
+		let finish = finish_of(kind, view, end_fn, self.dual, false)
+		let slice_finish = finish_of(kind, view, end_fn, self.dual, false)
+		let slice_entry = self.stream_slice_fn(rule, slice_body, slice_finish, params, names)
+		let each_fn: Vec[Tok] = if path.each {
+			self.stream_each_fn(rule, path, view, kind, finish, slice_finish, params, names)
+		} else {
+			[]
+		}
+		let async_fns: Vec[Tok] = match async_finish {
+			f => self.stream_async_fns(rule, path, view, kind, f, params)
+			null => []
+		}
+		return display(q("
+			#helpers
+			#each_fn
+
+			#[doc = r\" Parses what `reader` yields, one item of the rule's `fold` at\"]
+			#[doc = r\" a time, in a buffer of at most `reading.max_frame` bytes past\"]
+			#[doc = r\" the start of each item, plus a block (ADR 27 §3). The answer\"]
+			#[doc = r\" is the parse of the whole input in memory; errors are at their\"]
+			#[doc = r\" offset in the stream. `context` is the parse's: its user state\"]
+			#[doc = r\" and its recoveries are there when the call returns.\"]
+			#[allow(dead_code, non_snake_case, unused_mut, unused_variables, clippy::let_unit_value)]
+			#vis fn #reader_fn<__WgS: ::std::fmt::Debug + Clone #state_bound>(
+				reader: impl ::std::io::Read,
+				context: &mut ::winnow_grammar::ParseContext<__WgS>,
+				reading: ::winnow_grammar::rt::Reading,
+				#params
+			) -> ::core::result::Result<#ret, ::winnow_grammar::ParseError> {
+				let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, _, __WgS, #reach>::new(
+					reader, context, reading, #k,
+				);
+				let __value = #body;
+				__stream.finish(#finish)?;
+				::core::result::Result::Ok(__value)
+			}
+
+			#slice_entry
+
+			#async_fns
+		", [("helpers", helpers), ("each_fn", each_fn), ("vis", vis), ("reader_fn", reader_fn), ("state_bound", state_bound), ("params", joined(params, ",")), ("ret", ret), ("kind", kind), ("reach", reach), ("k", k), ("body", body), ("finish", finish), ("slice_entry", slice_entry), ("async_fns", async_fns)]))
+	}
+
+	// `#[stream(async)]`: `parse_<rule>_reader_async`, and
+	// `parse_<rule>_reader_each_async` where the rule has `_each` entries: the
+	// reader functions over an `AsyncRefill`, for a task. Their stream is
+	// `Deferred`: a step that needs bytes it does not have stops and is
+	// called again after the read is awaited (`awaited`), so that only the
+	// read is awaited (Nikaia issue 3431). The blocking reader's body is
+	// another copy, which knows nothing of this.
+	fn stream_async_fns(mut self, rule: ref Rule, path: ref StreamPath, view: ref Vec[Tok], kind: ref Vec[Tok], finish: ref Vec[Tok], params: ref Vec[Vec[Tok]]) -> Vec[Tok] {
+		let state_bound = self.state_bound()
+		let vis = rule.vis.clone()
+		let ret = ty_toks(rule.return_type)
+		let k = usize_lit(self.edge_k)
+		let reach = bool_lit(self.reach)
+		let async_fn = ident(f"parse_{rule.name}_reader_async")
+		let reader_doc = f" [`parse_{rule.name}_reader`], reading from `source` in a task: only its reads are\n              awaited, the steps between two of them parse what has arrived. The answer\n              and the errors are those of the blocking reader."
+		self.async_body = true
+		let body = self.with_plain_calls(false, fn(mut c) {
+			let mut scratch: Vec[Tok] = []
+			c.stream_level(path, 0, view, scratch, false)
+		})
+		self.async_body = false
+		let end = awaited(true, q("__stream.chunk(&[], #finish)", [("finish", finish.clone())]))
+		let at_end = awaited(true, q("__stream.end_of_input()", []))
+		let mut each: Vec[Tok] = []
+		if path.each {
+			let each_fn = ident(f"parse_{rule.name}_reader_each_async")
+			let each_doc = f" [`parse_{rule.name}_reader_each`], reading from `source` in a task, as\n              [`parse_{rule.name}_reader_async`] does."
+			let (buf_ty, _) = self.each_buffer(path)
+			self.each_body = true
+			self.async_body = true
+			let each_body = self.with_plain_calls(false, fn(mut c) {
+				let mut scratch: Vec[Tok] = []
+				c.stream_level(path, 0, view, scratch, true)
+			})
+			self.async_body = false
+			self.each_body = false
+			self.shelf_body = false
+			let spare_async = spare_for(each_body)
+			let item = ty_toks(self.stream_item_type(path))
+			each = q("
+				#[doc = #each_doc]
+				#[allow(dead_code, non_snake_case, unused_mut, unused_variables, clippy::let_unit_value)]
+				#vis async fn #each_fn<__WgS: ::std::fmt::Debug + Clone #state_bound, __WgB>(
+					mut source: impl ::winnow_grammar::rt::AsyncRefill,
+					context: &mut ::winnow_grammar::ParseContext<__WgS>,
+					reading: ::winnow_grammar::rt::Reading,
+					#params
+					mut each: impl for<'a> FnMut(&#item) -> ::core::ops::ControlFlow<__WgB>,
+				) -> ::core::result::Result<::core::ops::ControlFlow<__WgB, #ret>, ::winnow_grammar::ParseError> {
+					let mut __broken: ::core::option::Option<__WgB> = ::core::option::Option::None;
+					let __again = false;
+					let mut __wg_spare = #spare_async;
+					let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, ::winnow_grammar::rt::stream::Deferred, __WgS, #reach #buf_ty>::new(
+						::core::default::Default::default(), context, reading, #k,
+					);
+					__stream.context().emitting = true;
+					let __value = #body;
+					#end?;
+					#at_end?;
+					::core::result::Result::Ok(::core::ops::ControlFlow::Continue(__value))
+				}
+			", [("each_doc", str_lit(each_doc)), ("vis", vis.clone()), ("each_fn", each_fn), ("state_bound", state_bound.clone()), ("params", each_followed(params, ",")), ("item", item), ("ret", ret.clone()), ("spare_async", spare_async), ("kind", kind.clone()), ("reach", reach.clone()), ("buf_ty", buf_ty), ("k", k.clone()), ("body", each_body), ("end", end.clone()), ("at_end", at_end.clone())])
+		}
+		return q("
+			#[doc = #reader_doc]
+			#[allow(dead_code, non_snake_case, unused_mut, unused_variables, clippy::let_unit_value)]
+			#vis async fn #async_fn<__WgS: ::std::fmt::Debug + Clone #state_bound>(
+				mut source: impl ::winnow_grammar::rt::AsyncRefill,
+				context: &mut ::winnow_grammar::ParseContext<__WgS>,
+				reading: ::winnow_grammar::rt::Reading,
+				#params
+			) -> ::core::result::Result<#ret, ::winnow_grammar::ParseError> {
+				let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, ::winnow_grammar::rt::stream::Deferred, __WgS, #reach>::new(
+					::core::default::Default::default(), context, reading, #k,
+				);
+				let __value = #body;
+				#end?;
+				#at_end?;
+				::core::result::Result::Ok(__value)
+			}
+
+			#each
+		", [("reader_doc", str_lit(reader_doc)), ("vis", vis), ("async_fn", async_fn), ("state_bound", state_bound), ("params", joined(params, ",")), ("ret", ret), ("kind", kind.clone()), ("reach", reach), ("k", k), ("body", body), ("end", end), ("at_end", at_end), ("each", each)])
+	}
+
+	// `parse_<rule>_slice`: the stream rule over an input all in memory, its
+	// passes those of the parse in memory (`rt::stream::slice_passes`); and
+	// in a text grammar `parse_<rule>_str`, the same over a `&str`, which is
+	// not checked as UTF-8 again. Both call one function, which takes
+	// whether the input is checked.
+	fn stream_slice_fn(mut self, rule: ref Rule, slice_body: ref Vec[Tok], slice_finish: ref Vec[Tok], params: ref Vec[Vec[Tok]], names: ref Vec[Vec[Tok]]) -> Vec[Tok] {
+		let state_bound = self.state_bound()
+		let vis = rule.vis.clone()
+		let ret = ty_toks(rule.return_type)
+		let kind = self.stream_kind()
+		let k = usize_lit(self.edge_k)
+		let reach = bool_lit(self.reach)
+		let slice_fn = ident(f"parse_{rule.name}_slice")
+		let whole_fn = ident(f"__wg_{rule.name}_whole")
+		let doc = slice_doc(f"parse_{rule.name}_reader")
+		let str_entry = self.str_entry(rule, whole_fn, q("::core::result::Result<#ret, ::winnow_grammar::ParseError>", [("ret", ret.clone())]), params, names, [])
+		let mut cloned: Vec[Vec[Tok]] = []
+		for n in names {
+			cloned.push(q("::core::clone::Clone::clone(&#n)", [("n", n.clone())]))
+		}
+		return q("
+			#[allow(dead_code, non_snake_case, unused_mut, unused_variables, clippy::let_unit_value)]
+			fn #whole_fn<__WgS: ::std::fmt::Debug + Clone #state_bound>(
+				input: &[u8],
+				checked: bool,
+				context: &mut ::winnow_grammar::ParseContext<__WgS>,
+				#params
+			) -> ::core::result::Result<#ret, ::winnow_grammar::ParseError> {
+				let mut __run = |context: &mut ::winnow_grammar::ParseContext<__WgS>, #params|
+					-> ::core::result::Result<#ret, ::winnow_grammar::ParseError>
+				{
+					let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, _, __WgS, #reach, true>::whole(
+						input, checked, context, #k,
+					);
+					let __value = #slice_body;
+					__stream.finish(#slice_finish)?;
+					::core::result::Result::Ok(__value)
+				};
+				::winnow_grammar::rt::stream::slice_passes(context, |context, _| {
+					__run(context, #cloned)
+				})
+			}
+
+			#[doc = #doc]
+			#[allow(dead_code, non_snake_case, clippy::let_unit_value)]
+			#vis fn #slice_fn<__WgS: ::std::fmt::Debug + Clone #state_bound>(
+				input: &[u8],
+				context: &mut ::winnow_grammar::ParseContext<__WgS>,
+				#params
+			) -> ::core::result::Result<#ret, ::winnow_grammar::ParseError> {
+				#whole_fn(input, false, context, #names)
+			}
+
+			#str_entry
+		", [("whole_fn", whole_fn), ("state_bound", state_bound), ("params", joined(params, ",")), ("ret", ret), ("kind", kind), ("reach", reach), ("k", k), ("slice_body", slice_body.clone()), ("slice_finish", slice_finish.clone()), ("cloned", joined(cloned, ",")), ("doc", str_lit(doc)), ("vis", vis), ("slice_fn", slice_fn), ("names", joined(names, ",")), ("str_entry", str_entry)])
+	}
+
+	// `parse_<rule>_str` / `parse_<rule>_str_each` in a text grammar: the
+	// slice entry over a `&str`, whose bytes the stream does not check as
+	// UTF-8 again. Nothing in a byte grammar.
+	fn str_entry(ref self, rule: ref Rule, whole_fn: ref Vec[Tok], ret: ref Vec[Tok], params: ref Vec[Vec[Tok]], names: ref Vec[Vec[Tok]], each: ref Vec[Vec[Tok]]) -> Vec[Tok] {
+		if self.is_bytes() {
+			return []
+		}
+		let state_bound = self.state_bound()
+		let vis = rule.vis.clone()
+		let mut str_fn = ident(f"parse_{rule.name}_str")
+		let mut slice_fn = f"parse_{rule.name}_slice"
+		let mut generics: Vec[Tok] = []
+		if each.len() > 0 {
+			str_fn = ident(f"parse_{rule.name}_str_each")
+			slice_fn = f"parse_{rule.name}_slice_each"
+			generics = q(", __WgB", [])
+		}
+		let doc = f" [`{slice_fn}`] over a `&str`: the same parse, without checking the input as\n UTF-8 again."
+		let each_arg: Vec[Tok] = if each.len() == 0 { [] } else { q("each", []) }
+		return q("
+			#[doc = #doc]
+			#[allow(dead_code, non_snake_case, clippy::let_unit_value)]
+			#vis fn #str_fn<__WgS: ::std::fmt::Debug + Clone #state_bound #generics>(
+				input: &str,
+				context: &mut ::winnow_grammar::ParseContext<__WgS>,
+				#params
+				#each
+			) -> #ret {
+				#whole_fn(input.as_bytes(), true, context, #names #each_arg)
+			}
+		", [("doc", str_lit(doc)), ("vis", vis), ("str_fn", str_fn), ("state_bound", state_bound), ("generics", generics), ("params", each_followed(params, ",")), ("each", joined(each, "")), ("ret", ret.clone()), ("whole_fn", whole_fn.clone()), ("names", each_followed(names, ",")), ("each_arg", each_arg)])
+	}
+
+	// `parse_<rule>_reader_each` of a stream rule whose fold has `each`: the
+	// reader function, showing every item to a callback.
+	fn stream_each_fn(mut self, rule: ref Rule, path: ref StreamPath, view: ref Vec[Tok], kind: ref Vec[Tok], finish: ref Vec[Tok], slice_finish: ref Vec[Tok], params: ref Vec[Vec[Tok]], names: ref Vec[Vec[Tok]]) -> Vec[Tok] {
+		let state_bound = self.state_bound()
+		let vis = rule.vis.clone()
+		let ret = ty_toks(rule.return_type)
+		let k = usize_lit(self.edge_k)
+		let reach = bool_lit(self.reach)
+		let each_fn = ident(f"parse_{rule.name}_reader_each")
+		let slice_each_fn = ident(f"parse_{rule.name}_slice_each")
+		let slice_doc = slice_doc(f"parse_{rule.name}_reader_each")
+		let (buf_ty, whole_ty) = self.each_buffer(path)
+		self.each_body = true
+		let body = self.with_plain_calls(false, fn(mut c) {
+			let mut scratch: Vec[Tok] = []
+			c.stream_level(path, 0, view, scratch, true)
+		})
+		let slice_body = self.with_plain_calls(true, fn(mut c) {
+			let mut scratch: Vec[Tok] = []
+			c.stream_level(path, 0, view, scratch, true)
+		})
+		self.held_body = true
+		let held_body = self.with_plain_calls(false, fn(mut c) {
+			let mut scratch: Vec[Tok] = []
+			c.stream_level(path, 0, view, scratch, true)
+		})
+		self.held_body = false
+		self.each_body = false
+		self.shelf_body = false
+		let item = ty_toks(self.stream_item_type(path))
+		let held = self.stream_held_fn(rule, path, held_body, finish, params)
+		let whole_each_fn = ident(f"__wg_{rule.name}_whole_each")
+		let str_each = self.str_entry(
+			rule,
+			whole_each_fn,
+			q("::core::result::Result<::core::ops::ControlFlow<__WgB, #ret>, ::winnow_grammar::ParseError>", [("ret", ret.clone())]),
+			params,
+			names,
+			[q("mut each: impl for<'a> FnMut(&#item) -> ::core::ops::ControlFlow<__WgB>,", [("item", item.clone())])],
+		)
+		let spare = spare_for(body)
+		let spare_slice = spare_for(slice_body)
+		let mut cloned: Vec[Vec[Tok]] = []
+		for n in names {
+			cloned.push(q("::core::clone::Clone::clone(&#n)", [("n", n.clone())]))
+		}
+		// The room of the steps' sinks, from one attempt to the next. An emit
+		// reaches `each` through `_state` from `emitting` on, never through
+		// the context itself; dropping `__stream` clears it again (ADR 28).
+		return q("
+			#[doc = r\" [`#reader_fn`], showing `each` every item of the fold as\"]
+			#[doc = r\" it is taken, before the fold's step takes it. `each`\"]
+			#[doc = r\" returning `Break(b)` ends the parse there - nothing after\"]
+			#[doc = r\" that item is read - with `Ok(Break(b))`; a parse that\"]
+			#[doc = r\" reads to the end is `Ok(Continue(value))`. Items are seen\"]
+			#[doc = r\" once each, in order; the grammar's fold runs as it always\"]
+			#[doc = r\" does (ADR 27 §3).\"]
+			#[allow(dead_code, non_snake_case, unused_mut, unused_variables, clippy::let_unit_value)]
+			#vis fn #each_fn<__WgS: ::std::fmt::Debug + Clone #state_bound, __WgB>(
+				reader: impl ::std::io::Read,
+				context: &mut ::winnow_grammar::ParseContext<__WgS>,
+				reading: ::winnow_grammar::rt::Reading,
+				#params_t
+				mut each: impl for<'a> FnMut(&#item) -> ::core::ops::ControlFlow<__WgB>,
+			) -> ::core::result::Result<::core::ops::ControlFlow<__WgB, #ret>, ::winnow_grammar::ParseError> {
+				let mut __broken: ::core::option::Option<__WgB> = ::core::option::Option::None;
+				let __again = false;
+				let mut __wg_spare = #spare;
+				let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, _, __WgS, #reach #buf_ty>::new(
+					reader, context, reading, #k,
+				);
+				__stream.context().emitting = true;
+				let __value = #body;
+				__stream.finish(#finish)?;
+				::core::result::Result::Ok(::core::ops::ControlFlow::Continue(__value))
+			}
+
+			#[allow(dead_code, non_snake_case, unused_mut, unused_variables, clippy::let_unit_value)]
+			fn #whole_each_fn<__WgS: ::std::fmt::Debug + Clone #state_bound, __WgB>(
+				input: &[u8],
+				checked: bool,
+				context: &mut ::winnow_grammar::ParseContext<__WgS>,
+				#params_t
+				mut each: impl for<'a> FnMut(&#item) -> ::core::ops::ControlFlow<__WgB>,
+			) -> ::core::result::Result<::core::ops::ControlFlow<__WgB, #ret>, ::winnow_grammar::ParseError> {
+				let mut __run = |context: &mut ::winnow_grammar::ParseContext<__WgS>, __again: bool, #params_j|
+					-> ::core::result::Result<::core::ops::ControlFlow<__WgB, #ret>, ::winnow_grammar::ParseError>
+				{
+					let mut __broken: ::core::option::Option<__WgB> = ::core::option::Option::None;
+					let mut __wg_spare = #spare_slice;
+					let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, _, __WgS, #reach, true #whole_ty>::whole(
+						input, checked, context, #k,
+					);
+					__stream.context().emitting = true;
+					let __value = #slice_body;
+					__stream.finish(#slice_finish)?;
+					::core::result::Result::Ok(::core::ops::ControlFlow::Continue(__value))
+				};
+				::winnow_grammar::rt::stream::slice_passes(context, |context, __again| {
+					__run(context, __again, #cloned)
+				})
+			}
+
+			#held
+
+			#[doc = #slice_doc]
+			#[allow(dead_code, non_snake_case, clippy::let_unit_value)]
+			#vis fn #slice_each_fn<__WgS: ::std::fmt::Debug + Clone #state_bound, __WgB>(
+				input: &[u8],
+				context: &mut ::winnow_grammar::ParseContext<__WgS>,
+				#params_t
+				mut each: impl for<'a> FnMut(&#item) -> ::core::ops::ControlFlow<__WgB>,
+			) -> ::core::result::Result<::core::ops::ControlFlow<__WgB, #ret>, ::winnow_grammar::ParseError> {
+				#whole_each_fn(input, false, context, #names_t each)
+			}
+
+			#str_each
+		", [("vis", vis), ("each_fn", each_fn), ("state_bound", state_bound), ("params_t", each_followed(params, ",")), ("params_j", joined(params, ",")), ("item", item), ("ret", ret), ("spare", spare), ("kind", kind.clone()), ("reach", reach), ("buf_ty", buf_ty), ("k", k), ("body", body), ("finish", finish.clone()), ("whole_each_fn", whole_each_fn), ("spare_slice", spare_slice), ("whole_ty", whole_ty), ("slice_body", slice_body), ("slice_finish", slice_finish.clone()), ("cloned", joined(cloned, ",")), ("held", held), ("slice_doc", str_lit(slice_doc)), ("slice_each_fn", slice_each_fn), ("names_t", each_followed(names, ",")), ("str_each", str_each)])
+	}
+
+	// The buffer type of the `_each` entries of `path`, as the last type
+	// arguments of the reader's `Stream` and of the one in memory: a stream
+	// whose actions shelve reads into a buffer with a store for their text,
+	// and its steps hand it on (`shelf_body`, ADR 30); any other keeps the
+	// one buffer, whose steps get nothing beside the window.
+	fn each_buffer(mut self, path: ref StreamPath) -> (Vec[Tok], Vec[Tok]) {
+		let shelving = self.shelves(path.levels[0].rule)
+		self.shelf_body = shelving
+		if shelving {
+			return (q(", false, ::winnow_grammar::rt::Shelved", []), q(", ::winnow_grammar::rt::Shelved", []))
+		}
+		return ([], [])
+	}
+
+	// `parse_<rule>_reader_each_held` and the family of its items,
+	// `<rule>_item` (`rt::HeldItem`): the reader function whose `each` gets a
+	// `rt::Hold` beside every item, to keep it past the turn (ADR 29).
+	fn stream_held_fn(ref self, rule: ref Rule, path: ref StreamPath, body: ref Vec[Tok], finish: ref Vec[Tok], params: ref Vec[Vec[Tok]]) -> Vec[Tok] {
+		let state_bound = self.state_bound()
+		let vis = rule.vis.clone()
+		let ret = ty_toks(rule.return_type)
+		let kind = self.stream_kind()
+		let k = usize_lit(self.edge_k)
+		let reach = bool_lit(self.reach)
+		let held_fn = ident(f"parse_{rule.name}_reader_each_held")
+		let family = ident(f"{rule.name}_item")
+		let item = named_type(ty_toks(self.stream_item_type(path)))
+		let n = rule.name
+		let family_doc = f" The items of [`parse_{n}_reader_each_held`] as a family over the lifetime\n              of the input they view (`winnow_grammar::rt::HeldItem`): a kept item is a\n              `winnow_grammar::rt::Kept<{n}_item>`."
+		let held_doc = f" [`parse_{n}_reader_each`], showing `each` beside every item a `Hold` on the\n              buffer it views: `hold.keep(item)` is a `Kept<{n}_item>`, the item with one\n              count on that buffer, nothing copied, that outlives the turn on this thread;\n              `kept.send()` is a `Sent<{n}_item>`, `Send` where the item is, for another. The stream does not read into what a kept item views: it\n              reads on past it, and goes on in another buffer of a pool when the one it\n              reads is full, copying there only the step it has not finished. The items\n              kept may hold at most `reading.buffers` buffers the stream has done with;\n              while they do, the parse waits for a `Sent` to be dropped - keep more on the\n              parse's own thread and it fails, rather than wait for good: stay under the bound by keeping there\n              only items that began within `(reading.buffers - 1) * reading.block / 2` bytes\n              before the item just shown. A value an action between two\n              steps emits comes with a hold on no buffer: it must not borrow (ADR 29)."
+		let spare_held = spare_for(body)
+		return q("
+			#[doc = #family_doc]
+			#[allow(non_camel_case_types, dead_code)]
+			#vis struct #family {}
+
+			impl ::winnow_grammar::rt::HeldItem for #family {
+				type Of<'a> = #item;
+				fn shorten<'s>(item: &'s Self::Of<'static>) -> &'s Self::Of<'s> {
+					item
+				}
+			}
+
+			#[doc = #held_doc]
+			#[allow(dead_code, non_snake_case, unused_mut, unused_variables, clippy::let_unit_value)]
+			#vis fn #held_fn<__WgS: ::std::fmt::Debug + Clone #state_bound, __WgB>(
+				reader: impl ::std::io::Read,
+				context: &mut ::winnow_grammar::ParseContext<__WgS>,
+				reading: ::winnow_grammar::rt::Reading,
+				#params
+				mut each: impl for<'a> FnMut(&#item, ::winnow_grammar::rt::Hold<'a, #family>) -> ::core::ops::ControlFlow<__WgB>,
+			) -> ::core::result::Result<::core::ops::ControlFlow<__WgB, #ret>, ::winnow_grammar::ParseError> {
+				let mut __broken: ::core::option::Option<__WgB> = ::core::option::Option::None;
+				let mut __wg_spare = #spare_held;
+				let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, _, __WgS, #reach, false, ::winnow_grammar::rt::Pool>::new(
+					reader, context, reading, #k,
+				);
+				__stream.context().emitting = true;
+				let __value = #body;
+				__stream.finish(#finish)?;
+				::core::result::Result::Ok(::core::ops::ControlFlow::Continue(__value))
+			}
+		", [("family_doc", str_lit(family_doc)), ("vis", vis), ("family", family), ("item", item), ("held_doc", str_lit(held_doc)), ("held_fn", held_fn), ("state_bound", state_bound), ("params", each_followed(params, ",")), ("ret", ret), ("spare_held", spare_held), ("kind", kind), ("reach", reach), ("k", k), ("body", body.clone()), ("finish", finish.clone())])
+	}
+
+	// The code of level `j` of the path, as a block whose value is the value
+	// of the rule; its step functions go to `helpers`.
+	fn stream_level(mut self, path: ref StreamPath, j: i64, view: ref Vec[Tok], mut helpers: Vec[Tok], each: bool) -> Vec[Tok] {
+		let level = path.levels[j]
+		let rule = self.rule(level.rule)
+		let v = rule.variants[0]
+		let at = level.at
+		let (prefix, prefix_cut) = self.stream_prefix(path, j, view, helpers)
+		// `_each`: a prefix and a suffix hand what they emitted to `each`
+		// inside their step (`step_call`), the action right after it returned.
+		let item = self.stream_item_type(path)
+
+		// --- The element at `at`: the next rule's level, or the fold.
+		let mut middle: Vec[Tok] = []
+		let mut middle_value: Vec[Tok]? = null
+		if j + 1 < path.levels.len() {
+			let inner = self.stream_level(path, j + 1, view, helpers, each)
+			let ty = self.rule(path.levels[j + 1].rule).return_type.clone()
+			middle = q("let __path: #ty = #inner;", [("ty", ty_toks(ty)), ("inner", inner)])
+			middle_value = ty
+		} else {
+			middle = self.stream_fold(path, j, view, helpers, each)
+		}
+		let mut binding: String? = null
+		let mut path_param: Vec[Tok]? = null
+		match v.pattern[at] {
+			ModelPattern::RuleCall(b, _, _, _) => {
+				binding = b?.clone()
+				path_param = middle_value
+			}
+			ModelPattern::Fold(f) => binding = f.binding?.clone()
+			else => {}
+		}
+		// The value at `at` under its name: for the suffix of a rule that
+		// continues in a call, and for the action.
+		let bind_path: Vec[Tok] = match binding {
+			b => q("let #b = __path;", [("b", ident(b))])
+			null => []
+		}
+		let suffix = self.stream_suffix(path, j, view, helpers, binding, path_param)
+
+		// --- The action, between steps, with the context.
+		let ret = ty_toks(rule.return_type)
+		let action = if v.is_explicit { q("{ #action }", [("action", v.action.clone())]) } else { v.action.clone() }
+		// A cut before `at` is one scope from the prefix through the suffix,
+		// as the rule's sequence is in memory: what it set aside competes
+		// again once the suffix matched (`Stream::cut_end`).
+		let mut scope_begin: Vec[Tok] = []
+		let mut scope_end: Vec[Tok] = []
+		if prefix_cut {
+			let depth = ident("__wg_stream_cut")
+			scope_begin = q("let #depth = __stream.cut_depth();", [("depth", depth.clone())])
+			scope_end = q("__stream.cut_end(#depth);", [("depth", depth)])
+		}
+		// The action names `_state` as an action in memory does: the binding
+		// is the user's, not the macro's.
+		let state = ident("_state")
+		// `_each`: the action emits into a sink of its own, typed by the
+		// items, handed to `each` once it returned (ADR 28).
+		let see_owned = if self.held_body {
+			q("each(&__e, ::winnow_grammar::rt::Hold::owned())", [])
+		} else {
+			q("::winnow_grammar::rt::stream::see(__again, &mut each, &__e)", [])
+		}
+		let mut bind_state: Vec[Tok] = []
+		let mut deliver: Vec[Tok] = []
+		if each {
+			let elided = elided_type(ty_toks(item))
+			// Between steps no window is lent: a shelve gives its text back
+			// (ADR 30).
+			bind_state = q("
+				let mut __wg_emitting: ::winnow_grammar::Emitting<_, #elided> = ::winnow_grammar::Emitting {
+					cx: __stream.context(),
+					sink: ::winnow_grammar::Sink::from_spare(&mut __wg_spare),
+					shelf: (),
+				};
+				let #state = &mut ::winnow_grammar::Act(&mut __wg_emitting);
+			", [("elided", elided), ("state", state)])
+			deliver = q("
+				let mut __wg_sink = __wg_emitting.sink;
+				for __e in __wg_sink.drain() {
+					if let ::core::ops::ControlFlow::Break(__b) = #see_owned {
+						return ::core::result::Result::Ok(::core::ops::ControlFlow::Break(__b));
+					}
+				}
+				__wg_sink.recycle(&mut __wg_spare);
+			", [("see_owned", see_owned)])
+		} else {
+			bind_state = q("let #state = __stream.context();", [("state", state)])
+		}
+		return q("
+			{
+				#scope_begin
+				#prefix
+				#middle
+				#bind_path
+				#suffix
+				#scope_end
+				#bind_state
+				let __r: ::winnow::Result<#ret, ::winnow::error::ErrMode<::winnow_grammar::ParseError>> =
+					(|| ::core::result::Result::Ok(#action))();
+				let __level = match __r {
+					::core::result::Result::Ok(v) => v,
+					::core::result::Result::Err(e) => {
+						return ::core::result::Result::Err(::winnow_grammar::rt::stream::action_error(e))
+					}
+				};
+				#deliver
+				__level
+			}
+		", [("scope_begin", scope_begin), ("prefix", prefix), ("middle", middle), ("bind_path", bind_path), ("suffix", suffix), ("scope_end", scope_end), ("bind_state", bind_state), ("ret", ret), ("action", action), ("deliver", deliver)])
+	}
+
+	// The prefix step of level `j`: the entry point's skip at the top, the
+	// rule's own at its start, its elements before `at`, and the skip before
+	// the element at `at`. Its function goes to `helpers`; returned are the
+	// statement that runs it and whether it has a cut.
+	fn stream_prefix(mut self, path: ref StreamPath, j: i64, view: ref Vec[Tok], mut helpers: Vec[Tok]) -> (Vec[Tok], bool) {
+		let ws = self.ws()
+		let level = path.levels[j]
+		let rule = self.rule(level.rule)
+		let v = rule.variants[0]
+		let at = level.at
+		let lexical = rule.is_lexical
+		let input = ident(self.input_ident)
+		let skip = q("::winnow_grammar::rt::skip_trivia(#ws, #input)?;", [("ws", ws), ("input", input.clone())])
+		let params = value_params(rule)
+		let prefix_fn = self.step_name(f"__stream_{path.levels[0].rule}_{j}_prefix")
+		let mut steps: Vec[Tok] = []
+		if j == 0 {
+			append(steps, skip)
+		}
+		if !lexical {
+			append(steps, skip)
+		}
+		// A cut here holds into the suffix, so its scope is not closed here:
+		// the driver closes it after the suffix (`scope_begin`/`scope_end`).
+		let before = patterns_in(v.pattern, 0, at)
+		append(steps, self.generate_sequence_steps_unscoped(before, false, lexical))
+		// The skip before the element at `at`: under the prefix's cut, if it
+		// has one, as in memory.
+		let prefix_cut = any_cut(before)
+		if !lexical && at > 0 {
+			append(steps, self.skip_stmt(input, prefix_cut))
+		}
+		let next_params: Vec[(String, Vec[Tok])] = if j + 1 < path.levels.len() {
+			value_params(self.rule(path.levels[j + 1].rule))
+		} else {
+			[]
+		}
+		let mut next_args: Vec[Vec[Tok]] = []
+		if j + 1 < path.levels.len() {
+			match v.pattern[at] {
+				ModelPattern::RuleCall(_, _, _, args) => {
+					for a in args {
+						next_args.push(self.generate_argument_expr(a, lexical))
+					}
+				}
+				else => {}
+			}
+		}
+		let c_names = stream_names(level.carried)
+		let c_types = types(level.carried)
+		let a_types = types(next_params)
+		let p_typed = typed(params)
+		let input_ty = self.input_ty()
+		let rt_error = self.rt_error()
+		let state_bound = self.state_bound()
+		let emits_bound = self.path_emits_bound(path)
+		self.current_rule = level.rule.clone()
+		append(helpers, q("
+			#[allow(dead_code, non_snake_case, unused_variables, unused_mut, clippy::let_unit_value)]
+			fn #prefix_fn<'a, __WgC: ::winnow_grammar::Ctx<State: ::std::fmt::Debug + Clone #state_bound> #emits_bound, __WgEr: #rt_error>(
+				#input: &mut #input_ty,
+				#p_typed
+			) -> ::winnow::Result<((#c_types), (#a_types)), ::winnow::error::ErrMode<__WgEr>> {
+				use ::winnow::Parser;
+				use ::winnow::prelude::*;
+				#steps
+				::core::result::Result::Ok(((#c_names), (#next_args)))
+			}
+		", [("prefix_fn", prefix_fn.clone()), ("state_bound", state_bound), ("emits_bound", emits_bound), ("rt_error", rt_error), ("input", input), ("input_ty", input_ty), ("p_typed", joined(p_typed, ",")), ("c_types", each_followed(c_types, ",")), ("a_types", each_followed(a_types, ",")), ("steps", steps), ("c_names", each_followed(c_names, ",")), ("next_args", each_followed(next_args, ","))]))
+		let a_names = stream_names(next_params)
+		let rules = path_rules(path, j)
+		let prefix_call = step_call(view, prefix_fn, clones(params), self.plain_calls, self.each_body, self.held_body, self.shelf_body)
+		let prefix_keep = step_keep(self.stream_kind(), view, prefix_fn, clones(params), self.async_body)
+		let stopped = chunk_stopped(self.each_body)
+		let chunk = chunk_fn(self.each_body)
+		let step = awaited(self.async_body, q("__stream.#chunk(&[#rules], #prefix_call, #prefix_keep)", [("chunk", chunk), ("rules", joined(rules, ",")), ("prefix_call", prefix_call), ("prefix_keep", prefix_keep)]))
+		let prefix = q("
+			let __wg_chunk = #step;
+			#stopped
+			let ((#c_names), (#a_names)) = __wg_chunk?;
+		", [("step", step), ("stopped", stopped), ("c_names", each_followed(c_names, ",")), ("a_names", each_followed(a_names, ","))])
+		return (prefix, prefix_cut)
+	}
+
+	// The suffix step of level `j`: its elements after `at`, after the skip
+	// before the first. It takes the rule's parameters, what the prefix
+	// carried and the value at `at` (when that is bound and is the next
+	// level's); its function goes to `helpers`, the statement that runs it
+	// is returned.
+	fn stream_suffix(mut self, path: ref StreamPath, j: i64, view: ref Vec[Tok], mut helpers: Vec[Tok], binding: String?, path_param: Vec[Tok]?) -> Vec[Tok] {
+		let level = path.levels[j]
+		let rule = self.rule(level.rule)
+		let v = rule.variants[0]
+		let at = level.at
+		let lexical = rule.is_lexical
+		let input = ident(self.input_ident)
+		let suffix_fn = self.step_name(f"__stream_{path.levels[0].rule}_{j}_suffix")
+		let suffix_pats = patterns_in(v.pattern, at + 1, v.pattern.len())
+		let cut = any_cut(patterns_in(v.pattern, 0, at + 1))
+		let mut steps: Vec[Tok] = []
+		if !lexical && suffix_pats.len() > 0 {
+			append(steps, self.skip_stmt(input, cut))
+		}
+		append(steps, self.generate_sequence_steps(suffix_pats, cut, lexical))
+		let r_names = stream_names(level.returned)
+		let r_types = types(level.returned)
+		let mut s_in = value_params(rule)
+		for c in level.carried {
+			s_in.push(c.clone())
+		}
+		match (binding, path_param) {
+			(null, _) => {}
+			(_, null) => {}
+			(b, ty) => s_in.push((b.clone(), ty.clone()))
+		}
+		let s_typed = typed(s_in)
+		let input_ty = self.input_ty()
+		let rt_error = self.rt_error()
+		let state_bound = self.state_bound()
+		let emits_bound = self.path_emits_bound(path)
+		self.current_rule = level.rule.clone()
+		append(helpers, q("
+			#[allow(dead_code, non_snake_case, unused_variables, unused_mut, clippy::let_unit_value)]
+			fn #suffix_fn<'a, __WgC: ::winnow_grammar::Ctx<State: ::std::fmt::Debug + Clone #state_bound> #emits_bound, __WgEr: #rt_error>(
+				#input: &mut #input_ty,
+				#s_typed
+			) -> ::winnow::Result<(#r_types), ::winnow::error::ErrMode<__WgEr>> {
+				use ::winnow::Parser;
+				use ::winnow::prelude::*;
+				#steps
+				::core::result::Result::Ok((#r_names))
+			}
+		", [("suffix_fn", suffix_fn.clone()), ("state_bound", state_bound), ("emits_bound", emits_bound), ("rt_error", rt_error), ("input", input), ("input_ty", input_ty), ("s_typed", joined(s_typed, ",")), ("r_types", each_followed(r_types, ",")), ("steps", steps), ("r_names", each_followed(r_names, ","))]))
+		let rules = path_rules(path, j)
+		let suffix_call = step_call(view, suffix_fn, clones(s_in), self.plain_calls, self.each_body, self.held_body, self.shelf_body)
+		let suffix_keep = step_keep(self.stream_kind(), view, suffix_fn, clones(s_in), self.async_body)
+		let stopped = chunk_stopped(self.each_body)
+		let chunk = chunk_fn(self.each_body)
+		let step = awaited(self.async_body, q("__stream.#chunk(&[#rules], #suffix_call, #suffix_keep)", [("chunk", chunk), ("rules", joined(rules, ",")), ("suffix_call", suffix_call), ("suffix_keep", suffix_keep)]))
+		return q("
+			let __wg_chunk = #step;
+			#stopped
+			let (#r_names) = __wg_chunk?;
+		", [("step", step), ("stopped", stopped), ("r_names", each_followed(r_names, ","))])
+	}
+
+	// Emits the two helpers of a streamed fold: the item parser (with the
+	// separator before it, past the first item) and the identity function
+	// that makes the step take items of any buffer's lifetime. Returns
+	// whether the step changes its accumulator in place.
+	fn stream_fold_fns(mut self, stream_rule: String, item_rule: String, pattern: ref ModelPattern, sep: ModelPattern?, step: ref Vec[Tok], lexical: bool, mut helpers: Vec[Tok]) -> bool {
+		let ws = self.ws()
+		let item_rule = self.rule(item_rule)
+		let input = ident(self.input_ident)
+		let input_ty = self.input_ty()
+		let rt_error = self.rt_error()
+		let state_bound = self.state_bound()
+		let mut emits_bound: Vec[Tok] = []
+		for t in self.rule_emit_items(stream_rule) {
+			append(emits_bound, q("+ ::winnow_grammar::Emits<#t>", [("t", ty_toks(t))]))
+		}
+		append(emits_bound, self.shelves_bound(stream_rule))
+		let item_ret = ty_toks(item_rule.return_type)
+		let item_inner = self.inner_name(item_rule.name, self.edge_copy())
+		let item_fn = self.step_name(f"__stream_{stream_rule}_item")
+		let step_fn = self.step_name(f"__stream_{stream_rule}_step")
+		let mut a_typed: Vec[Vec[Tok]] = []
+		let mut a_cloned: Vec[Vec[Tok]] = []
+		let mut i = 0
+		for p in item_rule.params {
+			let t = p.ty?.clone() ?? panic("value parameter")
+			let a = ident(f"__a{i}")
+			a_typed.push(q("#a: #t", [("a", a.clone()), ("t", ty_toks(t))]))
+			a_cloned.push(q("::core::clone::Clone::clone(&#a)", [("a", a)]))
+			i += 1
+		}
+		let skip: Vec[Tok] = if lexical { [] } else { q("::winnow_grammar::rt::skip_trivia(#ws, #input)?;", [("ws", ws), ("input", input.clone())]) }
+		// A separator comes before every item but the first, and is taken
+		// only with the item after it, as in memory.
+		let sep_param: Vec[Tok] = if sep != null { q("__sep: bool,", []) } else { [] }
+		let sep_parse: Vec[Tok] = match sep {
+			s => {
+				let sep_parser = self.generate_parser_expr(s, lexical, true)
+				q("
+					if __sep {
+						#skip
+						let mut __s = #sep_parser;
+						::winnow::Parser::parse_next(&mut __s, #input)?;
+					}
+				", [("skip", skip.clone()), ("sep_parser", sep_parser), ("input", input.clone())])
+			}
+			null => []
+		}
+		let item_parser = self.edge(q("(|i: &mut #input_ty| #item_inner(i, #args))", [("input_ty", input_ty.clone()), ("item_inner", item_inner), ("args", joined(a_cloned, ","))]), pattern)
+		// A step whose accumulator is written `&mut` changes it in place, as
+		// in the fold everywhere else (ADR 24 §11).
+		let in_place = closure_takes_mut_ref(step)
+		let step_bound = if in_place {
+			q("for<'a> FnMut(&mut A, #item_ret)", [("item_ret", item_ret.clone())])
+		} else {
+			q("for<'a> FnMut(A, #item_ret) -> A", [("item_ret", item_ret.clone())])
+		}
+		append(helpers, q("
+			#[allow(dead_code, non_snake_case, unused_variables, unused_mut)]
+			fn #item_fn<'a, __WgC: ::winnow_grammar::Ctx<State: ::std::fmt::Debug + Clone #state_bound> #emits_bound, __WgEr: #rt_error>(
+				#input: &mut #input_ty,
+				#sep_param
+				#a_typed
+			) -> ::winnow::Result<#item_ret, ::winnow::error::ErrMode<__WgEr>> {
+				use ::winnow::Parser;
+				#sep_parse
+				#skip
+				let mut __p = #item_parser;
+				::winnow::Parser::parse_next(&mut __p, #input)
+			}
+
+			#[doc = r\" Makes the step take an item of any input's lifetime: the\"]
+			#[doc = r\" items of a stream come from many buffers.\"]
+			#[allow(dead_code, non_snake_case)]
+			fn #step_fn<A, F: #step_bound>(_: &::core::option::Option<A>, f: F) -> F {
+				f
+			}
+		", [("item_fn", item_fn), ("state_bound", state_bound), ("emits_bound", emits_bound), ("rt_error", rt_error), ("input", input), ("input_ty", input_ty), ("sep_param", sep_param), ("a_typed", joined(a_typed, ",")), ("item_ret", item_ret), ("sep_parse", sep_parse), ("skip", skip), ("item_parser", item_parser), ("step_fn", step_fn), ("step_bound", step_bound)]))
+		return in_place
+	}
+
+	// The fold of the last rule of the path: `__path` is its value.
+	fn stream_fold(mut self, path: ref StreamPath, j: i64, view: ref Vec[Tok], mut helpers: Vec[Tok], each: bool) -> Vec[Tok] {
+		let level = path.levels[j]
+		let rule = self.rule(level.rule)
+		let stream_rule = path.levels[0].rule
+		let lexical = rule.is_lexical
+		let rules = path_rules(path, j)
+		let fold: Fold = match rule.variants[0].pattern[level.at] {
+			ModelPattern::Fold(f) => f.clone()
+			else => panic("the model checked that the path ends in a fold")
+		}
+		let (item_rule, call_args) = match fold.pattern {
+			ModelPattern::RuleCall(_, rule_path, _, args) => (last_segment(rule_path), args.clone())
+			else => panic("the model checked that a streamed fold's item is a rule call")
+		}
+		let item_fn = self.step_name(f"__stream_{stream_rule}_item")
+		let step_fn = self.step_name(f"__stream_{stream_rule}_step")
+		let held_view = self.held_view()
+		let in_place = self.stream_fold_fns(stream_rule, item_rule, fold.pattern, fold.sep, fold.step, lexical, helpers)
+		let sep_arg: Vec[Tok] = if fold.sep != null { q("__item > 1,", []) } else { [] }
+		let mut args: Vec[Vec[Tok]] = []
+		for a in call_args {
+			args.push(self.generate_argument_expr(a, lexical))
+		}
+		let apply = if in_place {
+			q("__step(__acc.as_mut().expect(\"the accumulator is there\"), __v);", [])
+		} else {
+			q("
+				let __a = __acc.take().expect(\"the accumulator is there\");
+				__acc = ::core::option::Option::Some(__step(__a, __v));
+			", [])
+		}
+		let held = self.held_body
+		// Where no action below the stream rule emits or shelves, an item
+		// parses on the window as it is: no `Emitting` context, no sink to
+		// drain and give back. Wrapped, every item paid for both - about 60
+		// instructions an item, a fifth of a short item's step (Nikaia
+		// issue 3469).
+		let sink = each && (self.rule_emit_items(stream_rule).len() > 0 || self.shelf_body)
+		let (tap, untap, stopped) = each_tap(each, sink, held)
+		let shelf_param = shelf_param(held, self.shelf_body)
+		let (bounds, at_max, short) = fold_bounds(fold.computed, fold.min, fold.max, self.async_body)
+		let item_keep = item_keep(
+			self.stream_kind(),
+			view,
+			item_fn,
+			sep_arg,
+			args,
+			at_max_check(fold.computed, fold.max, q("()", [])),
+			self.async_body,
+		)
+		// The step is always taken into the reader's loop: called, it was a
+		// frame of its own around the item rule every item, once that rule's
+		// tracked copy had one caller and was taken into it. Its fast pass
+		// runs with `EdgeEmpty`, so that what the tracked copy reaches is
+		// compiled apart from the plain copy (ADR 27 §3, *Per-mode copies*).
+		let parse_item = self.item_parse(sink, item_fn, sep_arg, args)
+		let items = q("
+			__stream.items(&[#rules], &mut __n, #[inline(always)] |input: &mut #held_view, pass: &::winnow_grammar::rt::stream::Pass, __item: usize, #shelf_param| {
+				#at_max
+				#parse_item
+				if ::winnow_grammar::rt::stream::commit(input, pass) {
+					#tap
+					#apply
+					::core::result::Result::Ok(true)
+				} else {
+					#untap
+					::core::result::Result::Ok(false)
+				}
+			}, #item_keep)
+		", [("rules", joined(rules, ",")), ("held_view", held_view), ("shelf_param", shelf_param), ("at_max", at_max), ("parse_item", parse_item), ("tap", tap), ("apply", apply), ("untap", untap), ("item_keep", item_keep)])
+		let items_code = items_loop(self.async_body, items)
+		return q("
+			#bounds
+			let mut __acc = ::core::option::Option::Some((#init)());
+			let mut __step = #step_fn(&__acc, #step);
+			let mut __n = 0usize;
+			#items_code
+			#stopped
+			#short
+			let __path = __acc.take().expect(\"the accumulator is there\");
+		", [("bounds", bounds), ("init", expr_toks(fold.init)), ("step_fn", step_fn), ("step", expr_toks(fold.step)), ("items_code", items_code), ("stopped", stopped), ("short", short)])
+	}
+
+	// The item step's call of its item function, binding `__v`. Under
+	// `_each`, where an action below the stream rule emits or shelves
+	// (`sink`), the item parses with a sink for what its actions emit, typed
+	// by the items with the window's lifetime, bound as `__wg_sink`; the tap
+	// hands it to `each` before the item, where the fold takes it (ADR 28).
+	fn item_parse(ref self, sink: bool, item_fn: ref Vec[Tok], sep_arg: ref Vec[Tok], args: ref Vec[Vec[Tok]]) -> Vec[Tok] {
+		let plain_item = self.plain_item_call(item_fn, sep_arg, args)
+		let parse = q("
+			#plain_item if pass.diagnose() {
+				#item_fn::<_, ::winnow_grammar::ParseError>(input, #sep_arg #args)
+					.map_err(::winnow_grammar::rt::stream::Fail::from)?
+			} else {
+				#item_fn::<_, ::winnow_grammar::rt::stream::EdgeEmpty>(input, #sep_arg #args)
+					.map_err(::winnow_grammar::rt::stream::Fail::from)?
+			}
+		", [("plain_item", plain_item), ("item_fn", item_fn.clone()), ("sep_arg", sep_arg.clone()), ("args", joined(args, ","))])
+		if sink {
+			let shelf = shelf_arg(self.shelf_body)
+			// An item that fails gives the room back too: at the end of every
+			// window one does.
+			return q("
+				let (__r, mut __wg_sink) = ::winnow_grammar::rt::stream::emitting(input, &mut __wg_spare, #shelf, #[inline(always)] |input| {
+					::core::result::Result::<_, ::winnow_grammar::rt::stream::Fail>::Ok(#parse)
+				});
+				let __v = match __r {
+					::core::result::Result::Ok(__v) => __v,
+					::core::result::Result::Err(__e) => {
+						__wg_sink.recycle(&mut __wg_spare);
+						return ::core::result::Result::Err(__e);
+					}
+				};
+			", [("shelf", shelf), ("parse", parse)])
+		}
+		return q("let __v = #parse;", [("parse", parse)])
+	}
+
+	// With the input all there, the item function from the plain rules, as
+	// for a step (`step_call`): the start of an `if … else` before the
+	// tracked calls, or nothing where the grammar has one copy.
+	fn plain_item_call(ref self, item_fn: ref Vec[Tok], sep_arg: ref Vec[Tok], args: ref Vec[Vec[Tok]]) -> Vec[Tok] {
+		if !self.plain_items {
+			return []
+		}
+		let fp = ident(f"{display(item_fn)}_plain")
+		return q("
+			if pass.last() {
+				if pass.diagnose() {
+					#fp::<_, ::winnow_grammar::ParseError>(input, #sep_arg #args)
+						.map_err(::winnow_grammar::rt::stream::Fail::from)?
+				} else {
+					#fp::<_, ::winnow::error::EmptyError>(input, #sep_arg #args)
+						.map_err(::winnow_grammar::rt::stream::Fail::from)?
+				}
+			} else
+		", [("fp", fp), ("sep_arg", sep_arg.clone()), ("args", joined(args, ","))])
+	}
+
+	// The type of the items of a path's fold: its item rule's.
+	pub fn stream_item_type(ref self, path: ref StreamPath) -> Vec[Tok] {
+		let level = path.levels.last() ?? panic("a path has a level")
+		let pattern: ModelPattern = match self.rule(level.rule).variants[0].pattern[level.at] {
+			ModelPattern::Fold(f) => f.pattern.clone()
+			else => panic("the model checked that the path ends in a fold")
+		}
+		let rule_path: Vec[Tok] = match pattern {
+			ModelPattern::RuleCall(_, p, _, _) => p.clone()
+			else => panic("the model checked that a streamed fold's item is a rule call")
+		}
+		return self.rule(last_segment(rule_path)).return_type.clone()
+	}
+
+	// The stream's `rt::stream::Kind`.
+	fn stream_kind(ref self) -> Vec[Tok] {
+		if self.is_bytes() {
+			return q("::winnow_grammar::rt::stream::Bytes", [])
+		}
+		return q("::winnow_grammar::rt::stream::Text", [])
+	}
+
+	// The input of the item loop: it holds the context for the window's
+	// length (`rt::stream::Held`), so that the loop keeps its fields at fixed
+	// places instead of behind the pointer it is lent through.
+	fn held_view(ref self) -> Vec[Tok] {
+		if self.is_bytes() {
+			return q("::winnow_grammar::ParseBytes<'_, __WgS>", [])
+		}
+		return q("::winnow_grammar::ParseInput<'_, __WgS>", [])
+	}
+
+	// The input of one step.
+	fn stream_view(ref self) -> Vec[Tok] {
+		if self.is_bytes() {
+			return q("::winnow_grammar::ParseBytesOf<'_, &mut ::winnow_grammar::ParseContext<__WgS>>", [])
+		}
+		return q("::winnow_grammar::ParseInputOf<'_, &mut ::winnow_grammar::ParseContext<__WgS>>", [])
+	}
+
+	fn rule(ref self, name: String) -> Rule {
+		for r in self.grammar_.rules {
+			if r.name == name {
+				return r.clone()
+			}
+		}
+		panic("the model checked the path")
+	}
+}
+
+// The helper every reader's steps end with: the skip of the trivia after the
+// last element (the closure `end_def` of `generate_stream_fns`).
+fn end_def(end_fn: ref Vec[Tok], ws: ref Vec[Tok], state_bound: ref Vec[Tok], emits_bound: ref Vec[Tok], rt_error: ref Vec[Tok], input_ty: ref Vec[Tok]) -> Vec[Tok] {
+	return q("
+		#[allow(dead_code, non_snake_case)]
+		fn #end_fn<'a, __WgC: ::winnow_grammar::Ctx<State: ::std::fmt::Debug + Clone #state_bound> #emits_bound, __WgEr: #rt_error>(
+			input: &mut #input_ty,
+		) -> ::winnow::Result<(), ::winnow::error::ErrMode<__WgEr>> {
+			::winnow_grammar::rt::skip_trivia(#ws, input)
+		}
+	", [("end_fn", end_fn.clone()), ("state_bound", state_bound.clone()), ("emits_bound", emits_bound.clone()), ("rt_error", rt_error.clone()), ("input_ty", input_ty.clone()), ("ws", ws.clone())])
+}
+
+// What `Stream::finish` runs: the end step's call and its replay (the
+// closure `finish` of `generate_stream_fns`).
+fn finish_of(kind: ref Vec[Tok], view: ref Vec[Tok], end_fn: ref Vec[Tok], plain: bool, send: bool) -> Vec[Tok] {
+	let call = step_call(view, end_fn, [], plain, false, false, false)
+	let keep = step_keep(kind, view, end_fn, [], send)
+	return q("#call, #keep", [("call", call), ("keep", keep)])
+}
+
+// The patterns `from..<to` of a sequence (`&v.pattern[from..to]`).
+fn patterns_in(ps: ref Vec[ModelPattern], from: i64, to: i64) -> Vec[ModelPattern] {
+	let mut out: Vec[ModelPattern] = []
+	let mut i = from
+	while i < to {
+		out.push(ps[i].clone())
+		i += 1
+	}
+	return out
+}
+
+// `ps.iter().any(|p| matches!(p, ModelPattern::Cut(_)))`.
+fn any_cut(ps: ref Vec[ModelPattern]) -> bool {
+	for p in ps {
+		match p {
+			ModelPattern::Cut => return true
+			else => {}
+		}
+	}
+	return false
+}
+
+// `rule_path.segments.last().ident`: the last identifier of a path.
+fn last_segment(path: ref Vec[Tok]) -> String {
+	let mut name = String()
+	for t in path {
+		match t {
+			Tok::Ident(s) => name = s.clone()
+			else => {}
+		}
+	}
+	return name
+}
+
+// `syn::Expr::Closure(c)` whose first input is `pat: &mut T` (a
+// `syn::Pat::Type` whose type is a reference with `mut`).
+fn closure_takes_mut_ref(step: ref Vec[Tok]) -> bool {
+	let n = step.len()
+	let mut i = 0
+	// `for<'a>`, then `const`, `static`, `async`, `move`.
+	if i < n && is_ident(step[i], "for") && i + 1 < n && is_punct_tok(step[i + 1], "<") {
+		i += 2
+		let mut depth = 1
+		while i < n && depth > 0 {
+			if is_punct_tok(step[i], "<") {
+				depth += 1
+			} else if is_punct_tok(step[i], ">") {
+				depth -= 1
+			}
+			i += 1
+		}
+	}
+	while i < n && (is_ident(step[i], "const") || is_ident(step[i], "static") || is_ident(step[i], "async") || is_ident(step[i], "move")) {
+		i += 1
+	}
+	if i >= n || !is_punct_tok(step[i], "|") {
+		return false
+	}
+	// `||`: no inputs.
+	match step[i] {
+		Tok::Punct(_, joint) => if joint && i + 1 < n && is_punct_tok(step[i + 1], "|") {
+			return false
+		}
+		else => {}
+	}
+	i += 1
+	// The first input's pattern, up to its `:` (not a `::`), or its end.
+	let mut colon = -1
+	while i < n {
+		let t = step[i]
+		if is_punct_tok(t, "|") || is_punct_tok(t, ",") {
+			break
+		}
+		match t {
+			Tok::Punct(p, joint) => if p == ":" {
+				if joint {
+					// `::` of a path: skip both.
+					i += 2
+					continue
+				}
+				colon = i
+			}
+			else => {}
+		}
+		if colon >= 0 {
+			break
+		}
+		i += 1
+	}
+	if colon < 0 {
+		return false
+	}
+	let mut k = colon + 1
+	if k >= n || !is_punct_tok(step[k], "&") {
+		return false
+	}
+	k += 1
+	// `&'a mut`
+	if k < n && is_punct_tok(step[k], "'") {
+		k += 2
+	}
+	return k < n && is_ident(step[k], "mut")
+}
+
+// --- The free functions of stream.rs ---------------------------------------
+
+// How a reader function starts `__wg_spare`, the room of its steps' sinks:
+// from the thread's keep (`Spare::kept`) where `body` uses it, and empty
+// where it does not - a parse with no sink, a fold only, would reach the
+// thread's keep for nothing, at every parse.
+fn spare_for(body: ref Vec[Tok]) -> Vec[Tok] {
+	if names(body, "__wg_spare") {
+		return q("::winnow_grammar::Spare::kept()", [])
+	}
+	return q("::winnow_grammar::Spare::new()", [])
+}
+
+// The parameters of a rule on a stream path, which are all values: name and
+// type (`Value`).
+fn value_params(rule: ref Rule) -> Vec[(String, Vec[Tok])] {
+	let mut out: Vec[(String, Vec[Tok])] = []
+	for p in rule.params {
+		let t = p.ty?.clone() ?? panic("value parameter")
+		out.push((p.name.clone(), t))
+	}
+	return out
+}
+
+// `name: Type` for each value, as parameters.
+fn typed(vals: ref Vec[(String, Vec[Tok])]) -> Vec[Vec[Tok]] {
+	let mut out: Vec[Vec[Tok]] = []
+	for (n, t) in vals {
+		out.push(q("#n: #t", [("n", ident(n)), ("t", ty_toks(t))]))
+	}
+	return out
+}
+
+// The names of the values (`names` of stream.rs).
+fn stream_names(vals: ref Vec[(String, Vec[Tok])]) -> Vec[Vec[Tok]] {
+	let mut out: Vec[Vec[Tok]] = []
+	for (n, _) in vals {
+		out.push(ident(n))
+	}
+	return out
+}
+
+// The types of the values.
+fn types(vals: ref Vec[(String, Vec[Tok])]) -> Vec[Vec[Tok]] {
+	let mut out: Vec[Vec[Tok]] = []
+	for (_, t) in vals {
+		out.push(ty_toks(t))
+	}
+	return out
+}
+
+// A clone of each value, as arguments.
+fn clones(vals: ref Vec[(String, Vec[Tok])]) -> Vec[Vec[Tok]] {
+	let mut out: Vec[Vec[Tok]] = []
+	for (n, _) in vals {
+		out.push(q("::core::clone::Clone::clone(&#n)", [("n", ident(n))]))
+	}
+	return out
+}
+
+// The rules of the path down to level `j`, for the stream's error context:
+// each a string literal, as `quote!` writes a `&str`.
+fn path_rules(path: ref StreamPath, j: i64) -> Vec[Vec[Tok]] {
+	let mut out: Vec[Vec[Tok]] = []
+	let mut i = 0
+	while i <= j {
+		out.push(str_lit(path.levels[i].rule))
+		i += 1
+	}
+	return out
+}
+
+// The documentation of a slice entry: `reader`, over an input all in memory.
+fn slice_doc(reader: String) -> String {
+	return f" [`{reader}`] over an input that is all in memory: every step knows it has the\n rest of the input and runs the plain parsers. Its passes are those of the parse\n in memory (ADR 17): a fast pass and, only if that fails, a diagnosing one."
+}
+
+// The closure `Stream::chunk` runs a step function `f` with: in the
+// diagnosing pass with `ParseError`, otherwise with `EmptyError`.
+fn step_call(view: ref Vec[Tok], f: ref Vec[Tok], args: ref Vec[Vec[Tok]], plain: bool, each: bool, held: bool, shelving: bool) -> Vec[Tok] {
+	// With the input all there, the step function from the plain rules: the
+	// end of the window cannot be what a parse depended on.
+	let mut plain_call: Vec[Tok] = []
+	if plain {
+		let fp = ident(f"{display(f)}_plain")
+		plain_call = q("
+			if pass.last() {
+				return if pass.diagnose() {
+					#fp::<_, ::winnow_grammar::ParseError>(input, #args)
+						.map_err(::winnow_grammar::rt::stream::Fail::from)
+				} else {
+					#fp::<_, ::winnow::error::EmptyError>(input, #args)
+						.map_err(::winnow_grammar::rt::stream::Fail::from)
+				};
+			}
+		", [("fp", fp), ("args", joined(args, ","))])
+	}
+	let call = q("
+		#plain_call
+		if pass.diagnose() {
+			#f::<_, ::winnow_grammar::ParseError>(input, #args)
+				.map_err(::winnow_grammar::rt::stream::Fail::from)
+		} else {
+			#f::<_, ::winnow_grammar::rt::stream::EdgeEmpty>(input, #args)
+				.map_err(::winnow_grammar::rt::stream::Fail::from)
+		}
+	", [("plain_call", plain_call), ("f", f.clone()), ("args", joined(args, ","))])
+	if !each {
+		return q("
+			|input: &mut #view, pass: &::winnow_grammar::rt::stream::Pass, _: usize| {
+				#call
+			}
+		", [("view", view.clone()), ("call", call)])
+	}
+	let see = see_call(held, ident("__e"))
+	let shelf = shelf_param(held, shelving)
+	let shelf_arg = shelf_arg(shelving)
+	// `_each`: the step parses with a sink for what its actions emit, typed
+	// by the items with the window's lifetime, and hands it to `each` where
+	// the stream takes the attempt - inside the step, while the window it
+	// views is there (ADR 28); the probe finds out whether a window the
+	// attempt touched the end of is the last (`Stream::chunk_each`). A
+	// `Break` there ends the parse: kept in `__broken`, returned once
+	// `chunk_each` came back.
+	return q("
+		|input: &mut #view, pass: &::winnow_grammar::rt::stream::Pass, _: usize, #shelf, __wg_probe: ::core::option::Option<&mut ::winnow_grammar::rt::stream::Probe<'_>>| {
+			let (__r, mut __wg_sink) = ::winnow_grammar::rt::stream::emitting(input, &mut __wg_spare, #shelf_arg, |input| { #call });
+			if __r.is_ok() && !__wg_sink.is_empty() && ::winnow_grammar::rt::stream::taken(input, pass, __wg_probe) {
+				for __e in __wg_sink.drain() {
+					if let ::core::ops::ControlFlow::Break(__b) = #see {
+						__broken = ::core::option::Option::Some(__b);
+						return ::core::result::Result::Err(::winnow_grammar::rt::stream::Fail::Stop);
+					}
+				}
+			}
+			__wg_sink.recycle(&mut __wg_spare);
+			__r
+		}
+	", [("view", view.clone()), ("shelf", shelf), ("shelf_arg", shelf_arg), ("call", call), ("see", see)])
+}
+
+// The runtime function that boxes a replay: `replayer_send` in the body of an
+// async entry, whose `Deferred` stream keeps it in a `Send` box so that the
+// entry's future is `Send` where its source, state and arguments are.
+fn replayer_fn(send: bool) -> Vec[Tok] {
+	if send {
+		return ident("replayer_send")
+	}
+	return ident("replayer")
+}
+
+// The item of a streamed fold as the diagnosing pass parses it again
+// (`rt::stream::Replayer`): its arguments as they are when the fold ends,
+// nothing taken.
+fn item_keep(kind: ref Vec[Tok], view: ref Vec[Tok], item_fn: ref Vec[Tok], sep_arg: ref Vec[Tok], args: ref Vec[Vec[Tok]], at_max: ref Vec[Tok], send: bool) -> Vec[Tok] {
+	let mut lets: Vec[Tok] = []
+	let mut cloned: Vec[Vec[Tok]] = []
+	let mut i = 0
+	for a in args {
+		let n = ident(f"__wg_keep{i}")
+		append(lets, q("let #n = #a;", [("n", n.clone()), ("a", a.clone())]))
+		cloned.push(q("::core::clone::Clone::clone(&#n)", [("n", n)]))
+		i += 1
+	}
+	let replayer = replayer_fn(send)
+	return q("
+		|| {
+			#lets
+			::winnow_grammar::rt::stream::#replayer::<#kind, __WgS, _, _>(
+				move |input: &mut #view, _: &::winnow_grammar::rt::stream::Pass, __item: usize| {
+					#at_max
+					#item_fn::<_, ::winnow_grammar::ParseError>(
+						input, #sep_arg #cloned
+					)
+					.map(|_| ())
+					.map_err(::winnow_grammar::rt::stream::Fail::from)
+				},
+			)
+		}
+	", [("lets", lets), ("replayer", replayer), ("kind", kind.clone()), ("view", view.clone()), ("at_max", at_max.clone()), ("item_fn", item_fn.clone()), ("sep_arg", sep_arg.clone()), ("cloned", joined(cloned, ","))])
+}
+
+// What `step_call` runs, as the diagnosing pass runs it again
+// (`rt::stream::Replayer`): the arguments taken once, when the stream asks,
+// and cloned for every replay.
+fn step_keep(kind: ref Vec[Tok], view: ref Vec[Tok], f: ref Vec[Tok], args: ref Vec[Vec[Tok]], send: bool) -> Vec[Tok] {
+	let mut lets: Vec[Tok] = []
+	let mut cloned: Vec[Vec[Tok]] = []
+	let mut i = 0
+	for a in args {
+		let n = ident(f"__wg_keep{i}")
+		append(lets, q("let #n = #a;", [("n", n.clone()), ("a", a.clone())]))
+		cloned.push(q("::core::clone::Clone::clone(&#n)", [("n", n)]))
+		i += 1
+	}
+	let replayer = replayer_fn(send)
+	return q("
+		|| {
+			#lets
+			::winnow_grammar::rt::stream::#replayer::<#kind, __WgS, _, _>(
+				move |input: &mut #view, _: &::winnow_grammar::rt::stream::Pass, _: usize| {
+					#f::<_, ::winnow_grammar::ParseError>(
+						input, #cloned
+					)
+					.map_err(::winnow_grammar::rt::stream::Fail::from)
+				},
+			)
+		}
+	", [("lets", lets), ("replayer", replayer), ("kind", kind.clone()), ("view", view.clone()), ("f", f.clone()), ("cloned", joined(cloned, ","))])
+}
+
+// The bounds of a streamed fold, as the code before its loop (computed
+// sides, ADR 26 D3), the check that ends it at `max`, and the check after it
+// that fails short of `min`.
+fn fold_bounds(computed: FoldBounds?, min: i64, max: i64?, deferred: bool) -> (Vec[Tok], Vec[Tok], Vec[Tok]) {
+	// A deferring stream's `short` may stop for the rest of a token: the
+	// complete error comes back from the read.
+	let fail = if deferred {
+		q("
+			loop {
+				let __wg_e = __stream.short();
+				if !__stream.pending() {
+					return ::core::result::Result::Err(__wg_e);
+				}
+				__stream.refill(&mut source).await?;
+			}
+		", [])
+	} else {
+		q("return ::core::result::Result::Err(__stream.short());", [])
+	}
+	// Computed sides (ADR 26 D3) are evaluated once, before the first item;
+	// a `min` above the `max` fails as too few items would.
+	let bounds: Vec[Tok] = match computed {
+		c => {
+			let lo: Vec[Tok] = match c.min {
+				e => expr_toks(e)
+				null => usize_lit(min)
+			}
+			let hi: Vec[Tok] = match (c.max?.clone(), max) {
+				(null, null) => q("::core::option::Option::None::<usize>", [])
+				(null, m) => q("::core::option::Option::Some(#m)", [("m", usize_lit(m))])
+				(e, _) => q("::core::option::Option::Some(#e)", [("e", expr_toks(e))])
+			}
+			q("
+				let (__lo, __hi) = match ::winnow_grammar::rt::bounds(#lo, #hi) {
+					::core::option::Option::Some(__b) => __b,
+					::core::option::Option::None => {
+						#fail
+					}
+				};
+			", [("lo", lo), ("hi", hi), ("fail", fail.clone())])
+		}
+		null => []
+	}
+	// `max = N`: the fold takes no item past the N-th.
+	let at_max = at_max_check(computed, max, q("false", []))
+	// `min = N`: fewer items fail the parse with what the next one expected,
+	// as in memory.
+	let mut short: Vec[Tok] = []
+	if computed != null {
+		short = q("
+			if __n < __lo {
+				#fail
+			}
+		", [("fail", fail)])
+	} else if min > 0 {
+		short = q("
+			if __n < #min {
+				#fail
+			}
+		", [("min", usize_lit(min)), ("fail", fail)])
+	}
+	return (bounds, at_max, short)
+}
+
+// The loop of a fold's items step, `items` the call: while it took an item.
+// A deferring stream's items stop for every read: the step is called again
+// after it, and goes on with the item it stopped at.
+fn items_loop(deferred: bool, items: Vec[Tok]) -> Vec[Tok] {
+	if !deferred {
+		return q("while #items? {}", [("items", items)])
+	}
+	let items = awaited(true, items)
+	return q("
+		loop {
+			let __wg_more = #items?;
+			if !__wg_more {
+				break;
+			}
+		}
+	", [("items", items)])
+}
+
+// `call`, a step of the stream; for a deferring stream (`async_body`), called
+// again after each read it stops for (`Stream::pending`), until it returns
+// what it parsed.
+fn awaited(deferred: bool, call: Vec[Tok]) -> Vec[Tok] {
+	if !deferred {
+		return call
+	}
+	return q("
+		loop {
+			let __wg_r = #call;
+			match __wg_r {
+				::core::result::Result::Err(_) if __stream.pending() => {
+					__stream.refill(&mut source).await?;
+				}
+				__wg_r => break __wg_r,
+			}
+		}
+	", [("call", call)])
+}
+
+// The check that ends a streamed fold at `max = N`: past the N-th item the
+// item step returns `Ok(value)` before parsing.
+fn at_max_check(computed: FoldBounds?, max: i64?, value: Vec[Tok]) -> Vec[Tok] {
+	if computed != null {
+		return q("
+			if let ::core::option::Option::Some(__m) = __hi {
+				if __item > __m {
+					return ::core::result::Result::Ok(#value);
+				}
+			}
+		", [("value", value)])
+	}
+	return match max {
+		m => q("
+			if __item > #m {
+				return ::core::result::Result::Ok(#value);
+			}
+		", [("m", usize_lit(m)), ("value", value)])
+		null => []
+	}
+}
+
+// For `_each`: the check that hands each item to the caller before the step
+// takes it (and stops the parse on `Break`), what gives the sink's room back
+// where the item is not taken, and the check after the loop that returns
+// that `Break`. Empty otherwise.
+fn each_tap(each: bool, sink: bool, held: bool) -> (Vec[Tok], Vec[Tok], Vec[Tok]) {
+	let see_e = see_call(held, ident("__e"))
+	let see_v = see_call(held, ident("__v"))
+	let stopped = q("
+		if let ::core::option::Option::Some(__b) = __broken.take() {
+			return ::core::result::Result::Ok(::core::ops::ControlFlow::Break(__b));
+		}
+	", [])
+	if !each {
+		return ([], [], [])
+	}
+	// `_reader_each`: the caller sees the item before the step takes it,
+	// and may stop the parse there (ADR 28).
+	let see_item = q("
+		if let ::core::ops::ControlFlow::Break(__b) = #see_v {
+			__broken = ::core::option::Option::Some(__b);
+			return ::core::result::Result::Err(::winnow_grammar::rt::stream::Fail::Stop);
+		}
+	", [("see_v", see_v)])
+	// With no sink (`item_parse`) nothing was emitted: the caller sees the
+	// item alone, and there is no room to give back.
+	if !sink {
+		return (see_item, [], stopped)
+	}
+	// With one, before the item, what its parse emitted.
+	return (
+		q("
+			for __e in __wg_sink.drain() {
+				if let ::core::ops::ControlFlow::Break(__b) = #see_e {
+					__broken = ::core::option::Option::Some(__b);
+					return ::core::result::Result::Err(::winnow_grammar::rt::stream::Fail::Stop);
+				}
+			}
+			__wg_sink.recycle(&mut __wg_spare);
+			#see_item
+		", [("see_e", see_e), ("see_item", see_item)]),
+		q("__wg_sink.recycle(&mut __wg_spare);", []),
+		stopped,
+	)
+}
+
+// The parameter of a step closure that takes what the stream's buffer hands
+// it of the window's buffer (`rt::Buffer::Shelf`): the pool's `Shelf` in a
+// held parse, for the `Hold` of its items and the text its actions shelve;
+// the store of `rt::Shelved` in another `_each` entry of a stream that
+// shelves (ADR 30); `()` - no argument at all once compiled - for the one
+// buffer of every other entry.
+fn shelf_param(held: bool, shelving: bool) -> Vec[Tok] {
+	if held {
+		return q("__wg_shelf: ::winnow_grammar::rt::stream::Shelf<'_>", [])
+	}
+	if shelving {
+		return q("__wg_shelf: &::winnow_grammar::rt::Texts", [])
+	}
+	return q("_: ()", [])
+}
+
+// The shelf a step's actions shelve on, for `rt::stream::emitting`: the
+// step's, where the stream shelves (ADR 30); `()` otherwise, which costs
+// nothing - a held parse that does not shelve passes its `Shelf` to the
+// `Hold` alone.
+fn shelf_arg(shelving: bool) -> Vec[Tok] {
+	if shelving {
+		return ident("__wg_shelf")
+	}
+	return q("()", [])
+}
+
+// The call that shows `each` the value `v` a step took: with a `Hold` on the
+// step's buffer in a held parse, otherwise unless the slice entry's second
+// pass has shown it (`rt::stream::see`).
+fn see_call(held: bool, v: Vec[Tok]) -> Vec[Tok] {
+	if held {
+		return q("each(&#v, ::winnow_grammar::rt::Hold::new(__wg_shelf))", [("v", v)])
+	}
+	return q("::winnow_grammar::rt::stream::see(__again, &mut each, &#v)", [("v", v)])
+}
+
+// The type of the items with every lifetime named `'a`, an elided one too:
+// the `Of<'a>` of a held parse's item family, and its `each`'s item. On
+// tokens: every `'name` but `'static` becomes `'a`, and a `&` without a
+// lifetime after it gets `'a` (`&` stands alone before it, as `syn` writes
+// a reference).
+fn named_type(item: ref Vec[Tok]) -> Vec[Tok] {
+	let mut out: Vec[Tok] = []
+	let n = item.len()
+	let mut i = 0
+	while i < n {
+		match item[i] {
+			Tok::Punct(p, _) => {
+				if p == "'" && i + 1 < n {
+					let keep = is_ident(item[i + 1], "static")
+					out.push(Tok::Punct("'", true))
+					if keep {
+						out.push(Tok::Ident("static"))
+					} else {
+						out.push(Tok::Ident("a"))
+					}
+					i += 2
+					continue
+				}
+				if p == "&" {
+					out.push(Tok::Punct("&", false))
+					if !(i + 1 < n && is_punct_tok(item[i + 1], "'")) {
+						out.push(Tok::Punct("'", true))
+						out.push(Tok::Ident("a"))
+					}
+					i += 1
+					continue
+				}
+				out.push(item[i].clone())
+			}
+			Tok::Group(d, inner) => out.push(Tok::Group(d.clone(), named_type(inner)))
+			else => out.push(item[i].clone())
+		}
+		i += 1
+	}
+	return out
+}
+
+// The `Stream` method that runs a prefix or suffix step: under `_each` the
+// one whose steps get a probe (`Stream::chunk_each`).
+fn chunk_fn(each: bool) -> Vec[Tok] {
+	if each {
+		return ident("chunk_each")
+	}
+	return ident("chunk")
+}
+
+// For `_each`: after a prefix or suffix step, the `Break` `each` returned on
+// what the step emitted, which ends the parse there (ADR 28). Empty
+// otherwise.
+fn chunk_stopped(each: bool) -> Vec[Tok] {
+	if !each {
+		return []
+	}
+	return q("
+		if let ::core::option::Option::Some(__b) = __broken.take() {
+			return ::core::result::Result::Ok(::core::ops::ControlFlow::Break(__b));
+		}
+	", [])
+}
+
+// The type of the items with every lifetime left to inference (`'_`): the
+// sink of an action between steps, whose emits view nothing of a window and
+// so may be held with any lifetime the items take (ADR 28).
+fn elided_type(item: ref Vec[Tok]) -> Vec[Tok] {
+	let mut out: Vec[Tok] = []
+	let n = item.len()
+	let mut i = 0
+	while i < n {
+		match item[i] {
+			Tok::Punct(p, _) => {
+				if p == "'" && i + 1 < n {
+					out.push(Tok::Punct("'", true))
+					out.push(Tok::Ident("_"))
+					i += 2
+					continue
+				}
+				out.push(item[i].clone())
+			}
+			Tok::Group(d, inner) => out.push(Tok::Group(d.clone(), elided_type(inner)))
+			else => out.push(item[i].clone())
+		}
+		i += 1
+	}
+	return out
+}

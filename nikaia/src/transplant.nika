@@ -1,0 +1,215 @@
+// A Rust file with each `grammar! { … }` replaced by the Rust it expands to:
+// what rustc then builds is the code Nikaia generated, beside the file's
+// own types, actions and tests. `scripts/transplant.sh` writes every test,
+// bench and example of the crate so and runs them (the proof that the port
+// generates what the macro generates, beyond the oracle's token comparison).
+
+// Where each `grammar! { … }` of the text starts and ends (end exclusive),
+// in order: from the macro's path and name to its closing brace, braces counted
+// outside comments, strings and character literals. A `grammar!` in a
+// comment or a string is not one.
+pub fn macro_spans(text: String) -> Vec[(i64, i64)] {
+	let bs = text.bytes
+	let key = "grammar!".bytes
+	let mut out: Vec[(i64, i64)] = []
+	let mut i = 0
+	while i < bs.len() {
+		let c = bs[i]
+		// Comments and literals are skipped whole.
+		if c == '/' && i + 1 < bs.len() && bs[i + 1] == '/' {
+			while i < bs.len() && bs[i] != '\n' {
+				i += 1
+			}
+			continue
+		}
+		if c == '/' && i + 1 < bs.len() && bs[i + 1] == '*' {
+			i = skip_block_comment(bs, i)
+			continue
+		}
+		if c == '"' {
+			i = skip_string(bs, i)
+			continue
+		}
+		if c == 'r' && i + 1 < bs.len() && (bs[i + 1] == '"' || bs[i + 1] == '#') && (i == 0 || !ident_byte(bs[i - 1])) {
+			i = skip_raw_string(bs, i)
+			continue
+		}
+		if c == '\'' {
+			i = skip_char(bs, i)
+			continue
+		}
+		if !starts_with_at(bs, key, i) || (i > 0 && ident_byte(bs[i - 1])) {
+			i += 1
+			continue
+		}
+		// A path before the name (`winnow_grammar::grammar!`) is the macro's.
+		let mut start = i
+		while start >= 2 && bs[start - 1] == ':' && bs[start - 2] == ':' {
+			start -= 2
+			while start > 0 && ident_byte(bs[start - 1]) {
+				start -= 1
+			}
+		}
+		let mut j = i + key.len()
+		while j < bs.len() && bs[j] != '{' && bs[j] != '(' && bs[j] != '[' {
+			j += 1
+		}
+		let end = skip_group(bs, j)
+		out.push((start, end))
+		i = end
+	}
+	return out
+}
+
+fn ident_byte(c: u8) -> bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+fn starts_with_at(bs: Bytes, key: Bytes, i: i64) -> bool {
+	if i + key.len() > bs.len() {
+		return false
+	}
+	let mut k = 0
+	while k < key.len() {
+		if bs[i + k] != key[k] {
+			return false
+		}
+		k += 1
+	}
+	return true
+}
+
+fn skip_block_comment(bs: Bytes, from: i64) -> i64 {
+	let mut i = from
+	let mut depth = 0
+	while i < bs.len() {
+		if bs[i] == '/' && i + 1 < bs.len() && bs[i + 1] == '*' {
+			depth += 1
+			i += 2
+		} else if bs[i] == '*' && i + 1 < bs.len() && bs[i + 1] == '/' {
+			depth -= 1
+			i += 2
+			if depth == 0 {
+				return i
+			}
+		} else {
+			i += 1
+		}
+	}
+	return i
+}
+
+fn skip_string(bs: Bytes, from: i64) -> i64 {
+	let mut i = from + 1
+	while i < bs.len() && bs[i] != '"' {
+		if bs[i] == '\\' {
+			i += 1
+		}
+		i += 1
+	}
+	return i + 1
+}
+
+fn skip_raw_string(bs: Bytes, from: i64) -> i64 {
+	let mut i = from + 1
+	let mut hashes = 0
+	while i < bs.len() && bs[i] == '#' {
+		hashes += 1
+		i += 1
+	}
+	if i >= bs.len() || bs[i] != '"' {
+		return from + 1
+	}
+	i += 1
+	while i < bs.len() {
+		if bs[i] == '"' {
+			let mut k = 0
+			while k < hashes && i + 1 + k < bs.len() && bs[i + 1 + k] == '#' {
+				k += 1
+			}
+			if k == hashes {
+				return i + 1 + hashes
+			}
+		}
+		i += 1
+	}
+	return i
+}
+
+// A character literal, or the quote of a lifetime (then only the quote).
+fn skip_char(bs: Bytes, from: i64) -> i64 {
+	let i = from + 1
+	if i < bs.len() && bs[i] == '\\' {
+		let mut j = i + 1
+		while j < bs.len() && bs[j] != '\'' {
+			j += 1
+		}
+		return j + 1
+	}
+	let mut j = i + 1
+	while j < bs.len() && (bs[j] & 0xC0) == 0x80 {
+		j += 1
+	}
+	if j < bs.len() && bs[j] == '\'' {
+		return j + 1
+	}
+	return from + 1
+}
+
+// From an opening bracket to just after the one that closes it.
+fn skip_group(bs: Bytes, from: i64) -> i64 {
+	let mut i = from
+	let mut depth = 0
+	while i < bs.len() {
+		let c = bs[i]
+		if c == '/' && i + 1 < bs.len() && bs[i + 1] == '/' {
+			while i < bs.len() && bs[i] != '\n' {
+				i += 1
+			}
+			continue
+		}
+		if c == '/' && i + 1 < bs.len() && bs[i + 1] == '*' {
+			i = skip_block_comment(bs, i)
+			continue
+		}
+		if c == '"' {
+			i = skip_string(bs, i)
+			continue
+		}
+		if c == 'r' && i + 1 < bs.len() && (bs[i + 1] == '"' || bs[i + 1] == '#') && !ident_byte(bs[i - 1]) {
+			i = skip_raw_string(bs, i)
+			continue
+		}
+		if c == '\'' {
+			i = skip_char(bs, i)
+			continue
+		}
+		if c == '{' || c == '(' || c == '[' {
+			depth += 1
+		} else if c == '}' || c == ')' || c == ']' {
+			depth -= 1
+			if depth == 0 {
+				return i + 1
+			}
+		}
+		i += 1
+	}
+	return i
+}
+
+// The text with the spans replaced by the texts given, in order.
+pub fn replace_spans(text: String, spans: ref Vec[(i64, i64)], texts: ref Vec[String]) -> String {
+	let bs = text.bytes
+	let mut out = String()
+	let mut at = 0
+	let mut k = 0
+	while k < spans.len() && k < texts.len() {
+		let (start, end) = spans[k]
+		out.push_str(bs[at..<start].text_lossy())
+		out.push_str(texts[k])
+		at = end
+		k += 1
+	}
+	out.push_str(bs[at..<bs.len()].text_lossy())
+	return out
+}

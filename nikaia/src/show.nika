@@ -1,0 +1,353 @@
+// A grammar written back as tokens: `parser.rs`'s `ToTokens`, over the
+// model. The crate needs it where a pattern is read again as Rust (a named
+// argument that turns out to be a value, `resolve_value_arguments`), and the
+// oracle compares what both sides read with it (`show FILE.rs`).
+
+pub fn grammar_tokens(g: ref GrammarDefinition) -> Vec[Tok] {
+	let mut inner: Vec[Tok] = []
+	for u in g.uses {
+		append(inner, u)
+	}
+	for r in g.rules {
+		append(inner, rule_tokens(r))
+	}
+	let mut out: Vec[Tok] = [Tok::Ident("grammar"), Tok::Ident(g.name.clone())]
+	out.push(Tok::Group("{", inner))
+	return out
+}
+
+pub fn rule_tokens(r: ref Rule) -> Vec[Tok] {
+	let mut out: Vec[Tok] = []
+	for a in r.attrs {
+		append(out, a)
+	}
+	append(out, r.vis)
+	out.push(Tok::Ident("rule"))
+	out.push(Tok::Ident(r.name.clone()))
+	append(out, r.generics)
+	if r.params.len() > 0 {
+		let mut ps: Vec[Tok] = []
+		let mut first = true
+		for p in r.params {
+			if !first {
+				ps.push(Tok::Punct(",", false))
+			}
+			first = false
+			ps.push(Tok::Ident(p.name.clone()))
+			match p.ty {
+				t => {
+					ps.push(Tok::Punct(":", false))
+					append(ps, t)
+				}
+				null => {}
+			}
+		}
+		out.push(Tok::Group("(", ps))
+	}
+	out.push(Tok::Punct("-", true))
+	out.push(Tok::Punct(">", false))
+	append(out, r.return_type)
+	match r.label {
+		l => {
+			out.push(Tok::Punct("#", false))
+			out.push(Tok::Lit(string_literal(l)))
+		}
+		null => {}
+	}
+	out.push(Tok::Punct("=", false))
+	let mut first = true
+	for v in r.variants {
+		if !first {
+			out.push(Tok::Punct("|", false))
+		}
+		first = false
+		for p in v.pattern {
+			append(out, pattern_tokens(p))
+		}
+		match v.label {
+			l => {
+				out.push(Tok::Punct("#", false))
+				out.push(Tok::Lit(string_literal(l)))
+			}
+			null => {}
+		}
+		if v.is_explicit {
+			out.push(Tok::Punct("-", true))
+			out.push(Tok::Punct(">", false))
+			out.push(Tok::Group("{", v.action.clone()))
+		}
+	}
+	return out
+}
+
+pub fn append(mut out: Vec[Tok], ts: ref Vec[Tok]) {
+	for t in ts {
+		out.push(t.clone())
+	}
+}
+
+fn binding_tokens(mut out: Vec[Tok], b: String?) {
+	match b {
+		n => {
+			out.push(Tok::Ident(n.clone()))
+			out.push(Tok::Punct(":", false))
+		}
+		null => {}
+	}
+}
+
+fn keyword_call(mut out: Vec[Tok], word: String, inner: ref ModelPattern) {
+	out.push(Tok::Ident(word))
+	out.push(Tok::Group("(", pattern_tokens(inner)))
+}
+
+fn all_tokens(ps: ref Vec[ModelPattern]) -> Vec[Tok] {
+	let mut out: Vec[Tok] = []
+	for p in ps {
+		append(out, pattern_tokens(p))
+	}
+	return out
+}
+
+fn named_arg(mut out: Vec[Tok], name: String, value: ref Vec[Tok]) {
+	out.push(Tok::Punct(",", false))
+	out.push(Tok::Ident(name))
+	out.push(Tok::Punct("=", false))
+	append(out, value)
+}
+
+pub fn pattern_tokens(p: ref ModelPattern) -> Vec[Tok] {
+	let mut out: Vec[Tok] = []
+	match p {
+		ModelPattern::Cut => {
+			out.push(Tok::Punct("=", true))
+			out.push(Tok::Punct(">", false))
+		}
+		ModelPattern::Lit(b, lit) => {
+			binding_tokens(out, b)
+			out.push(lit.clone())
+		}
+		ModelPattern::RuleCall(b, path, gs, args) => {
+			binding_tokens(out, b)
+			append(out, path)
+			if gs.len() > 0 {
+				out.push(Tok::Punct("<", false))
+				let mut first = true
+				for g in gs {
+					if !first {
+						out.push(Tok::Punct(",", false))
+					}
+					first = false
+					append(out, g)
+				}
+				out.push(Tok::Punct(">", false))
+			}
+			if args.len() > 0 {
+				let mut inner: Vec[Tok] = []
+				let mut first = true
+				for a in args {
+					if !first {
+						inner.push(Tok::Punct(",", false))
+					}
+					first = false
+					match a {
+						Argument::Positional(q) => append(inner, pattern_tokens(q))
+						Argument::Named(n, q) => {
+							inner.push(Tok::Ident(n.clone()))
+							inner.push(Tok::Punct("=", false))
+							append(inner, pattern_tokens(q))
+						}
+						Argument::Value(n, e) => {
+							match n {
+								name => {
+									inner.push(Tok::Ident(name.clone()))
+									inner.push(Tok::Punct("=", false))
+								}
+								null => {}
+							}
+							append(inner, e)
+						}
+					}
+				}
+				out.push(Tok::Group("(", inner))
+			}
+		}
+		ModelPattern::Group(b, alts) => {
+			binding_tokens(out, b)
+			let mut inner: Vec[Tok] = []
+			let mut first = true
+			for a in alts {
+				if !first {
+					inner.push(Tok::Punct("|", false))
+				}
+				first = false
+				append(inner, all_tokens(a.seq))
+				match a.action {
+					act => {
+						inner.push(Tok::Punct("-", true))
+						inner.push(Tok::Punct(">", false))
+						inner.push(Tok::Group("{", act.clone()))
+					}
+					null => {}
+				}
+				match a.label {
+					l => {
+						inner.push(Tok::Punct("#", false))
+						inner.push(Tok::Lit(string_literal(l)))
+					}
+					null => {}
+				}
+			}
+			out.push(Tok::Group("(", inner))
+		}
+		ModelPattern::Bracketed(ps) => out.push(Tok::Group("[", all_tokens(ps)))
+		ModelPattern::Braced(ps) => {
+			let starts_int = ps.len() > 0 && match ps[0] {
+				ModelPattern::Lit(_, l) => match l {
+					Tok::Lit(s) => is_int_lit(s)
+					else => false
+				}
+				else => false
+			}
+			if starts_int {
+				out.push(Tok::Ident("brace"))
+				out.push(Tok::Group("(", all_tokens(ps)))
+			} else {
+				out.push(Tok::Group("{", all_tokens(ps)))
+			}
+		}
+		ModelPattern::Parenthesized(ps) => {
+			out.push(Tok::Ident("paren"))
+			out.push(Tok::Group("(", all_tokens(ps)))
+		}
+		ModelPattern::Optional(q) => {
+			append(out, pattern_tokens(q))
+			out.push(Tok::Punct("?", false))
+		}
+		ModelPattern::Repeat(q) => {
+			append(out, pattern_tokens(q))
+			out.push(Tok::Punct("*", false))
+		}
+		ModelPattern::Plus(q) => {
+			append(out, pattern_tokens(q))
+			out.push(Tok::Punct("+", false))
+		}
+		ModelPattern::Bounded(q, lo, hi, d) => {
+			append(out, pattern_tokens(q))
+			let mut inner: Vec[Tok] = []
+			match d {
+				dynamic => {
+					append(inner, dynamic.min)
+					match dynamic.max {
+						DynMax::Exact => {}
+						DynMax::Open => inner.push(Tok::Punct(",", false))
+						DynMax::To(e) => {
+							inner.push(Tok::Punct(",", false))
+							append(inner, e)
+						}
+					}
+				}
+				null => {
+					inner.push(Tok::Lit(f"{lo}"))
+					match hi {
+						m => if m != lo {
+							inner.push(Tok::Punct(",", false))
+							inner.push(Tok::Lit(f"{m}"))
+						}
+						null => inner.push(Tok::Punct(",", false))
+					}
+				}
+			}
+			out.push(Tok::Group("{", inner))
+		}
+		ModelPattern::SpanBinding(q, id) => {
+			append(out, pattern_tokens(q))
+			out.push(Tok::Punct("@", false))
+			out.push(Tok::Ident(id.clone()))
+		}
+		ModelPattern::Recover(b, body, sync_) => {
+			binding_tokens(out, b)
+			out.push(Tok::Ident("recover"))
+			let mut inner = pattern_tokens(body)
+			inner.push(Tok::Punct(",", false))
+			append(inner, pattern_tokens(sync_))
+			out.push(Tok::Group("(", inner))
+		}
+		ModelPattern::Peek(q, b) => {
+			binding_tokens(out, b)
+			keyword_call(out, "peek", q)
+		}
+		ModelPattern::Not(q) => keyword_call(out, "not", q)
+		ModelPattern::Until(b, q) => {
+			binding_tokens(out, b)
+			keyword_call(out, "until", q)
+		}
+		ModelPattern::Count(b, q) => {
+			binding_tokens(out, b)
+			keyword_call(out, "count", q)
+		}
+		ModelPattern::Fold(f) => {
+			binding_tokens(out, f.binding)
+			out.push(Tok::Ident(if f.merge != null { "par_fold" } else { "fold" }))
+			let mut inner = pattern_tokens(f.pattern)
+			inner.push(Tok::Punct(",", false))
+			append(inner, f.init)
+			inner.push(Tok::Punct(",", false))
+			append(inner, f.step)
+			match f.merge {
+				m => {
+					inner.push(Tok::Punct(",", false))
+					append(inner, m)
+				}
+				null => {}
+			}
+			match f.sep {
+				q => named_arg(inner, "sep", pattern_tokens(q))
+				null => {}
+			}
+			if f.min > 0 {
+				named_arg(inner, "min", [Tok::Lit(f"{f.min}")])
+			}
+			match f.max {
+				m => named_arg(inner, "max", [Tok::Lit(f"{m}")])
+				null => {}
+			}
+			match f.computed {
+				c => {
+					match c.min {
+						e => named_arg(inner, "min", e)
+						null => {}
+					}
+					match c.max {
+						e => named_arg(inner, "max", e)
+						null => {}
+					}
+				}
+				null => {}
+			}
+			out.push(Tok::Group("(", inner))
+		}
+		ModelPattern::LexicalScope(q) => keyword_call(out, "lex", q)
+		ModelPattern::SpacedScope(q) => keyword_call(out, "spaced", q)
+		ModelPattern::Fail(m) => {
+			out.push(Tok::Ident("fail"))
+			match m {
+				lit => out.push(Tok::Group("(", [lit.clone()]))
+				null => {}
+			}
+		}
+		ModelPattern::Guard(cond, m) => {
+			out.push(Tok::Ident("if"))
+			let mut inner = cond.clone()
+			match m {
+				msg => {
+					inner.push(Tok::Punct(",", false))
+					inner.push(Tok::Lit(string_literal(msg)))
+				}
+				null => {}
+			}
+			out.push(Tok::Group("(", inner))
+		}
+	}
+	return out
+}

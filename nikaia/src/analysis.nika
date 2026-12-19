@@ -1,0 +1,1553 @@
+// What the grammar says about itself: `winnow-grammar-model/src/analysis.rs`
+// (its `determine_return_type_kind` is in model.nika, where the reader
+// needs it). Keywords, cuts, left recursion, the bindings of a sequence,
+// which rules always consume and which may match nothing, the cycles that
+// recurse without consuming, unused rules, FIRST sets and the alternatives
+// that shadow one another, and the rules that are nothing but literals.
+//
+// `analysis::collect_bindings(patterns)` is `analysis_collect_bindings`
+// here: model.nika's `collect_bindings(p, acc)` is `Pattern::collect_bindings`
+// of the reader, a walk of its own.
+
+use std::collections
+
+// --- What `syn` answers on a path and a literal ----------------------------
+
+// `Path::get_ident`: the one identifier a path of one segment is.
+pub fn path_ident(path: ref Vec[Tok]) -> String? {
+	if path.len() == 1 {
+		match path[0] {
+			Tok::Ident(s) => return s.clone()
+			else => {}
+		}
+	}
+	return null
+}
+
+// `path.segments.last().ident`: the last identifier of a path.
+pub fn path_last(path: ref Vec[Tok]) -> String? {
+	let mut i = path.len() - 1
+	while i >= 0 {
+		match path[i] {
+			Tok::Ident(s) => return s.clone()
+			else => {}
+		}
+		i -= 1
+	}
+	return null
+}
+
+// `Path::is_ident(name)`.
+pub fn path_is(path: ref Vec[Tok], name: String) -> bool {
+	return match path_ident(path) {
+		n => n == name
+		null => false
+	}
+}
+
+// `syn::Lit::Str(s) => s.value()`.
+pub fn lit_str_value(lit: ref Tok) -> String? {
+	return match lit {
+		Tok::Lit(s) => if is_str_lit(s) { literal_value(s) } else { null }
+		else => null
+	}
+}
+
+// `syn::Lit::Char(c) => c.value().to_string()`.
+pub fn lit_char_value(lit: ref Tok) -> String? {
+	return match lit {
+		Tok::Lit(s) => if is_char_lit(s) { literal_value(s) } else { null }
+		else => null
+	}
+}
+
+// `syn::Lit::ByteStr(s) => s.value()`, as the text of its bytes.
+pub fn lit_byte_str_value(lit: ref Tok) -> String? {
+	return match lit {
+		Tok::Lit(s) => if s.starts_with("b\"") || s.starts_with("br") { literal_value(s) } else { null }
+		else => null
+	}
+}
+
+// `syn::Lit::Byte`.
+pub fn is_byte_lit(lit: ref Tok) -> bool {
+	return match lit {
+		Tok::Lit(s) => s.starts_with("b'")
+		else => false
+	}
+}
+
+// `generics.params.is_empty()`: no `<…>`, or one with nothing in it.
+pub fn generics_empty(generics: ref Vec[Tok]) -> bool {
+	if generics.len() == 0 || !is_punct_tok(generics[0], "<") {
+		return true
+	}
+	return generics.len() > 1 && is_punct_tok(generics[1], ">")
+}
+
+// --- Keywords ---------------------------------------------------------------
+
+// Collects all custom keywords from the grammar.
+pub fn collect_custom_keywords(g: ref GrammarDefinition) -> collections::HashSet[String] {
+	let mut kws: collections::HashSet[String] = collections::HashSet()
+	for r in g.rules {
+		for v in r.variants {
+			collect_from_patterns(v.pattern, kws)
+		}
+	}
+	return kws
+}
+
+// Result of analyzing a pattern sequence for a Cut operator (`=>`).
+pub struct CutAnalysis {
+	pub pre_cut: Vec[ModelPattern],
+	pub post_cut: Vec[ModelPattern],
+}
+
+// Checks if a sequence contains a Cut operator and splits it.
+pub fn find_cut(patterns: ref Vec[ModelPattern]) -> CutAnalysis? {
+	let mut idx = 0
+	while idx < patterns.len() {
+		let cut = match patterns[idx] {
+			ModelPattern::Cut => true
+			else => false
+		}
+		if cut {
+			let mut pre: Vec[ModelPattern] = []
+			let mut post: Vec[ModelPattern] = []
+			let mut i = 0
+			while i < patterns.len() {
+				if i < idx {
+					pre.push(patterns[i].clone())
+				} else if i > idx {
+					post.push(patterns[i].clone())
+				}
+				i += 1
+			}
+			return CutAnalysis { pre_cut: pre, post_cut: post }
+		}
+		idx += 1
+	}
+	return null
+}
+
+// Splits variants into recursive (starts with the rule name) and base cases.
+pub fn split_left_recursive(rule_name: String, variants: ref Vec[RuleVariant]) -> (Vec[RuleVariant], Vec[RuleVariant]) {
+	let mut recursive: Vec[RuleVariant] = []
+	let mut base: Vec[RuleVariant] = []
+	for v in variants {
+		let starts = if v.pattern.len() > 0 {
+			match v.pattern[0] {
+				ModelPattern::RuleCall(_, path, _, _) => path_is(path, rule_name)
+				else => false
+			}
+		} else {
+			false
+		}
+		if starts {
+			recursive.push(v.clone())
+		} else {
+			base.push(v.clone())
+		}
+	}
+	return (recursive, base)
+}
+
+fn collect_from_patterns(patterns: ref Vec[ModelPattern], mut kws: collections::HashSet[String]) {
+	for p in patterns {
+		collect_from_pattern(p, kws)
+	}
+}
+
+fn collect_from_pattern(p: ref ModelPattern, mut kws: collections::HashSet[String]) {
+	match p {
+		ModelPattern::Lit(_, lit) => match lit_str_value(lit) {
+			s => {
+				// Try to tokenize the string literal to find identifiers.
+				if rust_lexes(s) {
+					for token in tokens(s) {
+						match token {
+							Tok::Ident(word) => {
+								// If syn accepts it as an Ident, it's a
+								// candidate; "_" cannot be a struct name for
+								// `custom_keyword!`.
+								if word != "_" && !is_keyword(word) {
+									kws.insert(word.clone())
+								}
+							}
+							else => {}
+						}
+					}
+				}
+			}
+			null => {}
+		}
+		ModelPattern::RuleCall(_, _, _, args) => {
+			for a in args {
+				match a.pattern() {
+					q => collect_from_pattern(q, kws)
+					null => {}
+				}
+			}
+		}
+		ModelPattern::Group(_, alts) => {
+			for a in alts {
+				collect_from_patterns(a.seq, kws)
+			}
+		}
+		ModelPattern::Bracketed(s) => collect_from_patterns(s, kws)
+		ModelPattern::Braced(s) => collect_from_patterns(s, kws)
+		ModelPattern::Parenthesized(s) => collect_from_patterns(s, kws)
+		ModelPattern::Optional(i) => collect_from_pattern(i, kws)
+		ModelPattern::Repeat(i) => collect_from_pattern(i, kws)
+		ModelPattern::Plus(i) => collect_from_pattern(i, kws)
+		ModelPattern::Bounded(i, _, _, _) => collect_from_pattern(i, kws)
+		ModelPattern::SpanBinding(i, _) => collect_from_pattern(i, kws)
+		ModelPattern::Recover(_, body, sync_) => {
+			collect_from_pattern(body, kws)
+			collect_from_pattern(sync_, kws)
+		}
+		ModelPattern::Peek(i, _) => collect_from_pattern(i, kws)
+		ModelPattern::Not(i) => collect_from_pattern(i, kws)
+		ModelPattern::Until(_, q) => collect_from_pattern(q, kws)
+		ModelPattern::Count(_, q) => collect_from_pattern(q, kws)
+		ModelPattern::Fold(f) => {
+			collect_from_pattern(f.pattern, kws)
+			match f.sep {
+				sep => collect_from_pattern(sep, kws)
+				null => {}
+			}
+		}
+		ModelPattern::LexicalScope(q) => collect_from_pattern(q, kws)
+		ModelPattern::SpacedScope(q) => collect_from_pattern(q, kws)
+		else => {}
+	}
+}
+
+// Would `syn::parse_str::<TokenStream>(text)` read `text`? Its delimiters
+// balance, its quotes close, and it holds no character that is no token.
+pub fn rust_lexes(text: String) -> bool {
+	let bs = text.bytes
+	let mut open: Vec[u8] = []
+	let mut i = 0
+	while i < bs.len() {
+		let c = bs[i]
+		if c == '"' {
+			i += 1
+			while i < bs.len() && bs[i] != '"' {
+				if bs[i] == '\\' {
+					i += 1
+				}
+				i += 1
+			}
+			if i >= bs.len() {
+				return false
+			}
+		} else if c == '(' || c == '[' || c == '{' {
+			open.push(c)
+		} else if c == ')' || c == ']' || c == '}' {
+			let want: u8 = if c == ')' { '(' } else if c == ']' { '[' } else { '{' }
+			if open.len() == 0 || open[open.len() - 1] != want {
+				return false
+			}
+			open.pop()
+		} else if c == '\\' || c == '`' {
+			return false
+		} else if c == '\'' && i + 1 >= bs.len() {
+			return false
+		}
+		i += 1
+	}
+	return open.len() == 0
+}
+
+// `analysis::collect_bindings`: the names a sequence binds, as the generator
+// of `syn`'s backend counts them.
+pub fn analysis_collect_bindings(patterns: ref Vec[ModelPattern]) -> Vec[String] {
+	let mut bindings: Vec[String] = []
+	for p in patterns {
+		match p {
+			ModelPattern::Lit(b, _) => match b {
+				n => bindings.push(n.clone())
+				null => {}
+			}
+			ModelPattern::RuleCall(b, _, _, _) => match b {
+				n => bindings.push(n.clone())
+				null => {}
+			}
+			ModelPattern::Repeat(inner) => extend_bindings(bindings, inner)
+			ModelPattern::Plus(inner) => extend_bindings(bindings, inner)
+			ModelPattern::Optional(inner) => extend_bindings(bindings, inner)
+			ModelPattern::Bounded(inner, _, _, _) => extend_bindings(bindings, inner)
+			ModelPattern::Parenthesized(s) => append_names(bindings, analysis_collect_bindings(s))
+			ModelPattern::Bracketed(s) => append_names(bindings, analysis_collect_bindings(s))
+			ModelPattern::Braced(s) => append_names(bindings, analysis_collect_bindings(s))
+			ModelPattern::SpanBinding(inner, ident) => {
+				bindings.push(ident.clone())
+				extend_bindings(bindings, inner)
+			}
+			ModelPattern::Recover(b, body, _) => match b {
+				n => bindings.push(n.clone())
+				null => extend_bindings(bindings, body)
+			}
+			ModelPattern::Peek(inner, b) => match b {
+				n => bindings.push(n.clone())
+				null => extend_bindings(bindings, inner)
+			}
+			ModelPattern::Group(b, alts) => match b {
+				n => bindings.push(n.clone())
+				null => {
+					for a in alts {
+						append_names(bindings, analysis_collect_bindings(a.seq))
+					}
+				}
+			}
+			// Not(...) bindings are ignored/dropped because it only succeeds
+			// if inner fails.
+			ModelPattern::Not(_) => {}
+			ModelPattern::Until(b, q) => {
+				match b {
+					n => bindings.push(n.clone())
+					null => {}
+				}
+				extend_bindings(bindings, q)
+			}
+			ModelPattern::Count(b, _) => match b {
+				n => bindings.push(n.clone())
+				null => {}
+			}
+			ModelPattern::Fold(f) => match f.binding {
+				n => bindings.push(n.clone())
+				null => {}
+			}
+			ModelPattern::LexicalScope(q) => extend_bindings(bindings, q)
+			ModelPattern::SpacedScope(q) => extend_bindings(bindings, q)
+			else => {}
+		}
+	}
+	return bindings
+}
+
+fn extend_bindings(mut bindings: Vec[String], p: ref ModelPattern) {
+	append_names(bindings, analysis_collect_bindings([p.clone()]))
+}
+
+fn append_names(mut out: Vec[String], names: ref Vec[String]) {
+	for n in names {
+		out.push(n.clone())
+	}
+}
+
+// --- `syn`'s tokens for a literal (the `syn` backend's peeks) --------------
+
+// Returns the sequence of tokens for `syn::parse::<Token>()`: each a type,
+// `kw::name` or `Token![…]`. `lit` is the string literal.
+pub fn resolve_token_types(lit: ref Tok, custom_keywords: ref collections::HashSet[String]) -> Vec[Vec[Tok]] throws {
+	let s = lit_str_value(lit) ?? ""
+	if custom_keywords.contains(s) {
+		return [kw_type(s)]
+	}
+	if s == "(" || s == ")" || s == "()" {
+		throw GrammarError { message: f"Literal delimiter \"{s}\" is not supported. Use paren(...) to match parenthesized content, or (...) for grouping." }
+	}
+	if s == "[" || s == "]" || s == "[]" {
+		throw GrammarError { message: f"Literal delimiter \"{s}\" is not supported. Use [...] syntax to match bracketed content." }
+	}
+	if s == "{" || s == "}" || s == "{}" {
+		throw GrammarError { message: "Literal delimiter \"" + s + "\" is not supported. Use {...} syntax to match braced content." }
+	}
+	if s == "true" || s == "false" {
+		throw GrammarError { message: f"Boolean literal '{s}' cannot be used as a token. Use `lit_bool` parser instead." }
+	}
+	if s.bytes.len() > 0 && s.bytes[0] >= '0' && s.bytes[0] <= '9' {
+		throw GrammarError { message: f"Numeric literal '{s}' cannot be used as a token. Use `integer` or `lit_int` parsers instead." }
+	}
+	if !rust_lexes(s) {
+		throw GrammarError { message: f"Invalid token literal: '{s}'" }
+	}
+	let mut types: Vec[Vec[Tok]] = []
+	for token in tokens(s) {
+		match token {
+			Tok::Punct(c, _) => types.push(token_type(c))
+			Tok::Ident(word) => {
+				if custom_keywords.contains(word) {
+					types.push(kw_type(word))
+				} else if is_token_word(word) {
+					types.push(token_type(word))
+				} else {
+					throw GrammarError { message: f"Identifier '{word}' is not a custom keyword and not a valid Token!" }
+				}
+			}
+			else => {
+				throw GrammarError { message: "Literal contains unsupported token tree (Group or Literal)" }
+			}
+		}
+	}
+	if types.len() == 0 {
+		throw GrammarError { message: "Empty string literal is not supported." }
+	}
+	return types
+}
+
+// `kw::name`
+fn kw_type(name: String) -> Vec[Tok] {
+	return [Tok::Ident("kw"), Tok::Punct(":", true), Tok::Punct(":", false), Tok::Ident(name)]
+}
+
+// `Token![x]`
+fn token_type(x: String) -> Vec[Tok] {
+	return [Tok::Ident("Token"), Tok::Punct("!", false), Tok::Group("[", tokens(x))]
+}
+
+// The words `Token![…]` takes: Rust's keywords and `_`.
+fn is_token_word(word: String) -> bool {
+	for k in ["abstract", "as", "async", "auto", "await", "become", "box", "break", "const", "continue", "crate", "default", "do", "dyn", "else", "enum", "extern", "final", "fn", "for", "if", "impl", "in", "let", "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "raw", "ref", "return", "Self", "self", "safe", "static", "struct", "super", "trait", "try", "type", "typeof", "union", "unsafe", "unsized", "use", "virtual", "where", "while", "yield", "_"] {
+		if word == k {
+			return true
+		}
+	}
+	return false
+}
+
+// Helper for UPO: the tokens for `input.peek(...)`.
+pub fn get_simple_peek(pattern: ref ModelPattern, kws: ref collections::HashSet[String]) -> Vec[Tok]? throws {
+	return match pattern {
+		ModelPattern::Lit(_, lit) => {
+			if lit_str_value(lit) != null {
+				let token_types = resolve_token_types(lit, kws)
+				if token_types.len() > 0 {
+					return token_types[0].clone()
+				}
+				return null
+			}
+			if lit_char_value(lit) != null {
+				return tokens("syn::LitChar")
+			}
+			null
+		}
+		ModelPattern::Bracketed(_) => tokens("syn::token::Bracket")
+		ModelPattern::Braced(_) => tokens("syn::token::Brace")
+		ModelPattern::Parenthesized(_) => tokens("syn::token::Paren")
+		ModelPattern::Optional(inner) => get_simple_peek(inner, kws)
+		ModelPattern::Repeat(inner) => get_simple_peek(inner, kws)
+		ModelPattern::Plus(inner) => get_simple_peek(inner, kws)
+		ModelPattern::Bounded(inner, _, _, _) => get_simple_peek(inner, kws)
+		ModelPattern::SpanBinding(inner, _) => get_simple_peek(inner, kws)
+		ModelPattern::Recover(_, body, _) => get_simple_peek(body, kws)
+		ModelPattern::Group(_, alts) => {
+			if alts.len() == 1 && alts[0].seq.len() > 0 {
+				return get_simple_peek(alts[0].seq[0], kws)
+			}
+			null
+		}
+		ModelPattern::Peek(inner, _) => get_simple_peek(inner, kws)
+		ModelPattern::Not(_) => null
+		ModelPattern::Until(_, _) => null
+		ModelPattern::Count(_, q) => get_simple_peek(q, kws)
+		ModelPattern::LexicalScope(q) => get_simple_peek(q, kws)
+		ModelPattern::SpacedScope(q) => get_simple_peek(q, kws)
+		else => null
+	}
+}
+
+// Helper for UPO: a unique string key for the start token.
+pub fn get_peek_token_string(patterns: ref Vec[ModelPattern]) -> String? {
+	if patterns.len() == 0 {
+		return null
+	}
+	return match patterns[0] {
+		ModelPattern::Lit(_, lit) => {
+			match lit_str_value(lit) {
+				s => return s
+				null => {}
+			}
+			lit_char_value(lit)
+		}
+		ModelPattern::Bracketed(_) => "Bracket"
+		ModelPattern::Braced(_) => "Brace"
+		ModelPattern::Parenthesized(_) => "Paren"
+		ModelPattern::Optional(inner) => get_peek_token_string([inner.clone()])
+		ModelPattern::Repeat(inner) => get_peek_token_string([inner.clone()])
+		ModelPattern::Plus(inner) => get_peek_token_string([inner.clone()])
+		ModelPattern::Bounded(inner, _, _, _) => get_peek_token_string([inner.clone()])
+		ModelPattern::SpanBinding(inner, _) => get_peek_token_string([inner.clone()])
+		ModelPattern::Recover(_, body, _) => get_peek_token_string([body.clone()])
+		ModelPattern::Group(_, alts) => {
+			if alts.len() == 1 {
+				return get_peek_token_string(alts[0].seq)
+			}
+			null
+		}
+		ModelPattern::Peek(inner, _) => get_peek_token_string([inner.clone()])
+		ModelPattern::Not(_) => null
+		ModelPattern::Until(_, _) => null
+		ModelPattern::Count(_, q) => get_peek_token_string([q.clone()])
+		ModelPattern::LexicalScope(q) => get_peek_token_string([q.clone()])
+		ModelPattern::SpacedScope(q) => get_peek_token_string([q.clone()])
+		else => null
+	}
+}
+
+// --- Consuming and nullable ---------------------------------------------------
+
+// The rules of the grammar that consume at least one byte whenever they
+// match: the least fixpoint of `always_consumes` over every variant, so a
+// rule is in it only once a proof that does not lean on itself was found.
+// What a fold reads to leave out its zero-progress guard
+// (`rt::fold_recording`'s `may_be_empty`), so it errs the safe way: a rule
+// it is unsure of is left out.
+pub fn consuming_rules(g: ref GrammarDefinition) -> collections::HashSet[String] {
+	let mut consuming: collections::HashSet[String] = collections::HashSet()
+	let mut changed = true
+	while changed {
+		changed = false
+		for rule in g.rules {
+			if consuming.contains(rule.name) {
+				continue
+			}
+			// A parameter shadows a rule of the same name in the body: a
+			// template's `item` stands for whatever a call passes, which may
+			// match empty, not for the grammar's rule `item`.
+			let mut known = consuming.clone()
+			for p in rule.params {
+				known.remove(p.name)
+			}
+			let mut all = true
+			for v in rule.variants {
+				if !sequence_always_consumes(v.pattern, known) {
+					all = false
+					break
+				}
+			}
+			if all {
+				consuming.insert(rule.name.clone())
+				changed = true
+			}
+		}
+	}
+	return consuming
+}
+
+fn sequence_always_consumes(seq: ref Vec[ModelPattern], consuming: ref collections::HashSet[String]) -> bool {
+	for p in seq {
+		if always_consumes(p, consuming) {
+			return true
+		}
+	}
+	return false
+}
+
+// Whether every match of `pattern` consumes input, given the rules
+// `consuming` already shows to (see `consuming_rules`). Conservative: a rule
+// outside `consuming` (a built-in such as `eof`, a rule of another grammar,
+// one written with a path) may match empty, and so may every repetition that
+// can stop at none, `until`, `peek`, `not`, a cut, a guard and `recover`. A
+// pattern that never matches (`fail`) consumes vacuously.
+pub fn always_consumes(pattern: ref ModelPattern, consuming: ref collections::HashSet[String]) -> bool {
+	return match pattern {
+		ModelPattern::Lit(_, lit) => {
+			match lit_str_value(lit) {
+				s => return s.bytes.len() > 0
+				null => {}
+			}
+			match lit_byte_str_value(lit) {
+				s => return s.bytes.len() > 0
+				null => {}
+			}
+			lit_char_value(lit) != null || is_byte_lit(lit)
+		}
+		ModelPattern::RuleCall(_, path, _, _) => match path_ident(path) {
+			n => consuming.contains(n)
+			null => false
+		}
+		ModelPattern::Group(_, alts) => {
+			if alts.len() == 0 {
+				return false
+			}
+			for a in alts {
+				if !sequence_always_consumes(a.seq, consuming) {
+					return false
+				}
+			}
+			true
+		}
+		ModelPattern::Bracketed(_) => true
+		ModelPattern::Braced(_) => true
+		ModelPattern::Parenthesized(_) => true
+		ModelPattern::Fail(_) => true
+		ModelPattern::Plus(inner) => always_consumes(inner, consuming)
+		ModelPattern::SpanBinding(inner, _) => always_consumes(inner, consuming)
+		ModelPattern::LexicalScope(inner) => always_consumes(inner, consuming)
+		ModelPattern::SpacedScope(inner) => always_consumes(inner, consuming)
+		ModelPattern::Bounded(q, min, _, dynamic) => min > 0 && dynamic == null && always_consumes(q, consuming)
+		ModelPattern::Fold(f) => f.min > 0 && f.computed == null && always_consumes(f.pattern, consuming)
+		else => false
+	}
+}
+
+pub fn is_nullable(pattern: ref ModelPattern) -> bool {
+	return match pattern {
+		ModelPattern::Cut => true
+		ModelPattern::Guard(_, _) => true
+		ModelPattern::Lit(_, _) => false
+		ModelPattern::RuleCall(_, _, _, _) => true
+		ModelPattern::Group(_, alts) => {
+			for a in alts {
+				let mut all = true
+				for q in a.seq {
+					if !is_nullable(q) {
+						all = false
+						break
+					}
+				}
+				if all {
+					return true
+				}
+			}
+			false
+		}
+		ModelPattern::Bracketed(_) => false
+		ModelPattern::Braced(_) => false
+		ModelPattern::Parenthesized(_) => false
+		ModelPattern::Optional(_) => true
+		ModelPattern::Repeat(_) => true
+		// `fold` is a zero-or-more repetition: it succeeds on empty input,
+		// returning the initial accumulator - unless `min = n` asks for items.
+		ModelPattern::Fold(f) => f.min == 0 || is_nullable(f.pattern)
+		ModelPattern::Plus(inner) => is_nullable(inner)
+		// `p{0,m}` matches nothing at all; above zero it is nullable only if
+		// its element is.
+		ModelPattern::Bounded(q, min, _, _) => min == 0 || is_nullable(q)
+		ModelPattern::SpanBinding(inner, _) => is_nullable(inner)
+		ModelPattern::Recover(_, _, _) => true
+		ModelPattern::Peek(_, _) => true
+		ModelPattern::Not(_) => true
+		ModelPattern::Until(_, _) => true
+		ModelPattern::Fail(_) => false
+		ModelPattern::Count(_, q) => is_nullable(q)
+		ModelPattern::LexicalScope(q) => is_nullable(q)
+		ModelPattern::SpacedScope(q) => is_nullable(q)
+	}
+}
+
+// =============================================================================
+//  Graph Analysis & Diagnostics (Infinite Recursion, Ambiguity, Unused Rules)
+// =============================================================================
+
+pub struct GrammarAnalysis {
+	pub nullable_rules: collections::HashSet[String],
+	pub cycles: Vec[Vec[String]],
+	pub unused_rules: collections::HashSet[String],
+	pub first_sets: collections::HashMap[String, collections::HashSet[String]],
+	pub errors: Vec[GrammarError],
+}
+
+pub fn analyze_grammar(g: ref GrammarDefinition) -> GrammarAnalysis {
+	let mut nullable_rules: collections::HashSet[String] = collections::HashSet()
+
+	// 1. Compute Nullable Fixpoint
+	let mut changed = true
+	while changed {
+		changed = false
+		for rule in g.rules {
+			if nullable_rules.contains(rule.name) {
+				continue
+			}
+			let mut is_rule_nullable = false
+			for variant in rule.variants {
+				if is_sequence_nullable(variant.pattern, nullable_rules) {
+					is_rule_nullable = true
+					break
+				}
+			}
+			if is_rule_nullable {
+				nullable_rules.insert(rule.name.clone())
+				changed = true
+			}
+		}
+	}
+
+	// 2. Detect Cycles
+	let cycles = find_cycles(g, nullable_rules)
+
+	// 3. Unused Rules
+	let unused_rules = find_unused_rules(g)
+
+	// 4. FIRST sets and Errors
+	let mut first_sets: collections::HashMap[String, collections::HashSet[String]] = collections::HashMap()
+	let mut errors: Vec[GrammarError] = []
+	compute_first_sets_and_errors(g, nullable_rules, first_sets, errors)
+
+	return GrammarAnalysis {
+		nullable_rules: nullable_rules,
+		cycles: cycles,
+		unused_rules: unused_rules,
+		first_sets: first_sets,
+		errors: errors,
+	}
+}
+
+fn is_sequence_nullable(patterns: ref Vec[ModelPattern], nullable_rules: ref collections::HashSet[String]) -> bool {
+	for p in patterns {
+		if !is_pattern_nullable_precise(p, nullable_rules) {
+			return false
+		}
+	}
+	return true
+}
+
+fn is_pattern_nullable_precise(pattern: ref ModelPattern, nullable_rules: ref collections::HashSet[String]) -> bool {
+	return match pattern {
+		ModelPattern::Cut => true
+		ModelPattern::Guard(_, _) => true
+		ModelPattern::Lit(_, _) => false
+		ModelPattern::RuleCall(_, path, _, _) => {
+			// Note: This simple name check might be insufficient for
+			// qualified paths, but for simple recursion checks it serves the
+			// baseline.
+			nullable_rules.contains(path_last(path) ?? "")
+		}
+		ModelPattern::Group(_, alts) => {
+			for a in alts {
+				if is_sequence_nullable(a.seq, nullable_rules) {
+					return true
+				}
+			}
+			false
+		}
+		// Peek/Not consume nothing
+		ModelPattern::Optional(_) => true
+		ModelPattern::Repeat(_) => true
+		ModelPattern::Recover(_, _, _) => true
+		ModelPattern::Peek(_, _) => true
+		ModelPattern::Not(_) => true
+		ModelPattern::Until(_, _) => true
+		ModelPattern::Plus(inner) => is_pattern_nullable_precise(inner, nullable_rules)
+		ModelPattern::Bounded(q, min, _, _) => min == 0 || is_pattern_nullable_precise(q, nullable_rules)
+		ModelPattern::Fold(f) => f.min == 0 || is_pattern_nullable_precise(f.pattern, nullable_rules)
+		ModelPattern::SpanBinding(inner, _) => is_pattern_nullable_precise(inner, nullable_rules)
+		ModelPattern::Bracketed(_) => false
+		ModelPattern::Braced(_) => false
+		ModelPattern::Parenthesized(_) => false
+		ModelPattern::Fail(_) => false
+		ModelPattern::Count(_, q) => is_pattern_nullable_precise(q, nullable_rules)
+		ModelPattern::LexicalScope(q) => is_pattern_nullable_precise(q, nullable_rules)
+		ModelPattern::SpacedScope(q) => is_pattern_nullable_precise(q, nullable_rules)
+	}
+}
+
+// The edges of the cycle search, by rule; each rule's in the order the
+// patterns name them (the crate's are sets, walked in no order).
+struct Edges {
+	names: Vec[String],
+	deps: Vec[Vec[String]],
+}
+
+impl Edges {
+	fn of(ref self, name: String) -> Vec[String]? {
+		let mut i = 0
+		while i < self.names.len() {
+			if self.names[i] == name {
+				return self.deps[i].clone()
+			}
+			i += 1
+		}
+		return null
+	}
+}
+
+fn find_cycles(g: ref GrammarDefinition, nullable_rules: ref collections::HashSet[String]) -> Vec[Vec[String]] {
+	// If the user defined `WS` themselves, every syntactic rule calls it at
+	// its start before reading a character - an implicit edge that is not in
+	// the pattern. If `WS` in turn calls a syntactic rule (e.g. a lowercase
+	// `comment`), the circle `WS -> comment -> WS` closes without any
+	// progress; at runtime that is a stack overflow without a diagnostic.
+	// With the edge in the graph, the cycle search finds it like any other
+	// left recursion.
+	let mut user_ws = false
+	for r in g.rules {
+		if r.name == "WS" {
+			user_ws = true
+		}
+	}
+	let mut adj = Edges { names: [], deps: [] }
+	for rule in g.rules {
+		let mut deps: Vec[String] = []
+		for variant in rule.variants {
+			collect_nullable_deps(variant.pattern, nullable_rules, deps)
+		}
+		if user_ws && !rule.is_lexical && rule.name != "WS" {
+			push_unique(deps, "WS")
+		}
+		adj.names.push(rule.name.clone())
+		adj.deps.push(deps)
+	}
+
+	let mut cycles: Vec[Vec[String]] = []
+	let mut visited: collections::HashSet[String] = collections::HashSet()
+	let mut stack: Vec[String] = []
+	let mut on_stack: collections::HashSet[String] = collections::HashSet()
+	for rule in g.rules {
+		if !visited.contains(rule.name) {
+			find_cycles_dfs(rule.name, adj, visited, stack, on_stack, cycles)
+		}
+	}
+	return cycles
+}
+
+fn find_cycles_dfs(u: String, adj: ref Edges, mut visited: collections::HashSet[String], mut stack: Vec[String], mut on_stack: collections::HashSet[String], mut cycles: Vec[Vec[String]]) {
+	visited.insert(u.clone())
+	stack.push(u.clone())
+	on_stack.insert(u.clone())
+	let neighbors = adj.of(u) ?? []
+	{
+		for v in neighbors {
+			if on_stack.contains(v) {
+				// Found cycle: v ... u -> v
+				let mut pos = 0
+				while pos < stack.len() && stack[pos] != v {
+					pos += 1
+				}
+				if pos < stack.len() {
+					let mut cycle: Vec[String] = []
+					let mut k = pos
+					while k < stack.len() {
+						cycle.push(stack[k].clone())
+						k += 1
+					}
+					cycles.push(cycle)
+				}
+			} else if !visited.contains(v) {
+				find_cycles_dfs(v, adj, visited, stack, on_stack, cycles)
+			}
+		}
+	}
+	on_stack.remove(u)
+	stack.pop()
+}
+
+// Adds the rules a sequence calls before it must consume; `false` once the
+// sequence stops (what follows is reached only after input was consumed).
+fn collect_nullable_deps(patterns: ref Vec[ModelPattern], nullable_rules: ref collections::HashSet[String], mut deps: Vec[String]) {
+	for p in patterns {
+		if !nullable_dep(p, nullable_rules, deps) {
+			return
+		}
+	}
+}
+
+fn nullable_dep(p: ref ModelPattern, nullable_rules: ref collections::HashSet[String], mut deps: Vec[String]) -> bool {
+	return match p {
+		ModelPattern::RuleCall(_, path, _, _) => {
+			let name = path_last(path) ?? ""
+			push_unique(deps, name.clone())
+			nullable_rules.contains(name)
+		}
+		ModelPattern::Group(_, alts) => {
+			let mut group_nullable = false
+			for a in alts {
+				collect_nullable_deps(a.seq, nullable_rules, deps)
+				if is_sequence_nullable(a.seq, nullable_rules) {
+					group_nullable = true
+				}
+			}
+			group_nullable
+		}
+		ModelPattern::Optional(inner) => {
+			collect_nullable_deps([inner.clone()], nullable_rules, deps)
+			true
+		}
+		ModelPattern::Repeat(inner) => {
+			collect_nullable_deps([inner.clone()], nullable_rules, deps)
+			true
+		}
+		ModelPattern::Fold(f) => {
+			collect_nullable_deps([f.pattern.clone()], nullable_rules, deps)
+			!(f.min > 0 && !is_pattern_nullable_precise(f.pattern, nullable_rules))
+		}
+		ModelPattern::Plus(inner) => {
+			collect_nullable_deps([inner.clone()], nullable_rules, deps)
+			is_pattern_nullable_precise(inner, nullable_rules)
+		}
+		// A bounded repetition behaves like `*` when it may match nothing
+		// and like `+` when it must match at least once.
+		ModelPattern::Bounded(q, min, _, _) => {
+			collect_nullable_deps([q.clone()], nullable_rules, deps)
+			!(min > 0 && !is_pattern_nullable_precise(q, nullable_rules))
+		}
+		ModelPattern::SpanBinding(inner, _) => {
+			collect_nullable_deps([inner.clone()], nullable_rules, deps)
+			is_pattern_nullable_precise(inner, nullable_rules)
+		}
+		// Peek/Not consume nothing, so we continue to next pattern
+		ModelPattern::Peek(inner, _) => {
+			collect_nullable_deps([inner.clone()], nullable_rules, deps)
+			true
+		}
+		ModelPattern::Not(inner) => {
+			collect_nullable_deps([inner.clone()], nullable_rules, deps)
+			true
+		}
+		ModelPattern::Recover(_, body, _) => {
+			collect_nullable_deps([body.clone()], nullable_rules, deps)
+			true
+		}
+		ModelPattern::Until(_, q) => {
+			collect_nullable_deps([q.clone()], nullable_rules, deps)
+			true
+		}
+		ModelPattern::Count(_, q) => {
+			collect_nullable_deps([q.clone()], nullable_rules, deps)
+			is_pattern_nullable_precise(q, nullable_rules)
+		}
+		ModelPattern::LexicalScope(q) => {
+			collect_nullable_deps([q.clone()], nullable_rules, deps)
+			is_pattern_nullable_precise(q, nullable_rules)
+		}
+		ModelPattern::SpacedScope(q) => {
+			collect_nullable_deps([q.clone()], nullable_rules, deps)
+			is_pattern_nullable_precise(q, nullable_rules)
+		}
+		ModelPattern::Lit(_, _) => false
+		ModelPattern::Bracketed(_) => false
+		ModelPattern::Braced(_) => false
+		ModelPattern::Parenthesized(_) => false
+		ModelPattern::Fail(_) => false
+		ModelPattern::Cut => true
+		ModelPattern::Guard(_, _) => true
+	}
+}
+
+fn find_unused_rules(g: ref GrammarDefinition) -> collections::HashSet[String] {
+	let mut used: collections::HashSet[String] = collections::HashSet()
+	let mut queue: Vec[String] = []
+
+	// Roots are:
+	// 1. All rules visible outside the grammar (`pub`, `pub(crate)`, …)
+	for rule in g.rules {
+		if rule.vis.len() > 0 {
+			used.insert(rule.name.clone())
+			queue.push(rule.name.clone())
+		}
+	}
+
+	// Special case for "WS" - it's implicitly used by the backend
+	for rule in g.rules {
+		if rule.name == "WS" && used.insert("WS") {
+			queue.push("WS")
+		}
+	}
+
+	// 2. If no pub rules (and no WS), the first rule is the root.
+	if used.len() == 0 && g.rules.len() > 0 {
+		used.insert(g.rules[0].name.clone())
+		queue.push(g.rules[0].name.clone())
+	}
+
+	let mut head = 0
+	while head < queue.len() {
+		let current_name = queue[head].clone()
+		head += 1
+		for rule in g.rules {
+			if rule.name == current_name {
+				for variant in rule.variants {
+					let mut called: Vec[String] = []
+					collect_called_rules(variant.pattern, called)
+					for callee in called {
+						if used.insert(callee.clone()) {
+							queue.push(callee.clone())
+						}
+					}
+				}
+			}
+		}
+	}
+
+	let mut unused: collections::HashSet[String] = collections::HashSet()
+	for r in g.rules {
+		if !used.contains(r.name) {
+			unused.insert(r.name.clone())
+		}
+	}
+	return unused
+}
+
+fn collect_called_rules(patterns: ref Vec[ModelPattern], mut out: Vec[String]) {
+	for p in patterns {
+		match p {
+			ModelPattern::RuleCall(_, path, _, args) => {
+				// Check if it's a simple call
+				match path_ident(path) {
+					n => out.push(n)
+					null => {}
+				}
+				for a in args {
+					match a.pattern() {
+						q => collect_called_rules([q], out)
+						null => {}
+					}
+				}
+			}
+			ModelPattern::Group(_, alts) => {
+				for a in alts {
+					collect_called_rules(a.seq, out)
+				}
+			}
+			ModelPattern::Optional(inner) => collect_called_rules([inner.clone()], out)
+			ModelPattern::Repeat(inner) => collect_called_rules([inner.clone()], out)
+			ModelPattern::Plus(inner) => collect_called_rules([inner.clone()], out)
+			ModelPattern::SpanBinding(inner, _) => collect_called_rules([inner.clone()], out)
+			ModelPattern::Peek(inner, _) => collect_called_rules([inner.clone()], out)
+			ModelPattern::Not(inner) => collect_called_rules([inner.clone()], out)
+			ModelPattern::Until(_, inner) => collect_called_rules([inner.clone()], out)
+			ModelPattern::Count(_, inner) => collect_called_rules([inner.clone()], out)
+			ModelPattern::Bounded(inner, _, _, _) => collect_called_rules([inner.clone()], out)
+			ModelPattern::LexicalScope(inner) => collect_called_rules([inner.clone()], out)
+			ModelPattern::SpacedScope(inner) => collect_called_rules([inner.clone()], out)
+			ModelPattern::Fold(f) => {
+				collect_called_rules([f.pattern.clone()], out)
+				match f.sep {
+					sep => collect_called_rules([sep.clone()], out)
+					null => {}
+				}
+			}
+			ModelPattern::Recover(_, body, sync_) => {
+				collect_called_rules([body.clone()], out)
+				collect_called_rules([sync_.clone()], out)
+			}
+			ModelPattern::Bracketed(inner) => collect_called_rules(inner, out)
+			ModelPattern::Braced(inner) => collect_called_rules(inner, out)
+			ModelPattern::Parenthesized(inner) => collect_called_rules(inner, out)
+			else => {}
+		}
+	}
+}
+
+fn compute_first_sets_and_errors(g: ref GrammarDefinition, nullable_rules: ref collections::HashSet[String], mut first_sets: collections::HashMap[String, collections::HashSet[String]], mut errors: Vec[GrammarError]) {
+	for rule in g.rules {
+		first_sets.insert(rule.name.clone(), collections::HashSet())
+	}
+
+	// 1. Compute Nullable Fixpoint for FIRST sets
+	let mut changed = true
+	while changed {
+		changed = false
+		for rule in g.rules {
+			let mut current_first: collections::HashSet[String] = first_sets[rule.name]?.clone() ?? collections::HashSet()
+			let start_len = current_first.len()
+			for variant in rule.variants {
+				collect_first_from_sequence(variant.pattern, first_sets, nullable_rules, current_first)
+			}
+			if current_first.len() != start_len {
+				first_sets.insert(rule.name.clone(), current_first)
+				changed = true
+			}
+		}
+	}
+
+	// 2. Generate Shadowing Errors (Exact Duplicate and Prefix Shadowing)
+	for rule in g.rules {
+		let mut i = 0
+		while i < rule.variants.len() {
+			let v1 = rule.variants[i].clone()
+			i += 1
+			// If an action returns an error, the parser backtracks to the
+			// next alternative, so this one cannot shadow anything.
+			if action_may_fail(v1.action) {
+				continue
+			}
+			// Check against subsequent variants
+			let mut j = i
+			while j < rule.variants.len() {
+				let v2 = rule.variants[j]
+				j += 1
+				if sequence_structure_eq(v1.pattern, v2.pattern) {
+					errors.push(GrammarError { message: f"Rule '{rule.name}': Alternative {i} and {j} are identical. Alternative {j} is dead code." })
+					// No need to check prefix if identical
+					continue
+				}
+				if sequence_is_prefix(v1.pattern, v2.pattern) {
+					errors.push(GrammarError { message: f"Rule '{rule.name}': Alternative {i} shadows Alternative {j} (prefix). Swap the order for longest-match." })
+				}
+			}
+		}
+	}
+}
+
+// Whether an action can fail: it contains `return` or `?` anywhere.
+// Conservative - at worst a dead alternative goes unreported, but a working
+// grammar is never rejected.
+fn action_may_fail(action: ref Vec[Tok]) -> bool {
+	for t in action {
+		let hit = match t {
+			Tok::Ident(word) => word == "return"
+			Tok::Punct(mark, _) => mark == "?"
+			Tok::Group(_, inner) => action_may_fail(inner)
+			Tok::Lit(_) => false
+			// Generated Rust; an action is read from the grammar.
+			Tok::Text(_) => false
+		}
+		if hit {
+			return true
+		}
+	}
+	return false
+}
+
+fn collect_first_from_sequence(patterns: ref Vec[ModelPattern], first_sets: ref collections::HashMap[String, collections::HashSet[String]], nullable_rules: ref collections::HashSet[String], mut acc: collections::HashSet[String]) {
+	for p in patterns {
+		if !collect_first_from_pattern(p, first_sets, nullable_rules, acc) {
+			return
+		}
+	}
+}
+
+// FIRST of a single inner pattern; `true` if it may match empty input.
+fn inner_first(inner: ref ModelPattern, first_sets: ref collections::HashMap[String, collections::HashSet[String]], nullable_rules: ref collections::HashSet[String], mut acc: collections::HashSet[String]) -> bool {
+	collect_first_from_sequence([inner.clone()], first_sets, nullable_rules, acc)
+	return is_pattern_nullable_precise(inner, nullable_rules)
+}
+
+// Adds the FIRST tokens of one pattern of a sequence to `acc`, and says
+// whether collection goes on to the next pattern (that is, whether the
+// pattern may match empty input).
+fn collect_first_from_pattern(p: ref ModelPattern, first_sets: ref collections::HashMap[String, collections::HashSet[String]], nullable_rules: ref collections::HashSet[String], mut acc: collections::HashSet[String]) -> bool {
+	return match p {
+		ModelPattern::Lit(_, lit) => {
+			match lit_str_value(lit) {
+				s => {
+					acc.insert("\"" + s + "\"")
+					return false
+				}
+				null => {}
+			}
+			match lit_char_value(lit) {
+				c => {
+					acc.insert("'" + c + "'")
+					return false
+				}
+				null => {}
+			}
+			acc.insert("LIT")
+			false
+		}
+		ModelPattern::RuleCall(_, path, _, _) => {
+			let name = path_last(path) ?? ""
+			match first_sets[name] {
+				fs => {
+					for t in fs {
+						acc.insert(t.clone())
+					}
+				}
+				null => {
+					acc.insert("<" + name + ">")
+				}
+			}
+			nullable_rules.contains(name)
+		}
+		ModelPattern::Group(_, alts) => {
+			let mut group_nullable = false
+			for a in alts {
+				collect_first_from_sequence(a.seq, first_sets, nullable_rules, acc)
+				if is_sequence_nullable(a.seq, nullable_rules) {
+					group_nullable = true
+				}
+			}
+			group_nullable
+		}
+		ModelPattern::Bracketed(_) => {
+			acc.insert("Bracket")
+			false
+		}
+		ModelPattern::Braced(_) => {
+			acc.insert("Brace")
+			false
+		}
+		ModelPattern::Parenthesized(_) => {
+			acc.insert("Paren")
+			false
+		}
+		// Always continue, whatever the inner pattern's nullability.
+		ModelPattern::Optional(inner) => {
+			inner_first(inner, first_sets, nullable_rules, acc)
+			true
+		}
+		ModelPattern::Repeat(inner) => {
+			inner_first(inner, first_sets, nullable_rules, acc)
+			true
+		}
+		ModelPattern::Peek(inner, _) => {
+			inner_first(inner, first_sets, nullable_rules, acc)
+			true
+		}
+		ModelPattern::Recover(_, body, _) => {
+			inner_first(body, first_sets, nullable_rules, acc)
+			true
+		}
+		ModelPattern::Until(_, q) => {
+			inner_first(q, first_sets, nullable_rules, acc)
+			true
+		}
+		ModelPattern::Plus(inner) => inner_first(inner, first_sets, nullable_rules, acc)
+		ModelPattern::SpanBinding(inner, _) => inner_first(inner, first_sets, nullable_rules, acc)
+		ModelPattern::Count(_, q) => inner_first(q, first_sets, nullable_rules, acc)
+		ModelPattern::LexicalScope(q) => inner_first(q, first_sets, nullable_rules, acc)
+		ModelPattern::SpacedScope(q) => inner_first(q, first_sets, nullable_rules, acc)
+		ModelPattern::Bounded(q, min, _, _) => {
+			let nullable = inner_first(q, first_sets, nullable_rules, acc)
+			min == 0 || nullable
+		}
+		ModelPattern::Fold(f) => {
+			let nullable = inner_first(f.pattern, first_sets, nullable_rules, acc)
+			f.min == 0 || nullable
+		}
+		// Fail does not contribute tokens to FIRST set and stops execution.
+		ModelPattern::Fail(_) => false
+		// Not, and patterns that consume nothing.
+		else => true
+	}
+}
+
+// =============================================================================
+//  Shadowing / Dead Code Analysis Helpers
+// =============================================================================
+
+fn peel(p: ref ModelPattern) -> ModelPattern {
+	return match p {
+		ModelPattern::SpanBinding(inner, _) => peel(inner)
+		else => p.clone()
+	}
+}
+
+fn sequence_structure_eq(seq1: ref Vec[ModelPattern], seq2: ref Vec[ModelPattern]) -> bool {
+	if seq1.len() != seq2.len() {
+		return false
+	}
+	let mut i = 0
+	while i < seq1.len() {
+		if !pattern_structure_eq(seq1[i], seq2[i]) {
+			return false
+		}
+		i += 1
+	}
+	return true
+}
+
+fn sequence_is_prefix(prefix: ref Vec[ModelPattern], full: ref Vec[ModelPattern]) -> bool {
+	if prefix.len() >= full.len() {
+		return false
+	}
+	let mut i = 0
+	while i < prefix.len() {
+		if !pattern_structure_eq(prefix[i], full[i]) {
+			return false
+		}
+		i += 1
+	}
+	return true
+}
+
+fn arguments_structure_eq(args1: ref Vec[Argument], args2: ref Vec[Argument]) -> bool {
+	if args1.len() != args2.len() {
+		return false
+	}
+	let mut i = 0
+	while i < args1.len() {
+		let same = match args1[i] {
+			Argument::Positional(p1) => match args2[i] {
+				Argument::Positional(p2) => pattern_structure_eq(p1, p2)
+				else => false
+			}
+			Argument::Named(n1, p1) => match args2[i] {
+				Argument::Named(n2, p2) => n1 == n2 && pattern_structure_eq(p1, p2)
+				else => false
+			}
+			Argument::Value(n1, e1) => match args2[i] {
+				Argument::Value(n2, e2) => n1 == n2 && toks_eq(e1, e2)
+				else => false
+			}
+		}
+		if !same {
+			return false
+		}
+		i += 1
+	}
+	return true
+}
+
+// Computed bounds are the same only when written the same.
+fn same_dyn_bounds(d1: ref DynBounds?, d2: ref DynBounds?) -> bool {
+	return match d1 {
+		x => match d2 {
+			y => {
+				let same_max = match x.max {
+					DynMax::Exact => match y.max {
+						DynMax::Exact => true
+						else => false
+					}
+					DynMax::Open => match y.max {
+						DynMax::Open => true
+						else => false
+					}
+					DynMax::To(e1) => match y.max {
+						DynMax::To(e2) => toks_eq(e1, e2)
+						else => false
+					}
+				}
+				same_max && toks_eq(x.min, y.min)
+			}
+			null => false
+		}
+		null => d2 == null
+	}
+}
+
+fn pattern_structure_eq(q1: ref ModelPattern, q2: ref ModelPattern) -> bool {
+	let p1 = peel(q1)
+	let p2 = peel(q2)
+	return match p1 {
+		ModelPattern::Cut => match p2 {
+			ModelPattern::Cut => true
+			else => false
+		}
+		ModelPattern::Guard(c1, _) => match p2 {
+			ModelPattern::Guard(c2, _) => toks_eq(c1, c2)
+			else => false
+		}
+		ModelPattern::Lit(_, l1) => match p2 {
+			ModelPattern::Lit(_, l2) => tok_eq(l1, l2)
+			else => false
+		}
+		ModelPattern::RuleCall(_, r1, _, a1) => match p2 {
+			ModelPattern::RuleCall(_, r2, _, a2) => toks_eq(r1, r2) && arguments_structure_eq(a1, a2)
+			else => false
+		}
+		ModelPattern::Group(_, g1) => match p2 {
+			ModelPattern::Group(_, g2) => {
+				if g1.len() != g2.len() {
+					return false
+				}
+				let mut i = 0
+				while i < g1.len() {
+					if !sequence_structure_eq(g1[i].seq, g2[i].seq) {
+						return false
+					}
+					i += 1
+				}
+				true
+			}
+			else => false
+		}
+		ModelPattern::Bracketed(s1) => match p2 {
+			ModelPattern::Bracketed(s2) => sequence_structure_eq(s1, s2)
+			else => false
+		}
+		ModelPattern::Braced(s1) => match p2 {
+			ModelPattern::Braced(s2) => sequence_structure_eq(s1, s2)
+			else => false
+		}
+		ModelPattern::Parenthesized(s1) => match p2 {
+			ModelPattern::Parenthesized(s2) => sequence_structure_eq(s1, s2)
+			else => false
+		}
+		ModelPattern::Optional(i1) => match p2 {
+			ModelPattern::Optional(i2) => pattern_structure_eq(i1, i2)
+			else => false
+		}
+		ModelPattern::Repeat(i1) => match p2 {
+			ModelPattern::Repeat(i2) => pattern_structure_eq(i1, i2)
+			else => false
+		}
+		ModelPattern::Plus(i1) => match p2 {
+			ModelPattern::Plus(i2) => pattern_structure_eq(i1, i2)
+			else => false
+		}
+		ModelPattern::Peek(i1, _) => match p2 {
+			ModelPattern::Peek(i2, _) => pattern_structure_eq(i1, i2)
+			else => false
+		}
+		ModelPattern::Not(i1) => match p2 {
+			ModelPattern::Not(i2) => pattern_structure_eq(i1, i2)
+			else => false
+		}
+		ModelPattern::Count(_, i1) => match p2 {
+			ModelPattern::Count(_, i2) => pattern_structure_eq(i1, i2)
+			else => false
+		}
+		ModelPattern::Bounded(i1, min1, max1, d1) => match p2 {
+			ModelPattern::Bounded(i2, min2, max2, d2) => min1 == min2 && max1 == max2 && same_dyn_bounds(d1, d2) && pattern_structure_eq(i1, i2)
+			else => false
+		}
+		ModelPattern::Recover(_, b1, s1) => match p2 {
+			ModelPattern::Recover(_, b2, s2) => pattern_structure_eq(b1, b2) && pattern_structure_eq(s1, s2)
+			else => false
+		}
+		ModelPattern::Until(_, i1) => match p2 {
+			ModelPattern::Until(_, i2) => pattern_structure_eq(i1, i2)
+			else => false
+		}
+		ModelPattern::LexicalScope(i1) => match p2 {
+			ModelPattern::LexicalScope(i2) => pattern_structure_eq(i1, i2)
+			else => false
+		}
+		ModelPattern::SpacedScope(i1) => match p2 {
+			ModelPattern::SpacedScope(i2) => pattern_structure_eq(i1, i2)
+			else => false
+		}
+		ModelPattern::Fail(m1) => match p2 {
+			// Compare error messages roughly (optional equality)
+			ModelPattern::Fail(m2) => match m1 {
+				x => match m2 {
+					y => {
+						let s1 = lit_str_value(x)
+						let s2 = lit_str_value(y)
+						s1 != null && s2 != null && s1 == s2
+					}
+					null => false
+				}
+				null => m2 == null
+			}
+			else => false
+		}
+		else => false
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Rules that are a literal
+// -----------------------------------------------------------------------------
+
+// For every rule that matches nothing but literals, the literals it matches.
+//
+// A terminator is *scanned* for (`memchr`) rather than tried at every
+// position when its match is a fixed string, and until this map existed a
+// rule of one's own never qualified - `until(";")` scanned and `until(SEP)`,
+// with `SEP -> () = ";"`, did not, at 2.7x the cost on eight-character fields
+// and 7.3x on forty-character ones. Under a `#[frame]` it was not slow but
+// rejected: the frame check could not see that the terminator covered the
+// boundary. Both sides read this map, so that the code generator and the
+// frame check cannot disagree about what a terminator is.
+//
+// A rule qualifies when **every** variant is a single literal, or a group of
+// alternatives that are, or a call to another rule that qualifies. Chains
+// resolve; a cycle does not qualify.
+//
+// **Only a lexical rule qualifies**, and that is not a detail. A syntactic
+// rule skips whitespace before its elements, so `sep -> () = ";"` matches
+// ` ;` as well - it begins where the whitespace begins, which is not where
+// the literal is. Scanning for `;` would stop in a different place, and under
+// a frame the whitespace could consume the boundary. Name the rule in
+// uppercase (`SEP`) to get the fast path.
+pub fn literal_rules(g: ref GrammarDefinition) -> collections::HashMap[String, Vec[String]] {
+	let mut by_name: collections::HashMap[String, Rule] = collections::HashMap()
+	for r in g.rules {
+		by_name.insert(r.name.clone(), r.clone())
+	}
+	let mut out: collections::HashMap[String, Vec[String]] = collections::HashMap()
+	for rule in g.rules {
+		let mut visiting: collections::HashSet[String] = collections::HashSet()
+		match rule_literals(rule, by_name, visiting) {
+			lits => out.insert(rule.name.clone(), lits)
+			null => {}
+		}
+	}
+	return out
+}
+
+fn rule_literals(rule: ref Rule, by_name: ref collections::HashMap[String, Rule], mut visiting: collections::HashSet[String]) -> Vec[String]? {
+	// A syntactic rule begins with whitespace, so it is not its literal.
+	if !rule.is_lexical || rule.params.len() > 0 {
+		return null
+	}
+	if !visiting.insert(rule.name.clone()) {
+		// a cycle matches nothing fixed
+		return null
+	}
+	let mut lits: Vec[String] = []
+	let mut ok = true
+	for v in rule.variants {
+		if v.pattern.len() != 1 {
+			ok = false
+			break
+		}
+		if !collect_literals(v.pattern[0], by_name, visiting, lits) {
+			ok = false
+			break
+		}
+	}
+	visiting.remove(rule.name)
+	if ok && lits.len() > 0 {
+		return lits
+	}
+	return null
+}
+
+fn collect_literals(p: ref ModelPattern, by_name: ref collections::HashMap[String, Rule], mut visiting: collections::HashSet[String], mut out: Vec[String]) -> bool {
+	return match p {
+		ModelPattern::Lit(_, lit) => {
+			match lit_str_value(lit) {
+				s => {
+					push_unique(out, s)
+					return true
+				}
+				null => {}
+			}
+			match lit_char_value(lit) {
+				c => {
+					push_unique(out, c)
+					return true
+				}
+				null => {}
+			}
+			false
+		}
+		ModelPattern::RuleCall(_, path, generics, args) => {
+			if generics.len() > 0 || args.len() > 0 {
+				return false
+			}
+			let name = match path_last(path) {
+				n => n.clone()
+				null => {
+					return false
+				}
+			}
+			let target = match by_name[name] {
+				t => t.clone()
+				null => {
+					// a builtin or a hand-written parser
+					return false
+				}
+			}
+			match rule_literals(target, by_name, visiting) {
+				lits => {
+					for l in lits {
+						push_unique(out, l.clone())
+					}
+					true
+				}
+				null => false
+			}
+		}
+		ModelPattern::Group(_, alts) => {
+			for a in alts {
+				if a.seq.len() != 1 {
+					return false
+				}
+				if !collect_literals(a.seq[0], by_name, visiting, out) {
+					return false
+				}
+			}
+			true
+		}
+		else => false
+	}
+}
+
+pub fn push_unique(mut out: Vec[String], text: String) {
+	for t in out {
+		if t == text {
+			return
+		}
+	}
+	out.push(text)
+}
