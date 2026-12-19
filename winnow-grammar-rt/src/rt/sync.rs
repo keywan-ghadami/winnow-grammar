@@ -81,6 +81,8 @@ mod counted {
             this.inner().strong.load(Relaxed)
         }
 
+        // Only the pool's tests compare buffers by address.
+        #[cfg(test)]
         pub(crate) fn ptr_eq(this: &Self, other: &Self) -> bool {
             this.ptr == other.ptr
         }
