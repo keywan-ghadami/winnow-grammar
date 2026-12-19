@@ -31,7 +31,9 @@ compiled=$(
     } | sort -u
 )
 
-orphans=$(comm -23 <(git ls-files '*.rs' | sort) <(echo "$compiled"))
+# `nikaia/oracle` is a workspace of its own, built by `nikaia/compare.sh`
+# and not by this crate's targets.
+orphans=$(comm -23 <(git ls-files '*.rs' ':!:nikaia/' | sort) <(echo "$compiled"))
 
 if [ -n "$orphans" ]; then
     echo "These files are compiled by no target - add a \`mod\` for them or delete them:" >&2
