@@ -52,14 +52,19 @@ rayon = { version = "1.10", optional = true }
 # `ahash` and `ahash-compile-time-rng` features above.
 ahash = { version = "0.8.12", optional = true, default-features = false }
 
-[dev-dependencies]
-# The unit tests generate parsers with the macro (`rt/pool.rs`).
-winnow-grammar-macros = { path = "../winnow-grammar-macros", version = "0.2.0" }
-# The doc examples are written as a user writes them, through `winnow_grammar`.
-winnow-grammar = { path = "..", version = "0.2.0" }
-
 # The pool's model under every interleaving of its threads, up to a bound:
 # `RUSTFLAGS="--cfg loom" cargo test --release -p winnow-grammar-rt --lib rt::pool::loom`
-# (ADR 29 *Checks*). Only in that build.
-[target.'cfg(loom)'.dev-dependencies]
+# (ADR 29 *Checks*). Only in that build. A normal dependency, not a
+# dev-dependency: the dev-dependency on `winnow-grammar` below builds this
+# crate a second time as an ordinary library, and that copy is compiled with
+# `--cfg loom` as well.
+[target.'cfg(loom)'.dependencies]
 loom = "0.7"
+
+# Path only, no version: `cargo publish` drops such dev-dependencies, so this
+# crate can be published before `winnow-grammar`, which depends on it.
+[dev-dependencies]
+# The unit tests generate parsers with the macro (`rt/pool.rs`).
+winnow-grammar-macros = { path = "../winnow-grammar-macros" }
+# The doc examples are written as a user writes them, through `winnow_grammar`.
+winnow-grammar = { path = ".." }
