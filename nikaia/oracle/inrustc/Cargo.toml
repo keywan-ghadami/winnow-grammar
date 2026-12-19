@@ -20,3 +20,8 @@ proc-macro2 = "1.0"
 quote = "1.0"
 syn = { version = "2.0", features = ["full", "extra-traits", "visit-mut"] }
 winnow-grammar-model = { path = "../../../winnow-grammar-model" }
+
+# Used by the macro's generator, which `src/lib.rs` includes by `#[path]`
+# from outside this crate's `src/`, where cargo-machete does not look.
+[package.metadata.cargo-machete]
+ignored = ["quote", "syn"]
