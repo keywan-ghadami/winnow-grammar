@@ -42,8 +42,9 @@ ahash-compile-time-rng = ["dep:ahash", "ahash?/std", "ahash?/compile-time-rng"]
 winnow = { version = "1", features = ["simd"] }
 # The scans for two or three single bytes keep memchr's AVX2 searcher in a
 # `static` per scan site (`rt::FindBytes2`, ADR 24 §12b); winnow already
-# depends on it through `simd`.
-memchr = "2.7"
+# depends on it through `simd`. 2.8 for the vector count behind
+# `memchr_iter(..).count()` (`rt::reader::count_lines`).
+memchr = "2.8"
 proc-macro2 = "1.0"
 quote = "1.0"
 lasso = { version = "0.7", features = ["multi-threaded"] }

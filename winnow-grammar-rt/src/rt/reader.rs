@@ -506,14 +506,15 @@ pub(crate) mod copied {
     }
 }
 
-/// `\n` in `b`. Counted in `u8` over runs of 255 bytes, a shape the compiler
-/// turns into a vector loop: `memchr_iter` pays per match, and a plain
-/// `filter().count()` per byte - 3.5 instructions a byte, a fifth of a
-/// 1BRC row's parse.
+/// `\n` in `b`. `memchr_iter`'s `count` is memchr's own vector count (since
+/// 2.6, AVX2 where the CPU has it): about 0.23 instructions a byte however
+/// dense the newlines are, against 0.6 for the `u8` sums over runs of 255
+/// bytes it replaces and 3.5 for a plain `filter().count()`. Every byte a
+/// stream drops passes through here once (`Buf::drop_front`), so on a VCF
+/// of 706-byte lines it was 419 instructions a line, more than the parse
+/// of its first five columns.
 pub(crate) fn count_lines(b: &[u8]) -> usize {
-    b.chunks(255)
-        .map(|c| c.iter().map(|&x| (x == b'\n') as u8).sum::<u8>() as usize)
-        .sum()
+    memchr::memchr_iter(b'\n', b).count()
 }
 
 /// The room a read is handed when there is not enough zeroed room past what
@@ -723,6 +724,32 @@ mod tests {
     use super::*;
     use crate::Shelves;
     use std::io::Cursor;
+
+    /// `count_lines` counts every `\n`, at every length around the vector
+    /// widths and at every density, the ends included.
+    #[test]
+    fn count_lines_counts_every_newline() {
+        let most = if cfg!(miri) { 70 } else { 600 };
+        for len in 0..most {
+            for every in [1, 2, 3, 15, 31, 32, 33, 64, 255, 256, usize::MAX] {
+                let bytes: Vec<u8> = (0..len)
+                    .map(|i| {
+                        if every != usize::MAX && i % every == every - 1 {
+                            b'\n'
+                        } else {
+                            b'a'
+                        }
+                    })
+                    .collect();
+                let naive = bytes.iter().filter(|&&b| b == b'\n').count();
+                assert_eq!(
+                    count_lines(&bytes),
+                    naive,
+                    "len {len}, a newline every {every}"
+                );
+            }
+        }
+    }
 
     /// Texts, under Miri as well: fewer, which checks the same paths.
     const TEXTS: usize = if cfg!(miri) { 40 } else { 1000 };

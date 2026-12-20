@@ -5,6 +5,17 @@
 
 ### Changed
 
+- **A stream counts the lines it drops with memchr's vector count (Nikaia
+  #4281).** `rt::reader::count_lines`, which every byte a stream drops
+  passes through once (`Buf::drop_front`, the pool's parts), is
+  `memchr_iter(b'\n', ..).count()`: memchr's own count (AVX2 where the CPU
+  has it), about 0.23 instructions a byte at any density, where the `u8`
+  sums over runs of 255 bytes took 0.6. Callgrind over 140.5 MB of the GIAB
+  HG002 VCF (706-byte lines): 83.8 to 32.9 million instructions; over
+  78.1 MB of 1BRC-like rows (15.6 bytes a line): 46.6 to 18.3 million;
+  over 50 MB of two-byte lines: 29.8 to 11.7 million. `memchr` is required
+  at 2.8.
+
 - **An `_each` item parses unwrapped where nothing emits or shelves
   (Nikaia #3469).** Where no action below a stream rule emits (ADR 28) or
   shelves (ADR 30), the item step of `_reader_each` no longer parses inside
