@@ -874,8 +874,12 @@ fn an_error_of_a_stream_that_counts_no_lines_renders_its_offset() {
                 reading(1, BIG).with_lines(false),
             )
             .unwrap_err();
-            let shown = got.render_excerpt_offsets();
-            assert_eq!(mem.render_offsets(input), shown, "{input:?}, step {step}");
+            let shown = got.render_excerpt_as(winnow_grammar::Positions::Offsets);
+            assert_eq!(
+                mem.render_as(input, winnow_grammar::Positions::Offsets),
+                shown,
+                "{input:?}, step {step}"
+            );
             assert!(!shown.contains(" at line "), "{shown}");
             compared += 1;
         }

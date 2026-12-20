@@ -654,6 +654,11 @@ impl Reading {
     pub const fn with_lines(self, lines: bool) -> Self {
         Reading { lines, ..self }
     }
+
+    /// The same, counting lines where `positions` needs them.
+    pub const fn with_positions(self, positions: crate::Positions) -> Self {
+        self.with_lines(positions.counts_lines())
+    }
 }
 
 impl Default for Reading {

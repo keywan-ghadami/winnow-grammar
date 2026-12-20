@@ -11,7 +11,9 @@
   over every byte they drop; the error then renders with
   `ParseError::render_excerpt_offsets` (`… at byte N, column C`, the line
   under it with a blank gutter), and an input in memory renders the same
-  with `ParseError::render_offsets`. The match, the items and the failures
+  with `ParseError::render_offsets`. `winnow_grammar::Positions` (`Lines`,
+  `Offsets`) names the choice: `Reading::with_positions`,
+  `ParseError::render_as`, `render_excerpt_as`. The match, the items and the failures
   are the same either way; only the message differs. On the GIAB HG002 VCF
   the line count was 165 of a `@stream` grammar's 838 instructions a
   record.

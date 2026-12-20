@@ -139,6 +139,28 @@ pub struct ErrorCore {
     pub excerpt: Option<Excerpt>,
 }
 
+/// **What an error's position says** (Nikaia's `positions:`,
+/// ADR-grammar-variants-v1): its line and column ([`ParseError::render`],
+/// [`ParseError::render_excerpt`]), or its byte offset and column
+/// ([`ParseError::render_offsets`], [`ParseError::render_excerpt_offsets`]),
+/// for which a stream counts no lines ([`Reading::lines`](crate::rt::Reading::lines)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Positions {
+    /// The line and the column: the stream counts the newlines it drops.
+    #[default]
+    Lines,
+    /// The byte offset from the start of the input and the column; no
+    /// newline is counted.
+    Offsets,
+}
+
+impl Positions {
+    /// Whether a stream must count the lines it drops for this.
+    pub const fn counts_lines(self) -> bool {
+        matches!(self, Positions::Lines)
+    }
+}
+
 /// The line an error of a stream is on, taken while it was still in the
 /// buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -605,6 +627,25 @@ impl ParseError {
             self.push_notes(&mut s);
         }
         s
+    }
+
+    /// [`render`](Self::render) or [`render_offsets`](Self::render_offsets),
+    /// as `positions` says.
+    pub fn render_as<T: AsRef<[u8]> + ?Sized>(&self, source: &T, positions: Positions) -> String {
+        match positions {
+            Positions::Lines => self.render(source),
+            Positions::Offsets => self.render_offsets(source),
+        }
+    }
+
+    /// [`render_excerpt`](Self::render_excerpt) or
+    /// [`render_excerpt_offsets`](Self::render_excerpt_offsets), as
+    /// `positions` says.
+    pub fn render_excerpt_as(&self, positions: Positions) -> String {
+        match positions {
+            Positions::Lines => self.render_excerpt(),
+            Positions::Offsets => self.render_excerpt_offsets(),
+        }
     }
 
     fn render_text(&self, source: &str) -> String {

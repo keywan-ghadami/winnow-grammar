@@ -32,7 +32,8 @@ pub mod test_result;
 pub mod testing;
 
 pub use error::{
-    Diagnostics, Excerpt, ParseError, PRIO_AGGREGATED, PRIO_LABELED, PRIO_NORMAL, PRIO_STRUCTURAL,
+    Diagnostics, Excerpt, ParseError, Positions, PRIO_AGGREGATED, PRIO_LABELED, PRIO_NORMAL,
+    PRIO_STRUCTURAL,
 };
 
 pub use collect::Collect;
