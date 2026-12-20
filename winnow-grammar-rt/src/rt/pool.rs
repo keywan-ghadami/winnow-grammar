@@ -635,7 +635,10 @@ pub struct Pool {
     /// it found before that, as in `Buf`: a long line costs one pass.
     scanned: usize,
     newline: Option<usize>,
-    /// [`Reading::lines`] false: no line is counted.
+    /// The errors say byte offsets ([`ParseContext::positions`]
+    /// `Offsets`): no line is counted.
+    ///
+    /// [`ParseContext::positions`]: crate::ParseContext::positions
     skip_lines: bool,
 }
 
@@ -908,7 +911,7 @@ impl Pool {
 }
 
 impl Buffer for Pool {
-    fn with(reading: &Reading) -> Self {
+    fn with(reading: &Reading, positions: crate::Positions) -> Self {
         let buffers = reading.buffers.max(1);
         let home = Arc::new(Home::new(buffers));
         Pool {
@@ -929,7 +932,7 @@ impl Buffer for Pool {
             short: false,
             scanned: 0,
             newline: None,
-            skip_lines: !reading.lines,
+            skip_lines: !positions.counts_lines(),
         }
     }
 
@@ -1002,7 +1005,7 @@ impl Buffer for Pool {
         }
     }
 
-    fn reclaim(&mut self, keep: usize, _: usize) -> usize {
+    fn reclaim(&mut self, keep: usize, _: usize, _: impl FnOnce() -> bool) -> usize {
         self.drop_behind(keep);
         // What lies before the oldest buffer kept is gone; the buffer read
         // into is never moved within here (`Pool::go_on` does that, for
@@ -1351,23 +1354,23 @@ mod tests {
         }
     }
 
-    /// A held parse read with `Reading::lines` false counts no line, and its
+    /// A held parse on a context whose errors say offsets counts no line, and its
     /// error says the same byte offset and column the counting parse says,
     /// without the line number, however many buffers went before it.
     #[test]
     fn a_held_parse_that_counts_no_lines_names_the_offset() {
         let mut input = entries(ENTRIES, true);
         input.push('!');
-        let run = |lines: bool| {
+        let run = |positions: crate::Positions| {
             Held::parse_doc_reader_each_held(
                 Cursor::new(input.as_bytes()),
-                &mut ParseContext::<()>::default(),
-                Reading::new(16, 4096).with_buffers(2).with_lines(lines),
+                &mut ParseContext::<()>::default().with_positions(positions),
+                Reading::new(16, 4096).with_buffers(2),
                 |_: &&str, _| ControlFlow::<()>::Continue(()),
             )
             .unwrap_err()
         };
-        let (counted, offsets) = (run(true), run(false));
+        let (counted, offsets) = (run(crate::Positions::Lines), run(crate::Positions::Offsets));
         let (c, o) = (
             counted.excerpt.clone().unwrap(),
             offsets.excerpt.clone().unwrap(),
@@ -1517,7 +1520,10 @@ mod tests {
         use crate::Shelves;
         let bytes = [b'x'; 64];
         let mut data = Cursor::new(&bytes[..]);
-        let mut pool = Pool::with(&Reading::new(8, 64).with_buffers(1));
+        let mut pool = Pool::with(
+            &Reading::new(8, 64).with_buffers(1),
+            crate::Positions::Lines,
+        );
         read(&mut pool, &mut data, 0, 0);
         read(&mut pool, &mut data, 8, 8);
         // Shelved, and viewed by an item that counts the buffer.
@@ -1624,7 +1630,10 @@ mod tests {
     fn a_pool_all_held_waits_for_a_buffer_to_come_back() {
         let bytes = [b'x'; 64];
         let mut data = Cursor::new(&bytes[..]);
-        let mut pool = Pool::with(&Reading::new(8, 64).with_buffers(1));
+        let mut pool = Pool::with(
+            &Reading::new(8, 64).with_buffers(1),
+            crate::Positions::Lines,
+        );
         // Reads of 8 bytes, into buffers of 16.
         assert_eq!(read(&mut pool, &mut data, 0, 0), 8);
         assert_eq!(read(&mut pool, &mut data, 8, 8), 8);
@@ -1661,7 +1670,10 @@ mod tests {
     fn what_the_stream_keeps_does_not_count_against_the_items() {
         let bytes = [b'x'; 64];
         let mut data = Cursor::new(&bytes[..]);
-        let mut pool = Pool::with(&Reading::new(8, 64).with_buffers(1));
+        let mut pool = Pool::with(
+            &Reading::new(8, 64).with_buffers(1),
+            crate::Positions::Lines,
+        );
         read(&mut pool, &mut data, 0, 0);
         read(&mut pool, &mut data, 8, 0);
         let held = Arc::clone(&pool.cur.buf);
@@ -1675,7 +1687,7 @@ mod tests {
         assert_eq!(pool.allocated, 3);
         assert_eq!(&pool.window(0, 4).0[..4], b"xxxx");
         // Once the stream needs none of them, they are the items' alone.
-        pool.reclaim(32, 8);
+        pool.reclaim(32, 8, || true);
         assert!(pool.behind.is_empty());
         drop((held, held2));
     }
@@ -1686,7 +1698,10 @@ mod tests {
     fn a_buffer_no_one_holds_is_reused_in_place() {
         let bytes = [b'x'; 64];
         let mut data = Cursor::new(&bytes[..]);
-        let mut pool = Pool::with(&Reading::new(8, 64).with_buffers(1));
+        let mut pool = Pool::with(
+            &Reading::new(8, 64).with_buffers(1),
+            crate::Positions::Lines,
+        );
         read(&mut pool, &mut data, 0, 0);
         read(&mut pool, &mut data, 8, 8);
         let ptr = pool.cur.buf.ptr;

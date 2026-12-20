@@ -143,7 +143,8 @@ pub struct ErrorCore {
 /// ADR-grammar-variants-v1): its line and column ([`ParseError::render`],
 /// [`ParseError::render_excerpt`]), or its byte offset and column
 /// ([`ParseError::render_offsets`], [`ParseError::render_excerpt_offsets`]),
-/// for which a stream counts no lines ([`Reading::lines`](crate::rt::Reading::lines)).
+/// for which a stream counts no lines. A parse chooses it on its context
+/// ([`ParseContext::positions`](crate::ParseContext::positions)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Positions {
     /// The line and the column: the stream counts the newlines it drops.
@@ -564,7 +565,7 @@ impl ParseError {
     }
 
     /// [`render`](Self::render) without the line number, for a caller that
-    /// asked for offsets (`Reading::lines` false, Nikaia's `positions:
+    /// asked for offsets (`ParseContext::positions`, Nikaia's `positions:
     /// Positions::Offsets`): the byte offset of the error from the start of
     /// `source`, its column, and the line under it with a blank gutter.
     pub fn render_offsets<T: AsRef<[u8]> + ?Sized>(&self, source: &T) -> String {
@@ -603,7 +604,8 @@ impl ParseError {
     }
 
     /// [`render_excerpt`](Self::render_excerpt) without the line number:
-    /// the error of a stream read with `Reading::lines` false, which counted
+    /// the error of a stream on a context whose errors say offsets
+    /// ([`ParseContext::positions`](crate::ParseContext::positions)), which counted
     /// none. The byte offset from the start of the input, the column, and
     /// the line as much as the stream still held.
     pub fn render_excerpt_offsets(&self) -> String {

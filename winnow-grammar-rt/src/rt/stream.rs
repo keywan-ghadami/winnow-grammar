@@ -1048,7 +1048,7 @@ impl<
             block: reading.block.max(1),
             lookahead: reading.max_frame.saturating_add(k),
             max_frame: reading.max_frame,
-            buf: B::with(&reading),
+            buf: B::with(&reading, context.positions),
             pos: 0,
             prev_item: None,
             reaching: Vec::new(),
@@ -2265,7 +2265,9 @@ impl<
     #[inline(always)]
     fn reclaim(&mut self) -> usize {
         let keep = self.needed();
-        let shift = self.buf.reclaim(keep, self.block);
+        let ctx = &self.ctx;
+        let lines = || ctx.as_ref().is_none_or(|c| c.positions.counts_lines());
+        let shift = self.buf.reclaim(keep, self.block, lines);
         if shift > 0 {
             self.base += shift;
             self.visible -= shift;

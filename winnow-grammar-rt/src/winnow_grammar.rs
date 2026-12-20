@@ -123,6 +123,16 @@ pub struct ParseContext<S = ()> {
     pub rules: Vec<&'static str>,
     /// When a failing parse is diagnosed - see [`Diagnose`].
     pub diagnose: Diagnose,
+    /// What the position of an error says (ADR-grammar-variants-v1): its
+    /// line and column ([`Positions::Lines`], the default), or its byte
+    /// offset from the start of the input and its column
+    /// ([`Positions::Offsets`]). A `#[stream]` reader on this context counts
+    /// the lines in the bytes it drops only for `Lines`: `Offsets` saves a
+    /// pass over every byte, and its error renders with
+    /// [`ParseError::render_excerpt_offsets`] (or [`ParseError::render_as`]
+    /// and [`ParseError::render_excerpt_as`] with the same value). The
+    /// match, the items and the failures are the same either way.
+    pub positions: Positions,
     /// How often `recover(…)` swallowed a failure and skipped to its
     /// synchronisation point. Counted in both passes, so it is there after a
     /// parse that succeeded - which a parse with recoveries does.
@@ -222,6 +232,7 @@ impl<S: Default> Default for ParseContext<S> {
             cut_stash: Vec::new(),
             rules: Vec::new(),
             diagnose: Diagnose::default(),
+            positions: Positions::Lines,
             recoveries: 0,
             recovered: Vec::new(),
             fold: FoldProgress::default(),
@@ -254,6 +265,7 @@ impl<S> ParseContext<S> {
             cut_stash: Vec::new(),
             rules: Vec::new(),
             diagnose: Diagnose::default(),
+            positions: Positions::Lines,
             recoveries: 0,
             recovered: Vec::new(),
             fold: FoldProgress::default(),
@@ -267,6 +279,12 @@ impl<S> ParseContext<S> {
             reach: usize::MAX,
             emitting: false,
         }
+    }
+
+    /// The same context, its errors saying `positions`
+    /// ([`ParseContext::positions`]).
+    pub fn with_positions(self, positions: Positions) -> Self {
+        Self { positions, ..self }
     }
 
     /// [`with_state`](Self::with_state) with an interner the caller already

@@ -129,7 +129,7 @@ pub(crate) fn caret_line(text: &str, line: usize, at: usize, width: usize) -> St
 }
 
 /// [`caret_line`] for a line whose number is not known: an error of a
-/// stream that counts no lines (`Reading::lines` false). The gutter is
+/// stream that counts no lines (`ParseContext::positions` `Offsets`). The gutter is
 /// blank, as wide as a numbered one.
 pub(crate) fn caret_line_unnumbered(text: &str, at: usize, width: usize) -> String {
     caret_line_after(text, "     | ", at, width)

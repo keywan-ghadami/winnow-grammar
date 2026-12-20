@@ -852,7 +852,8 @@ fn a_character_decoded_from_bytes_waits_for_all_of_its_bytes() {
     }
 }
 
-/// Read with `Reading::lines` false, a stream counts no line and its error
+/// On a context whose errors say offsets (`ParseContext::positions`), a
+/// stream counts no line and its error
 /// renders as the parse in memory renders it with offsets: the same byte
 /// offset, column and line, without the line's number.
 #[test]
@@ -867,11 +868,12 @@ fn an_error_of_a_stream_that_counts_no_lines_renders_its_offset() {
             continue;
         };
         for step in [1, 5] {
-            let mut ctx = ParseContext::<()>::default();
+            let mut ctx =
+                ParseContext::<()>::default().with_positions(winnow_grammar::Positions::Offsets);
             let got = Leaves::parse_file_reader(
                 Trickle::new(input.as_bytes(), step),
                 &mut ctx,
-                reading(1, BIG).with_lines(false),
+                reading(1, BIG),
             )
             .unwrap_err();
             let shown = got.render_excerpt_as(winnow_grammar::Positions::Offsets);
