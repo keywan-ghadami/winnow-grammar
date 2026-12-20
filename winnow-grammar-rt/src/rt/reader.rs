@@ -658,10 +658,40 @@ impl Default for Reading {
 /// and item numbers to the stream's. At the end the rest is parsed whether or
 /// not it ends in a boundary, as the last piece of an input is; a rest left
 /// empty is not parsed, unless the whole input was empty.
+///
+/// The lines in what is dropped are counted, for an error's
+/// [`Excerpt::line`](crate::Excerpt::line); [`fold_reader_as`] says whether.
 pub fn fold_reader<R, T, P, M>(
+    reader: R,
+    boundary: &str,
+    reading: Reading,
+    parse: P,
+    merge: M,
+) -> Result<T, ParseError>
+where
+    R: Read,
+    P: FnMut(&[u8]) -> Result<(T, usize), ParseError>,
+    M: Fn(T, T) -> T,
+{
+    fold_reader_as(
+        reader,
+        boundary,
+        reading,
+        crate::Positions::Lines,
+        parse,
+        merge,
+    )
+}
+
+/// [`fold_reader`] whose errors say `positions`
+/// ([`ParseContext::positions`](crate::ParseContext::positions)): with
+/// [`Offsets`](crate::Positions::Offsets) no line is counted in what is
+/// dropped, and an error's [`Excerpt::line`](crate::Excerpt::line) is 0.
+pub fn fold_reader_as<R, T, P, M>(
     mut reader: R,
     boundary: &str,
     reading: Reading,
+    positions: crate::Positions,
     mut parse: P,
     merge: M,
 ) -> Result<T, ParseError>
@@ -670,6 +700,7 @@ where
     P: FnMut(&[u8]) -> Result<(T, usize), ParseError>,
     M: Fn(T, T) -> T,
 {
+    let lines = positions.counts_lines();
     let boundary = boundary.as_bytes();
     let block = reading.block.max(1);
     let mut buf = Buf::default();
@@ -718,7 +749,11 @@ where
             let (v, n) = parse(&buf.bytes()[start..start + cut]).map_err(|mut e| {
                 if !e.is_undiagnosed() {
                     e.offset += origin;
-                    e.excerpt = buf.excerpt(e.offset);
+                    // Uncounted, the line's number is not known: 0.
+                    e.excerpt = buf.excerpt(e.offset).map(|x| crate::Excerpt {
+                        line: if lines { x.line } else { 0 },
+                        ..x
+                    });
                 }
                 super::renumber(e, items)
             })?;
@@ -734,7 +769,7 @@ where
         start += cut;
         searched = 0;
         let gone = buf.droppable(start, reading.max_frame.min(LINE_KEPT));
-        buf.drop_front(gone, true);
+        buf.drop_front(gone, lines);
         start -= gone;
     }
 }

@@ -110,7 +110,10 @@ the same 192 KiB as 4 MiB.
   line, column and the text of the line, taken while it was in the buffer -
   and `render_excerpt()` renders it exactly as `render(source)` renders the
   same error in memory. Lines are counted as the buffer drops them; the count
-  is a vector loop (§5).
+  is a vector loop (§5). A context with `positions: Positions::Offsets`
+  (ADR-grammar-variants-v1) counts none: the excerpt's `line` is 0, and
+  `render_excerpt()` renders it as `render_offsets(source)` renders the error
+  in memory - `at byte N, column C`, with the line under a blank gutter.
 * **What the fold returns must not borrow the input.** A block lives for one
   step. `_reader` is generated only for a rule whose return type does not name
   `'a`; a rule that returns views keeps `_pieces` and has no `_reader`. Names

@@ -853,9 +853,10 @@ fn a_character_decoded_from_bytes_waits_for_all_of_its_bytes() {
 }
 
 /// On a context whose errors say offsets (`ParseContext::positions`), a
-/// stream counts no line and its error
-/// renders as the parse in memory renders it with offsets: the same byte
-/// offset, column and line, without the line's number.
+/// stream counts no line and its error renders as the parse in memory
+/// renders it with offsets: the same byte offset, column and line, without
+/// the line's number - with `render_excerpt` too, the excerpt's line being
+/// 0.
 #[test]
 fn an_error_of_a_stream_that_counts_no_lines_renders_its_offset() {
     let mut inputs: Vec<String> = pieces(0xe7, 300, LEAF_PIECES, 10);
@@ -883,6 +884,12 @@ fn an_error_of_a_stream_that_counts_no_lines_renders_its_offset() {
                 "{input:?}, step {step}"
             );
             assert!(!shown.contains(" at line "), "{shown}");
+            // The line's number is not known, and `render_excerpt` does not
+            // make one up.
+            if let Some(x) = &got.excerpt {
+                assert_eq!(x.line, 0, "{input:?}, step {step}");
+            }
+            assert_eq!(got.render_excerpt(), shown, "{input:?}, step {step}");
             compared += 1;
         }
     }

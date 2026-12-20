@@ -1593,6 +1593,12 @@ impl<
         } else {
             self.buf.excerpt(e.offset)
         };
+        // A stream that counted no lines does not know the line's number:
+        // 0 says so, and `render_excerpt` says the byte offset instead.
+        let lines = self.ctx.as_ref().is_none_or(|c| c.positions.counts_lines());
+        if let (false, Some(x)) = (lines, &mut e.excerpt) {
+            x.line = 0;
+        }
         Err(e)
     }
 

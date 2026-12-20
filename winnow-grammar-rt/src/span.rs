@@ -128,14 +128,10 @@ pub(crate) fn caret_line(text: &str, line: usize, at: usize, width: usize) -> St
     caret_line_after(text, &format!("{line:>4} | "), at, width)
 }
 
-/// [`caret_line`] for a line whose number is not known: an error of a
-/// stream that counts no lines (`ParseContext::positions` `Offsets`). The gutter is
-/// blank, as wide as a numbered one.
-pub(crate) fn caret_line_unnumbered(text: &str, at: usize, width: usize) -> String {
-    caret_line_after(text, "     | ", at, width)
-}
-
-fn caret_line_after(text: &str, gutter: &str, at: usize, width: usize) -> String {
+/// [`caret_line`] after any `gutter`: `"{line:>4} | "` for a numbered
+/// line, `"     | "` - as wide, and blank - for one whose number is not
+/// known (an error with [`Positions::Offsets`](crate::Positions::Offsets)).
+pub(crate) fn caret_line_after(text: &str, gutter: &str, at: usize, width: usize) -> String {
     // Both counted in characters, because that is what a reader counts.
     let column = text[..at].chars().count();
     let len = text.chars().count();

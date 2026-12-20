@@ -7,18 +7,21 @@
 
 - **A stream may count no lines: `ParseContext::positions` (Nikaia #4412,
   ADR-grammar-variants-v1).** `winnow_grammar::Positions` (`Lines`, the
-  default, and `Offsets`) says what an error's position says. On a context
-  with `Offsets` (`ParseContext::with_positions`) `Buf` and `Pool` skip
-  `count_lines` over every byte they drop; the error then renders with
-  `ParseError::render_excerpt_offsets` (`… at byte N, column C`, the line
-  under it with a blank gutter), and an input in memory renders the same
-  with `ParseError::render_offsets`; `ParseError::render_as` and
-  `render_excerpt_as` take the same value. The choice is on the context,
-  not on `Reading`, and `Buf` asks for it only when it drops bytes: a
-  stream that drops none opens with the instructions it took before. The match, the items and the failures
-  are the same either way; only the message differs. On the GIAB HG002 VCF
-  the line count was 165 of a `@stream` grammar's 838 instructions a
-  record.
+  default, and `Offsets`) says what an error's position says; a context
+  chooses it with `ParseContext::with_positions`. With `Offsets` every
+  reader - `#[stream]` (`Buf`), held (`Pool`) and a `par_fold` rule's
+  `parse_<rule>_reader` (`rt::fold_reader_as`, new; `fold_reader` keeps
+  counting) - skips `count_lines` over the bytes it drops. The error's
+  `Excerpt::line` is then 0, not known, and `ParseError::render_excerpt`
+  renders it as `… at byte N, column C`, the line under it with a blank
+  gutter, rather than print a line number it does not have
+  (`render_excerpt_offsets` renders any excerpt so). In memory
+  `ParseError::render_offsets(source)` renders the same; `render_as` and
+  `render_excerpt_as` take the choice as a value. `Buf` asks for it only
+  when it drops bytes: a stream that drops none opens with the instructions
+  it took before. The match, the items and the failures are the same either
+  way; only the message differs. On the GIAB HG002 VCF the line count was
+  165 of a `@stream` grammar's 838 instructions a record.
 
 - **A stream counts the lines it drops with memchr's vector count (Nikaia
   #4281).** `rt::reader::count_lines`, which every byte a stream drops

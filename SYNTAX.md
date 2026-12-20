@@ -1619,6 +1619,30 @@ the oldest byte still held, with `truncated` set (rendered with a leading
 `…`), and its column counted in bytes from the line's real start. A long
 line costs no memory and no move for its excerpt.
 
+**Offsets instead of lines.** To keep the line number, a stream counts the
+newlines in every byte it drops - one more pass over the input. A context
+with `positions: Positions::Offsets` skips it; the parse, the items and the
+failures stay the same, and only the message changes: it names the byte
+offset from the start of the input, with the column and the line under it
+in a blank gutter.
+
+```rust,ignore
+let mut context = ParseContext::default().with_positions(Positions::Offsets);
+match Records::parse_doc_reader(file, &mut context, Reading::default()) {
+    Ok(doc) => use_it(doc),
+    // expected `,`; found unexpected token `x` at byte 13, column 6
+    //      |   ab x
+    //             ^
+    Err(e) => eprintln!("{}", e.render_excerpt()),
+}
+```
+
+The excerpt's `line` is then 0 - not known - and `render_excerpt()` says the
+offset by itself. In memory, `render_offsets(source)` renders an error the
+same way; `render_as(source, positions)` and `render_excerpt_as(positions)`
+take the choice as a value. Every reader honours it: `#[stream]` readers,
+held readers and the `parse_<rule>_reader` of a `par_fold` rule.
+
 ### Hand-written parsers in a stream grammar
 
 An `extern rule` (or a parser reached by path) is called like every other

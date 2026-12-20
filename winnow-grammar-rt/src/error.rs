@@ -140,18 +140,41 @@ pub struct ErrorCore {
 }
 
 /// **What an error's position says** (Nikaia's `positions:`,
-/// ADR-grammar-variants-v1): its line and column ([`ParseError::render`],
-/// [`ParseError::render_excerpt`]), or its byte offset and column
-/// ([`ParseError::render_offsets`], [`ParseError::render_excerpt_offsets`]),
-/// for which a stream counts no lines. A parse chooses it on its context
+/// ADR-grammar-variants-v1): its line and column, or its byte offset and
+/// column. A parse chooses it on its context
 /// ([`ParseContext::positions`](crate::ParseContext::positions)).
+///
+/// It changes the message alone, never the parse: the match, the items and
+/// the failures are the same either way. What it saves is a `#[stream]`
+/// reader's pass over every byte it drops to count the newlines in it -
+/// with `Offsets` no line is counted, and the error's
+/// [`Excerpt::line`] is 0.
+///
+/// | | in memory | of a stream |
+/// |---|---|---|
+/// | `Lines` | [`ParseError::render`] | [`ParseError::render_excerpt`] |
+/// | `Offsets` | [`ParseError::render_offsets`] | [`ParseError::render_excerpt`] (or [`render_excerpt_offsets`](ParseError::render_excerpt_offsets)) |
+///
+/// [`ParseError::render_as`] and [`ParseError::render_excerpt_as`] take the
+/// choice as a value:
+///
+/// ```text
+/// expected `,`; found unexpected token `x` at line 3, column 6     (Lines)
+///    3 |   ab x
+///             ^
+/// expected `,`; found unexpected token `x` at byte 13, column 6    (Offsets)
+///      |   ab x
+///             ^
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Positions {
-    /// The line and the column: the stream counts the newlines it drops.
+    /// `at line L, column C`: a stream counts the newlines in every byte
+    /// it drops. The default.
     #[default]
     Lines,
-    /// The byte offset from the start of the input and the column; no
-    /// newline is counted.
+    /// `at byte N, column C`, `N` the 0-based byte offset from the start of
+    /// the input ([`ErrorCore::offset`]); the line is shown under it with a
+    /// blank gutter. A stream counts no newline.
     Offsets,
 }
 
@@ -166,7 +189,9 @@ impl Positions {
 /// buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Excerpt {
-    /// 1-based, counted in `\n`.
+    /// 1-based, counted in `\n`; 0 where the stream counted no lines
+    /// ([`Positions::Offsets`]), and [`ParseError::render_excerpt`] then
+    /// says the byte offset instead.
     pub line: usize,
     /// 1-based, in characters - or in bytes where the line began in input
     /// the stream had already dropped ([`truncated`](Excerpt::truncated)).
@@ -541,98 +566,80 @@ impl ParseError {
     /// error of `parse_<rule>_reader`, whose input is gone by the time the
     /// error is read (ADR 27). Without an excerpt, the message and the
     /// notes.
+    ///
+    /// An error of a stream that counted no lines
+    /// ([`ParseContext::positions`](crate::ParseContext::positions)
+    /// [`Offsets`](Positions::Offsets), its [`Excerpt::line`] 0) renders as
+    /// [`render_excerpt_offsets`](Self::render_excerpt_offsets) does: a line
+    /// number it does not know is never printed.
     pub fn render_excerpt(&self) -> String {
-        let mut s = self.headline();
-        if let (false, Some(x)) = (self.undiagnosed, &self.excerpt) {
-            s = format!("{s} at line {}, column {}", x.line, x.column);
-            let width = match &self.found {
-                Some(f) if x.text[x.at..].starts_with(f.as_str()) => f.chars().count(),
-                _ => 1,
-            };
-            s.push('\n');
-            if x.truncated {
-                let text = format!("…{}", x.text);
-                let at = x.at + '…'.len_utf8();
-                s.push_str(&crate::span::caret_line(&text, x.line, at, width));
-            } else {
-                s.push_str(&crate::span::caret_line(&x.text, x.line, x.at, width));
-            }
-        }
-        if !self.undiagnosed {
-            self.push_notes(&mut s);
-        }
-        s
+        let line = self.excerpt.as_ref().map_or(0, |x| x.line);
+        self.render_carried(self.excerpt.as_ref(), (line > 0).then_some(line))
     }
 
     /// [`render`](Self::render) without the line number, for a caller that
-    /// asked for offsets (`ParseContext::positions`, Nikaia's `positions:
-    /// Positions::Offsets`): the byte offset of the error from the start of
-    /// `source`, its column, and the line under it with a blank gutter.
+    /// asked for offsets ([`Positions::Offsets`]): `at byte N, column C`,
+    /// `N` the byte offset of the error from the start of `source`, and the
+    /// line under it with a blank gutter. `source` is text or bytes, as for
+    /// `render`; bytes that are not UTF-8 show the line lossily.
+    ///
+    /// It renders what [`render_excerpt_offsets`](Self::render_excerpt_offsets)
+    /// renders for the same error of a stream.
     pub fn render_offsets<T: AsRef<[u8]> + ?Sized>(&self, source: &T) -> String {
         if self.undiagnosed {
             return self.headline();
         }
         let bytes = source.as_ref();
-        let offset = self.offset.min(bytes.len());
-        let start = memchr::memrchr(b'\n', &bytes[..offset]).map_or(0, |i| i + 1);
-        let end = memchr::memchr(b'\n', &bytes[offset..]).map_or(bytes.len(), |i| offset + i);
-        let mut line = &bytes[start..end];
-        if let [rest @ .., b'\r'] = line {
-            line = rest;
+        let x = crate::rt::reader::Lines {
+            bytes,
+            dropped: 0,
+            lines: 0,
+            line_start: 0,
         }
-        let text = String::from_utf8_lossy(line);
-        let prefix = String::from_utf8_lossy(&bytes[start..offset.min(start + line.len())]);
-        let mut at = prefix.len().min(text.len());
-        while !text.is_char_boundary(at) {
-            at -= 1;
-        }
-        let column = text[..at].chars().count() + 1;
-        let width = match &self.found {
-            Some(f) if text[at..].starts_with(f.as_str()) => f.chars().count(),
-            _ => 1,
-        };
-        let mut s = format!(
-            "{} at byte {}, column {}",
-            self.headline(),
-            self.offset,
-            column
-        );
-        s.push('\n');
-        s.push_str(&crate::span::caret_line_unnumbered(&text, at, width));
-        self.push_notes(&mut s);
-        s
+        .excerpt(self.offset.min(bytes.len()));
+        self.render_carried(x.as_ref(), None)
     }
 
-    /// [`render_excerpt`](Self::render_excerpt) without the line number:
-    /// the error of a stream on a context whose errors say offsets
-    /// ([`ParseContext::positions`](crate::ParseContext::positions)), which counted
-    /// none. The byte offset from the start of the input, the column, and
-    /// the line as much as the stream still held.
+    /// [`render_excerpt`](Self::render_excerpt) without the line number,
+    /// whether or not the stream counted it: `at byte N, column C`, and the
+    /// line as much as the stream still held, with a blank gutter.
     pub fn render_excerpt_offsets(&self) -> String {
+        self.render_carried(self.excerpt.as_ref(), None)
+    }
+
+    /// The message, then - for a diagnosed error with an excerpt - its
+    /// position (`at line L` with `line`, `at byte N` without) and the line
+    /// with a caret under what was found, then the notes.
+    fn render_carried(&self, excerpt: Option<&Excerpt>, line: Option<usize>) -> String {
         let mut s = self.headline();
-        if let (false, Some(x)) = (self.undiagnosed, &self.excerpt) {
-            s = format!("{s} at byte {}, column {}", self.offset, x.column);
+        if self.undiagnosed {
+            return s;
+        }
+        if let Some(x) = excerpt {
+            let (place, gutter) = match line {
+                Some(l) => (format!("line {l}"), format!("{l:>4} | ")),
+                None => (format!("byte {}", self.offset), "     | ".to_string()),
+            };
+            s.push_str(&format!(" at {place}, column {}\n", x.column));
             let width = match &self.found {
                 Some(f) if x.text[x.at..].starts_with(f.as_str()) => f.chars().count(),
                 _ => 1,
             };
-            s.push('\n');
-            if x.truncated {
-                let text = format!("…{}", x.text);
-                let at = x.at + '…'.len_utf8();
-                s.push_str(&crate::span::caret_line_unnumbered(&text, at, width));
+            let (text, at) = if x.truncated {
+                (format!("…{}", x.text), x.at + '…'.len_utf8())
             } else {
-                s.push_str(&crate::span::caret_line_unnumbered(&x.text, x.at, width));
-            }
+                (x.text.clone(), x.at)
+            };
+            s.push_str(&crate::span::caret_line_after(&text, &gutter, at, width));
         }
-        if !self.undiagnosed {
-            self.push_notes(&mut s);
-        }
+        self.push_notes(&mut s);
         s
     }
 
     /// [`render`](Self::render) or [`render_offsets`](Self::render_offsets),
-    /// as `positions` says.
+    /// as `positions` says: the context's
+    /// [`positions`](crate::ParseContext::positions) renders an error in
+    /// memory as the parse asked.
     pub fn render_as<T: AsRef<[u8]> + ?Sized>(&self, source: &T, positions: Positions) -> String {
         match positions {
             Positions::Lines => self.render(source),
@@ -642,7 +649,8 @@ impl ParseError {
 
     /// [`render_excerpt`](Self::render_excerpt) or
     /// [`render_excerpt_offsets`](Self::render_excerpt_offsets), as
-    /// `positions` says.
+    /// `positions` says. An error that carries no line number renders with
+    /// its offset either way.
     pub fn render_excerpt_as(&self, positions: Positions) -> String {
         match positions {
             Positions::Lines => self.render_excerpt(),

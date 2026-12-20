@@ -24,7 +24,7 @@ use winnow::Parser;
 pub mod bytes;
 mod find;
 mod pool;
-mod reader;
+pub(crate) mod reader;
 pub mod stream;
 mod sync;
 
@@ -32,7 +32,7 @@ pub use find::{FindBytes, FindBytes2, FindBytes3};
 pub use pool::{HeldItem, Hold, Kept, Sent};
 #[doc(hidden)]
 pub use pool::{Pool, Texts};
-pub use reader::{fold_reader, text_block, Reading};
+pub use reader::{fold_reader, fold_reader_as, text_block, Reading};
 #[doc(hidden)]
 pub use reader::{Buf, Buffer, Shelved};
 pub use stream::{

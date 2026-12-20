@@ -556,10 +556,14 @@ impl<'a> Codegen<'a> {
                 __WgS: ::std::fmt::Debug + Clone,
                 #ret_type: Send,
             {
-                ::winnow_grammar::rt::fold_reader(
+                // What an error's position says is the context's: one is
+                // built to ask it, once a stream.
+                let positions = new_context().positions;
+                ::winnow_grammar::rt::fold_reader_as(
                     reader,
                     #boundary,
                     reading,
+                    positions,
                     |block: &[u8]| {
                         #view
                         ::winnow_grammar::rt::fold_pieces_counted(

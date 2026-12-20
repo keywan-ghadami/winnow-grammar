@@ -1378,7 +1378,9 @@ mod tests {
         assert_eq!(counted.offset, offsets.offset);
         assert_eq!(c.line, ENTRIES / 10 + 1);
         assert_eq!((c.column, &c.text), (o.column, &o.text));
+        assert_eq!(o.line, 0);
         let shown = offsets.render_excerpt_offsets();
+        assert_eq!(offsets.render_excerpt(), shown);
         assert!(
             shown.contains(&format!("at byte {}, column {}", input.len() - 1, c.column)),
             "{shown}"
