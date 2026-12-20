@@ -1750,7 +1750,7 @@ mod loom {
 
     /// Reads of 8 bytes into buffers of 16; `buffers` lent to the items.
     fn pool(buffers: usize) -> Pool {
-        Pool::with(&Reading::new(8, 64).with_buffers(buffers))
+        Pool::with(&Reading::new(8, 64).with_buffers(buffers), crate::Positions::Lines)
     }
 
     fn read(pool: &mut Pool, data: &mut Cursor<&[u8]>, at: usize) {
