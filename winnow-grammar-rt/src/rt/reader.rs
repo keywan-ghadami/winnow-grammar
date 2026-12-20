@@ -506,15 +506,50 @@ pub(crate) mod copied {
     }
 }
 
-/// `\n` in `b`. `memchr_iter`'s `count` is memchr's own vector count (since
-/// 2.6, AVX2 where the CPU has it): about 0.23 instructions a byte however
-/// dense the newlines are, against 0.6 for the `u8` sums over runs of 255
-/// bytes it replaces and 3.5 for a plain `filter().count()`. Every byte a
-/// stream drops passes through here once (`Buf::drop_front`), so on a VCF
-/// of 706-byte lines it was 419 instructions a line, more than the parse
-/// of its first five columns.
+/// `\n` in `b`. Every byte a stream drops passes through here once
+/// (`Buf::drop_front`; in the pool, `drop_behind` and `go_on`),
+/// and an error's excerpt counts what lies before it on its line
+/// ([`Lines::excerpt`]).
+///
+/// From [`COUNT_BY_MEMCHR`] bytes on, where memchr has a vector count (x86-64
+/// with AVX2 or SSE2, aarch64, wasm32 with `simd128`), that count; below it,
+/// or on any other target, where memchr counts a byte at a time, `u8` sums
+/// over runs of 255 bytes, which the compiler vectorizes itself.
+#[inline]
 pub(crate) fn count_lines(b: &[u8]) -> usize {
+    if MEMCHR_COUNTS && b.len() >= COUNT_BY_MEMCHR {
+        count_lines_memchr(b)
+    } else {
+        count_lines_sums(b)
+    }
+}
+
+/// Whether memchr's `count` is a vector count on this target, rather than
+/// its byte-at-a-time fallback (`memchr::arch::all`), which is several
+/// times slower than [`count_lines_sums`].
+const MEMCHR_COUNTS: bool = cfg!(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128"),
+));
+
+/// From how many bytes memchr's count beats the `u8` sums. Measured with
+/// AVX2, in cache: even around 1 KiB, 10-15 % faster from 4 KiB on, and
+/// below 1 KiB slower, up to 2.7 times at 32 bytes (its setup, and the
+/// unaligned head it counts a byte at a time).
+const COUNT_BY_MEMCHR: usize = 1024;
+
+/// `\n` in `b`, with memchr's count.
+fn count_lines_memchr(b: &[u8]) -> usize {
     memchr::memchr_iter(b'\n', b).count()
+}
+
+/// `\n` in `b`, counted in `u8` over runs of 255 bytes, a shape the compiler
+/// turns into a vector loop; a plain `filter().count()` is not.
+fn count_lines_sums(b: &[u8]) -> usize {
+    b.chunks(255)
+        .map(|c| c.iter().map(|&x| (x == b'\n') as u8).sum::<u8>() as usize)
+        .sum()
 }
 
 /// The room a read is handed when there is not enough zeroed room past what
@@ -725,28 +760,43 @@ mod tests {
     use crate::Shelves;
     use std::io::Cursor;
 
-    /// `count_lines` counts every `\n`, at every length around the vector
-    /// widths and at every density, the ends included.
+    /// Both counts behind `count_lines` count every `\n`: at every length
+    /// around the vector widths and the switch between them, at every
+    /// density, from every alignment, the ends included.
     #[test]
     fn count_lines_counts_every_newline() {
-        let most = if cfg!(miri) { 70 } else { 600 };
-        for len in 0..most {
-            for every in [1, 2, 3, 15, 31, 32, 33, 64, 255, 256, usize::MAX] {
-                let bytes: Vec<u8> = (0..len)
-                    .map(|i| {
-                        if every != usize::MAX && i % every == every - 1 {
-                            b'\n'
-                        } else {
-                            b'a'
-                        }
-                    })
-                    .collect();
-                let naive = bytes.iter().filter(|&&b| b == b'\n').count();
-                assert_eq!(
-                    count_lines(&bytes),
-                    naive,
-                    "len {len}, a newline every {every}"
-                );
+        let lengths: Vec<usize> = if cfg!(miri) {
+            (0..70)
+                .chain(COUNT_BY_MEMCHR - 2..COUNT_BY_MEMCHR + 2)
+                .collect()
+        } else {
+            (0..600)
+                .chain(COUNT_BY_MEMCHR - 70..COUNT_BY_MEMCHR + 70)
+                .collect()
+        };
+        let offsets = if cfg!(miri) { 0..2 } else { 0..33 };
+        for every in [1, 2, 3, 15, 31, 32, 33, 64, 255, 256, usize::MAX] {
+            let most = lengths.iter().max().unwrap() + offsets.end;
+            let bytes: Vec<u8> = (0..most)
+                .map(|i| {
+                    if every != usize::MAX && i % every == every - 1 {
+                        b'\n'
+                    } else {
+                        b'a'
+                    }
+                })
+                .collect();
+            for at in offsets.clone() {
+                for &len in &lengths {
+                    let b = &bytes[at..at + len];
+                    let naive = b.iter().filter(|&&x| x == b'\n').count();
+                    let counts = (count_lines(b), count_lines_sums(b), count_lines_memchr(b));
+                    assert_eq!(
+                        counts,
+                        (naive, naive, naive),
+                        "len {len} from {at}, a newline every {every}"
+                    );
+                }
             }
         }
     }
