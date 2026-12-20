@@ -36,6 +36,9 @@ pub struct Buf {
     /// so that a long line costs one pass, not one per read.
     scanned: usize,
     newline: Option<usize>,
+    /// The stream counts no lines ([`Reading::lines`] false): `lines` stays
+    /// 0, and an error says its byte offset instead.
+    skip_lines: bool,
 }
 
 impl Buf {
@@ -151,7 +154,9 @@ impl Buf {
     /// Drops the first `k` bytes.
     pub(crate) fn drop_front(&mut self, k: usize) {
         let gone = &self.data[..k];
-        self.lines += count_lines(gone);
+        if !self.skip_lines {
+            self.lines += count_lines(gone);
+        }
         if let Some(i) = memchr::memrchr(b'\n', gone) {
             self.line_start = self.dropped + i + 1;
         }
@@ -251,8 +256,11 @@ pub trait Buffer {
 }
 
 impl Buffer for Buf {
-    fn with(_: &Reading) -> Self {
-        Buf::default()
+    fn with(reading: &Reading) -> Self {
+        Buf {
+            skip_lines: !reading.lines,
+            ..Buf::default()
+        }
     }
 
     #[inline(always)]
@@ -613,6 +621,16 @@ pub struct Reading {
     /// `(buffers - 1) * block / 2` bytes before the item just shown never
     /// fails.
     pub buffers: usize,
+    /// Whether the stream counts the lines it drops, so that an error can
+    /// say which line it is on ([`ParseError::render_excerpt`]). True by
+    /// default. False saves a pass over every byte the stream drops; an
+    /// error then says its byte offset from the start of the input and its
+    /// column ([`ParseError::render_excerpt_offsets`]), and its excerpt's
+    /// [`line`](crate::error::Excerpt::line) is not counted.
+    ///
+    /// [`ParseError::render_excerpt`]: crate::error::ParseError::render_excerpt
+    /// [`ParseError::render_excerpt_offsets`]: crate::error::ParseError::render_excerpt_offsets
+    pub lines: bool,
 }
 
 impl Reading {
@@ -623,12 +641,18 @@ impl Reading {
             block,
             max_frame,
             buffers: 4,
+            lines: true,
         }
     }
 
     /// The same with `buffers` [buffers](Reading::buffers).
     pub const fn with_buffers(self, buffers: usize) -> Self {
         Reading { buffers, ..self }
+    }
+
+    /// The same, counting the lines it drops or not ([`Reading::lines`]).
+    pub const fn with_lines(self, lines: bool) -> Self {
+        Reading { lines, ..self }
     }
 }
 

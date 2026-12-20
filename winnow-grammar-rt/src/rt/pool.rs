@@ -635,6 +635,8 @@ pub struct Pool {
     /// it found before that, as in `Buf`: a long line costs one pass.
     scanned: usize,
     newline: Option<usize>,
+    /// [`Reading::lines`] false: no line is counted.
+    skip_lines: bool,
 }
 
 impl Pool {
@@ -689,7 +691,12 @@ impl Pool {
             let end = self.parts().nth(i).map_or(0, |(_, end)| end);
             let seg = &self.behind[i];
             let part = &seg.bytes()[..end - seg.start];
-            let counted = (count_lines(part), memchr::memrchr(b'\n', part));
+            let lines = if self.skip_lines {
+                0
+            } else {
+                count_lines(part)
+            };
+            let counted = (lines, memchr::memrchr(b'\n', part));
             let at = seg.start;
             self.count_dropped(counted, at);
         }
@@ -799,7 +806,12 @@ impl Pool {
         if !keep_old {
             // Nothing before `pos` is needed: it goes, counted as it goes.
             let part = &self.cur.bytes()[..from];
-            let counted = (count_lines(part), memchr::memrchr(b'\n', part));
+            let lines = if self.skip_lines {
+                0
+            } else {
+                count_lines(part)
+            };
+            let counted = (lines, memchr::memrchr(b'\n', part));
             let at = self.cur.start;
             self.count_dropped(counted, at);
         }
@@ -917,6 +929,7 @@ impl Buffer for Pool {
             short: false,
             scanned: 0,
             newline: None,
+            skip_lines: !reading.lines,
         }
     }
 
@@ -1336,6 +1349,39 @@ mod tests {
                 assert!(e.render_excerpt().contains("| …"), "{}", e.render_excerpt());
             }
         }
+    }
+
+    /// A held parse read with `Reading::lines` false counts no line, and its
+    /// error says the same byte offset and column the counting parse says,
+    /// without the line number, however many buffers went before it.
+    #[test]
+    fn a_held_parse_that_counts_no_lines_names_the_offset() {
+        let mut input = entries(ENTRIES, true);
+        input.push('!');
+        let run = |lines: bool| {
+            Held::parse_doc_reader_each_held(
+                Cursor::new(input.as_bytes()),
+                &mut ParseContext::<()>::default(),
+                Reading::new(16, 4096).with_buffers(2).with_lines(lines),
+                |_: &&str, _| ControlFlow::<()>::Continue(()),
+            )
+            .unwrap_err()
+        };
+        let (counted, offsets) = (run(true), run(false));
+        let (c, o) = (
+            counted.excerpt.clone().unwrap(),
+            offsets.excerpt.clone().unwrap(),
+        );
+        assert_eq!(counted.offset, offsets.offset);
+        assert_eq!(c.line, ENTRIES / 10 + 1);
+        assert_eq!((c.column, &c.text), (o.column, &o.text));
+        let shown = offsets.render_excerpt_offsets();
+        assert!(
+            shown.contains(&format!("at byte {}, column {}", input.len() - 1, c.column)),
+            "{shown}"
+        );
+        assert!(!shown.contains("at line"), "{shown}");
+        assert!(shown.contains("     | "), "{shown}");
     }
 
     /// A held parse of `input` (entries of 8 bytes) that keeps the item

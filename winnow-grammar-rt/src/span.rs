@@ -125,6 +125,17 @@ pub fn caret(source: &str, offset: usize, width: usize) -> String {
 /// [`caret`] for one line that is already cut out: `text` is the line
 /// without its ending, `line` its number, `at` the byte offset in it.
 pub(crate) fn caret_line(text: &str, line: usize, at: usize, width: usize) -> String {
+    caret_line_after(text, &format!("{line:>4} | "), at, width)
+}
+
+/// [`caret_line`] for a line whose number is not known: an error of a
+/// stream that counts no lines (`Reading::lines` false). The gutter is
+/// blank, as wide as a numbered one.
+pub(crate) fn caret_line_unnumbered(text: &str, at: usize, width: usize) -> String {
+    caret_line_after(text, "     | ", at, width)
+}
+
+fn caret_line_after(text: &str, gutter: &str, at: usize, width: usize) -> String {
     // Both counted in characters, because that is what a reader counts.
     let column = text[..at].chars().count();
     let len = text.chars().count();
@@ -138,9 +149,8 @@ pub(crate) fn caret_line(text: &str, line: usize, at: usize, width: usize) -> St
     };
     let shown: String = text.chars().skip(from).take(to - from).collect();
 
-    let gutter = format!("{line:>4} | ");
     let mut out = String::with_capacity(gutter.len() * 2 + shown.len() * 2 + 8);
-    out.push_str(&gutter);
+    out.push_str(gutter);
     if from > 0 {
         out.push('…');
     }

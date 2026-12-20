@@ -852,6 +852,37 @@ fn a_character_decoded_from_bytes_waits_for_all_of_its_bytes() {
     }
 }
 
+/// Read with `Reading::lines` false, a stream counts no line and its error
+/// renders as the parse in memory renders it with offsets: the same byte
+/// offset, column and line, without the line's number.
+#[test]
+fn an_error_of_a_stream_that_counts_no_lines_renders_its_offset() {
+    let mut inputs: Vec<String> = pieces(0xe7, 300, LEAF_PIECES, 10);
+    inputs.push("abc\nabc\n  ab x\nabc".to_string());
+    inputs.push("abc abc\n\n\"open\nmore".to_string());
+    let mut compared = 0;
+    for input in inputs {
+        let input = leak(input);
+        let Err(mem) = mem_text(&mut Leaves::parse_file(), input, Diagnose::default()) else {
+            continue;
+        };
+        for step in [1, 5] {
+            let mut ctx = ParseContext::<()>::default();
+            let got = Leaves::parse_file_reader(
+                Trickle::new(input.as_bytes(), step),
+                &mut ctx,
+                reading(1, BIG).with_lines(false),
+            )
+            .unwrap_err();
+            let shown = got.render_excerpt_offsets();
+            assert_eq!(mem.render_offsets(input), shown, "{input:?}, step {step}");
+            assert!(!shown.contains(" at line "), "{shown}");
+            compared += 1;
+        }
+    }
+    assert!(compared > 100, "{compared}");
+}
+
 #[test]
 fn an_error_of_a_stream_renders_as_the_parse_in_memory_renders_it() {
     let mut inputs: Vec<String> = pieces(0xe7, 300, LEAF_PIECES, 10);

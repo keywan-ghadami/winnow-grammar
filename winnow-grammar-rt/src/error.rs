@@ -541,6 +541,72 @@ impl ParseError {
         s
     }
 
+    /// [`render`](Self::render) without the line number, for a caller that
+    /// asked for offsets (`Reading::lines` false, Nikaia's `positions:
+    /// Positions::Offsets`): the byte offset of the error from the start of
+    /// `source`, its column, and the line under it with a blank gutter.
+    pub fn render_offsets<T: AsRef<[u8]> + ?Sized>(&self, source: &T) -> String {
+        if self.undiagnosed {
+            return self.headline();
+        }
+        let bytes = source.as_ref();
+        let offset = self.offset.min(bytes.len());
+        let start = memchr::memrchr(b'\n', &bytes[..offset]).map_or(0, |i| i + 1);
+        let end = memchr::memchr(b'\n', &bytes[offset..]).map_or(bytes.len(), |i| offset + i);
+        let mut line = &bytes[start..end];
+        if let [rest @ .., b'\r'] = line {
+            line = rest;
+        }
+        let text = String::from_utf8_lossy(line);
+        let prefix = String::from_utf8_lossy(&bytes[start..offset.min(start + line.len())]);
+        let mut at = prefix.len().min(text.len());
+        while !text.is_char_boundary(at) {
+            at -= 1;
+        }
+        let column = text[..at].chars().count() + 1;
+        let width = match &self.found {
+            Some(f) if text[at..].starts_with(f.as_str()) => f.chars().count(),
+            _ => 1,
+        };
+        let mut s = format!(
+            "{} at byte {}, column {}",
+            self.headline(),
+            self.offset,
+            column
+        );
+        s.push('\n');
+        s.push_str(&crate::span::caret_line_unnumbered(&text, at, width));
+        self.push_notes(&mut s);
+        s
+    }
+
+    /// [`render_excerpt`](Self::render_excerpt) without the line number:
+    /// the error of a stream read with `Reading::lines` false, which counted
+    /// none. The byte offset from the start of the input, the column, and
+    /// the line as much as the stream still held.
+    pub fn render_excerpt_offsets(&self) -> String {
+        let mut s = self.headline();
+        if let (false, Some(x)) = (self.undiagnosed, &self.excerpt) {
+            s = format!("{s} at byte {}, column {}", self.offset, x.column);
+            let width = match &self.found {
+                Some(f) if x.text[x.at..].starts_with(f.as_str()) => f.chars().count(),
+                _ => 1,
+            };
+            s.push('\n');
+            if x.truncated {
+                let text = format!("…{}", x.text);
+                let at = x.at + '…'.len_utf8();
+                s.push_str(&crate::span::caret_line_unnumbered(&text, at, width));
+            } else {
+                s.push_str(&crate::span::caret_line_unnumbered(&x.text, x.at, width));
+            }
+        }
+        if !self.undiagnosed {
+            self.push_notes(&mut s);
+        }
+        s
+    }
+
     fn render_text(&self, source: &str) -> String {
         let (line, column) = self.line_column(source);
         let mut s = format!("{} at line {}, column {}", self.headline(), line, column);
