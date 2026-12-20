@@ -158,6 +158,43 @@ fn an_error_is_at_its_offset_in_the_stream() {
     }
 }
 
+/// On a context whose errors say offsets (`ParseContext::positions`), a
+/// reader counts no lines: its error carries line 0, and `render_excerpt`
+/// renders it as `render_offsets` renders the parse in memory - the same
+/// byte offset, column and line, without a line number.
+#[test]
+fn an_error_of_a_reader_that_counts_no_lines_says_its_offset() {
+    use winnow_grammar::Positions;
+    let mut input = sample(50);
+    let line = input.len() - 30;
+    let line = line + input[line..].find('\n').unwrap() + 1;
+    input.insert_str(line, "broken\n");
+    let expected = totals_whole(&input).unwrap_err();
+    let context = ParseContext::<()>::default().with_positions(Positions::Offsets);
+    for block in [1, 7, 64] {
+        for how in HOWS {
+            let got = Totals::parse_FILE_reader(
+                Trickle::new(input.as_bytes(), 5),
+                &context,
+                how,
+                reading(block),
+            )
+            .unwrap_err();
+            let at = format!("block {block}, {how:?}");
+            assert_eq!(got.offset, expected.offset, "{at}");
+            assert_eq!(got.excerpt.as_ref().map(|x| x.line), Some(0), "{at}");
+            let shown = got.render_excerpt();
+            assert_eq!(shown, expected.render_offsets(&input), "{at}");
+            assert_eq!(shown, got.render_excerpt_as(Positions::Offsets), "{at}");
+            assert!(
+                shown.contains(&format!(" at byte {}, column ", expected.offset)),
+                "{shown}"
+            );
+            assert!(!shown.contains(" at line "), "{shown}");
+        }
+    }
+}
+
 #[test]
 fn invalid_utf8_is_reported_at_its_offset_in_the_stream() {
     let mut input = sample(30).into_bytes();

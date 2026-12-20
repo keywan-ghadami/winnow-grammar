@@ -1048,7 +1048,7 @@ impl<
             block: reading.block.max(1),
             lookahead: reading.max_frame.saturating_add(k),
             max_frame: reading.max_frame,
-            buf: B::with(&reading),
+            buf: B::with(&reading, context.positions),
             pos: 0,
             prev_item: None,
             reaching: Vec::new(),
@@ -1593,6 +1593,12 @@ impl<
         } else {
             self.buf.excerpt(e.offset)
         };
+        // A stream that counted no lines does not know the line's number:
+        // 0 says so, and `render_excerpt` says the byte offset instead.
+        let lines = self.ctx.as_ref().is_none_or(|c| c.positions.counts_lines());
+        if let (false, Some(x)) = (lines, &mut e.excerpt) {
+            x.line = 0;
+        }
         Err(e)
     }
 
@@ -2265,7 +2271,9 @@ impl<
     #[inline(always)]
     fn reclaim(&mut self) -> usize {
         let keep = self.needed();
-        let shift = self.buf.reclaim(keep, self.block);
+        let ctx = &self.ctx;
+        let lines = || ctx.as_ref().is_none_or(|c| c.positions.counts_lines());
+        let shift = self.buf.reclaim(keep, self.block, lines);
         if shift > 0 {
             self.base += shift;
             self.visible -= shift;

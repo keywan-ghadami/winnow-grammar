@@ -148,10 +148,12 @@ impl Buf {
         }
     }
 
-    /// Drops the first `k` bytes.
-    pub(crate) fn drop_front(&mut self, k: usize) {
+    /// Drops the first `k` bytes, counting the lines in them if `lines`.
+    pub(crate) fn drop_front(&mut self, k: usize, lines: bool) {
         let gone = &self.data[..k];
-        self.lines += count_lines(gone);
+        if lines {
+            self.lines += count_lines(gone);
+        }
         if let Some(i) = memchr::memrchr(b'\n', gone) {
             self.line_start = self.dropped + i + 1;
         }
@@ -187,8 +189,9 @@ impl Buf {
 /// positions back by as much.
 #[doc(hidden)]
 pub trait Buffer {
-    /// An empty one, for a stream read as `reading` says.
-    fn with(reading: &Reading) -> Self;
+    /// An empty one, for a stream read as `reading` says, whose errors say
+    /// `positions` ([`ParseContext::positions`](crate::ParseContext::positions)).
+    fn with(reading: &Reading, positions: crate::Positions) -> Self;
     /// The end of what has been read.
     fn end(&self) -> usize;
     /// Bytes `start..end`, `end` at most [`Buffer::end`], and whether they
@@ -212,7 +215,10 @@ pub trait Buffer {
     /// Drops what lies before `keep` where that costs no more than it
     /// saves - a move within the buffer only of a block or more - and says
     /// how much went.
-    fn reclaim(&mut self, keep: usize, block: usize) -> usize;
+    /// `lines` says whether the lines in what goes are counted
+    /// ([`ParseContext::positions`](crate::ParseContext::positions)); it is
+    /// asked only when something goes.
+    fn reclaim(&mut self, keep: usize, block: usize, lines: impl FnOnce() -> bool) -> usize;
     /// One read of up to `n` bytes, appended; `Ok(0)` is the end. The next
     /// step starts at `pos`, a step can see up to `visible`, and the stream
     /// still needs what lies from `keep` on.
@@ -251,7 +257,11 @@ pub trait Buffer {
 }
 
 impl Buffer for Buf {
-    fn with(_: &Reading) -> Self {
+    #[inline(always)]
+    fn with(_: &Reading, _: crate::Positions) -> Self {
+        // Whether lines are counted is asked where bytes go
+        // ([`Buffer::reclaim`]), not kept here: a stream that drops nothing
+        // pays nothing for the choice.
         Buf::default()
     }
 
@@ -276,9 +286,9 @@ impl Buffer for Buf {
     }
 
     #[inline(always)]
-    fn reclaim(&mut self, keep: usize, block: usize) -> usize {
+    fn reclaim(&mut self, keep: usize, block: usize, lines: impl FnOnce() -> bool) -> usize {
         if keep >= block {
-            self.drop_front(keep);
+            self.drop_front(keep, lines());
             keep
         } else {
             0
@@ -337,9 +347,9 @@ pub struct Shelved {
 }
 
 impl Buffer for Shelved {
-    fn with(reading: &Reading) -> Self {
+    fn with(reading: &Reading, positions: crate::Positions) -> Self {
         Shelved {
-            buf: Buf::with(reading),
+            buf: Buf::with(reading, positions),
             texts: super::pool::Texts::default(),
         }
     }
@@ -367,9 +377,9 @@ impl Buffer for Shelved {
     }
 
     #[inline(always)]
-    fn reclaim(&mut self, keep: usize, block: usize) -> usize {
+    fn reclaim(&mut self, keep: usize, block: usize, lines: impl FnOnce() -> bool) -> usize {
         self.texts.clear();
-        Buffer::reclaim(&mut self.buf, keep, block)
+        Buffer::reclaim(&mut self.buf, keep, block, lines)
     }
 
     #[inline(always)]
@@ -648,10 +658,40 @@ impl Default for Reading {
 /// and item numbers to the stream's. At the end the rest is parsed whether or
 /// not it ends in a boundary, as the last piece of an input is; a rest left
 /// empty is not parsed, unless the whole input was empty.
+///
+/// The lines in what is dropped are counted, for an error's
+/// [`Excerpt::line`](crate::Excerpt::line); [`fold_reader_as`] says whether.
 pub fn fold_reader<R, T, P, M>(
+    reader: R,
+    boundary: &str,
+    reading: Reading,
+    parse: P,
+    merge: M,
+) -> Result<T, ParseError>
+where
+    R: Read,
+    P: FnMut(&[u8]) -> Result<(T, usize), ParseError>,
+    M: Fn(T, T) -> T,
+{
+    fold_reader_as(
+        reader,
+        boundary,
+        reading,
+        crate::Positions::Lines,
+        parse,
+        merge,
+    )
+}
+
+/// [`fold_reader`] whose errors say `positions`
+/// ([`ParseContext::positions`](crate::ParseContext::positions)): with
+/// [`Offsets`](crate::Positions::Offsets) no line is counted in what is
+/// dropped, and an error's [`Excerpt::line`](crate::Excerpt::line) is 0.
+pub fn fold_reader_as<R, T, P, M>(
     mut reader: R,
     boundary: &str,
     reading: Reading,
+    positions: crate::Positions,
     mut parse: P,
     merge: M,
 ) -> Result<T, ParseError>
@@ -660,6 +700,7 @@ where
     P: FnMut(&[u8]) -> Result<(T, usize), ParseError>,
     M: Fn(T, T) -> T,
 {
+    let lines = positions.counts_lines();
     let boundary = boundary.as_bytes();
     let block = reading.block.max(1);
     let mut buf = Buf::default();
@@ -708,7 +749,11 @@ where
             let (v, n) = parse(&buf.bytes()[start..start + cut]).map_err(|mut e| {
                 if !e.is_undiagnosed() {
                     e.offset += origin;
-                    e.excerpt = buf.excerpt(e.offset);
+                    // Uncounted, the line's number is not known: 0.
+                    e.excerpt = buf.excerpt(e.offset).map(|x| crate::Excerpt {
+                        line: if lines { x.line } else { 0 },
+                        ..x
+                    });
                 }
                 super::renumber(e, items)
             })?;
@@ -724,7 +769,7 @@ where
         start += cut;
         searched = 0;
         let gone = buf.droppable(start, reading.max_frame.min(LINE_KEPT));
-        buf.drop_front(gone);
+        buf.drop_front(gone, lines);
         start -= gone;
     }
 }
@@ -809,7 +854,7 @@ mod tests {
     /// where they were put.
     #[test]
     fn a_shelved_text_stays_while_more_is_put() {
-        let mut buf = Shelved::with(&Reading::new(8, 64));
+        let mut buf = Shelved::with(&Reading::new(8, 64), crate::Positions::Lines);
         let input = b"abcdefgh";
         let mut data = Cursor::new(&input[..]);
         assert_eq!(buf.read_from(&mut data, 8, 0, 0, 0).unwrap(), 8);
@@ -829,7 +874,7 @@ mod tests {
     /// An empty text is no text: it views nothing and keeps nothing.
     #[test]
     fn an_empty_text_keeps_nothing() {
-        let mut buf = Shelved::with(&Reading::new(8, 64));
+        let mut buf = Shelved::with(&Reading::new(8, 64), crate::Positions::Lines);
         let mut shelf = buf.shelf(0);
         assert_eq!(shelf.shelve(String::new()).unwrap(), "");
         assert_eq!(shelf.shelve(String::from("x")).unwrap(), "x");
@@ -841,7 +886,7 @@ mod tests {
     /// them or not, and the store takes more after.
     #[test]
     fn the_texts_go_at_the_next_read() {
-        let mut buf = Shelved::with(&Reading::new(4, 64));
+        let mut buf = Shelved::with(&Reading::new(4, 64), crate::Positions::Lines);
         let input = b"abcdefghijkl";
         let mut data = Cursor::new(&input[..]);
         buf.read_from(&mut data, 4, 0, 0, 0).unwrap();
@@ -849,13 +894,13 @@ mod tests {
             buf.shelf(0).shelve(format!("t{i}")).unwrap();
         }
         // Nothing dropped, the texts all the same.
-        assert_eq!(buf.reclaim(0, 4), 0);
+        assert_eq!(buf.reclaim(0, 4, || true), 0);
         assert_eq!(buf.texts.len(), 0);
         buf.read_from(&mut data, 4, 0, 4, 4).unwrap();
         let t = buf.shelf(4).shelve(String::from("after")).unwrap();
         assert_eq!(t, "after");
         // A block dropped, with the texts.
-        assert_eq!(buf.reclaim(4, 4), 4);
+        assert_eq!(buf.reclaim(4, 4, || true), 4);
         assert_eq!(buf.texts.len(), 0);
         assert_eq!(buf.window(0, 4).0, b"efgh");
         buf.texts.clear();

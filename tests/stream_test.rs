@@ -852,6 +852,50 @@ fn a_character_decoded_from_bytes_waits_for_all_of_its_bytes() {
     }
 }
 
+/// On a context whose errors say offsets (`ParseContext::positions`), a
+/// stream counts no line and its error renders as the parse in memory
+/// renders it with offsets: the same byte offset, column and line, without
+/// the line's number - with `render_excerpt` too, the excerpt's line being
+/// 0.
+#[test]
+fn an_error_of_a_stream_that_counts_no_lines_renders_its_offset() {
+    let mut inputs: Vec<String> = pieces(0xe7, 300, LEAF_PIECES, 10);
+    inputs.push("abc\nabc\n  ab x\nabc".to_string());
+    inputs.push("abc abc\n\n\"open\nmore".to_string());
+    let mut compared = 0;
+    for input in inputs {
+        let input = leak(input);
+        let Err(mem) = mem_text(&mut Leaves::parse_file(), input, Diagnose::default()) else {
+            continue;
+        };
+        for step in [1, 5] {
+            let mut ctx =
+                ParseContext::<()>::default().with_positions(winnow_grammar::Positions::Offsets);
+            let got = Leaves::parse_file_reader(
+                Trickle::new(input.as_bytes(), step),
+                &mut ctx,
+                reading(1, BIG),
+            )
+            .unwrap_err();
+            let shown = got.render_excerpt_as(winnow_grammar::Positions::Offsets);
+            assert_eq!(
+                mem.render_as(input, winnow_grammar::Positions::Offsets),
+                shown,
+                "{input:?}, step {step}"
+            );
+            assert!(!shown.contains(" at line "), "{shown}");
+            // The line's number is not known, and `render_excerpt` does not
+            // make one up.
+            if let Some(x) = &got.excerpt {
+                assert_eq!(x.line, 0, "{input:?}, step {step}");
+            }
+            assert_eq!(got.render_excerpt(), shown, "{input:?}, step {step}");
+            compared += 1;
+        }
+    }
+    assert!(compared > 100, "{compared}");
+}
+
 #[test]
 fn an_error_of_a_stream_renders_as_the_parse_in_memory_renders_it() {
     let mut inputs: Vec<String> = pieces(0xe7, 300, LEAF_PIECES, 10);
