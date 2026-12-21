@@ -686,9 +686,6 @@ enum Stop {
     Halted,
     /// An item failed.
     Failed(Fail),
-    /// An item's `until(t; keep: n)` reached the end of the window: drop
-    /// up to `t` as it arrives (ADR 31).
-    Skip(&'static Skip),
 }
 
 /// An item taken whose failures reached its own end: where it starts, the
@@ -1413,13 +1410,11 @@ impl<
                 if pass.diagnose {
                     input.state.furthest = recorded.take();
                 }
-                let skip = if B::SKIPS {
-                    input.state.drops.as_mut().and_then(|d| d.skip.take())
-                } else {
-                    None
-                };
-                break if let Some(spec) = skip {
-                    Stop::Skip(spec)
+                // A drop asked for stays in the context: the refill makes
+                // it ([`Stream::settle`]).
+                let skip = B::SKIPS && input.state.drops.as_ref().is_some_and(|d| d.skip.is_some());
+                break if skip {
+                    Stop::Refill
                 } else if window - at >= lookahead {
                     Stop::TooFar
                 } else {
@@ -1497,6 +1492,19 @@ impl<
         };
         match stop {
             Stop::Refill => {
+                // An `until(t; keep: n)` asked to drop: only a buffer that
+                // drops is asked to, so the check is not in any other
+                // stream (ADR 31).
+                if B::SKIPS {
+                    let ctx = self
+                        .ctx
+                        .as_mut()
+                        .expect("the context is back between steps");
+                    if let Some(spec) = ctx.drops.as_mut().and_then(|d| d.skip.take()) {
+                        self.skip(spec)?;
+                        return Ok(true);
+                    }
+                }
                 let more = (self.visible - self.pos).max(self.block);
                 let before = self.spos(self.visible);
                 while self.spos(self.visible) == before && !self.eof {
@@ -1506,13 +1514,6 @@ impl<
                 Ok(true)
             }
             Stop::TooFar => Err(self.too_far()),
-            // Only a buffer that drops is asked to; the guard keeps the
-            // drop's code out of every other stream (ADR 31).
-            Stop::Skip(spec) if B::SKIPS => {
-                self.skip(spec)?;
-                Ok(true)
-            }
-            Stop::Skip(_) => unreachable!("only a buffer that drops is asked to"),
             Stop::Halted => Ok(false),
             Stop::Ended => {
                 // What the item expected is kept for an error further on, as
