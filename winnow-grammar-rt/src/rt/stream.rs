@@ -976,6 +976,9 @@ pub struct Stream<
     /// an error: `max_frame` plus the grammar's own lookahead.
     lookahead: usize,
     max_frame: usize,
+    /// [`Reading::read_on`]: a step that spans more than a block reads on
+    /// before it is parsed again ([`Stream::read_on`]).
+    read_on: bool,
     buf: B,
     /// The start of the next step, in `buf`.
     pos: usize,
@@ -1048,6 +1051,7 @@ impl<
             block: reading.block.max(1),
             lookahead: reading.max_frame.saturating_add(k),
             max_frame: reading.max_frame,
+            read_on: reading.read_on,
             buf: B::with(&reading, context.positions),
             pos: 0,
             prev_item: None,
@@ -2236,9 +2240,10 @@ impl<
     /// be parsed again after each of them, its time growing with the square
     /// of its length; reading as much again as it spans makes that a
     /// logarithmic number of parses. A short step, a line typed at a
-    /// terminal, is parsed again after one read, as it arrives.
+    /// terminal, is parsed again after one read, as it arrives; so is every
+    /// step where [`Reading::read_on`] is off.
     fn read_on(&mut self, before: usize, more: usize) -> Result<(), ParseError> {
-        if WHOLE || R::DEFER || more <= self.block {
+        if WHOLE || R::DEFER || !self.read_on || more <= self.block {
             return Ok(());
         }
         let target = (before + more).min(self.base + self.pos + self.lookahead);
@@ -2366,7 +2371,7 @@ impl<
             let before = self.base + self.visible;
             // As the blocking stream reads ([`Stream::read_on`]): a step
             // that spans more than a block reads on until `want` has come.
-            let target = if want > self.block {
+            let target = if self.read_on && want > self.block {
                 (before + want).min(self.base + self.pos + self.lookahead)
             } else {
                 before + 1

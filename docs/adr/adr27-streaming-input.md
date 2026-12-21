@@ -184,7 +184,12 @@ were 516 (`tests/stream_long_item_test.rs`), and 57 MiB through the pipe in
 before, so a line typed at a terminal is handed over when it ends. The price:
 a stream that pauses inside an item longer than a block, past the point
 where that item is complete, holds it until the reads come or the input
-ends. Rejected: resuming a step where it stopped, which changes every
+ends - over a connection whose sender waits for an answer to that item,
+for good. `Reading::read_on` (on by default; `with_read_on(false)`) turns
+the reading on off for such a source, in the blocking and the async reader
+alike, and a long step is parsed again after every read as before
+(`tests/stream_long_item_test.rs` pauses the sender after the item and
+checks which comes first). Rejected: resuming a step where it stopped, which changes every
 generated parser; asking whether more is waiting (`poll`, `FIONREAD`), which
 a `Read` does not say.
 

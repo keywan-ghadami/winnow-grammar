@@ -1200,7 +1200,7 @@ Both are sized by `rt::Reading::new(block, max_frame)` (or
 most about `max_frame` plus one block. `Reading` is not exhaustive: make it
 with `new` or `default` and set what differs. Its third field, `buffers`,
 is read by `parse_<rule>_reader_each_held` alone (*Keeping items past
-their turn*, below). What the
+their turn*, below); `read_on` is a `#[stream]` reader's, below. What the
 parse returns outlives the block it was read from, so the result type must not
 borrow the input (`'a`): copy what you keep, or `intern(…)` it.
 
@@ -1294,6 +1294,15 @@ items. `benches/stream.rs` and ADR 27 §5 have the numbers.
   large state.
 - An item that needs to look further ahead than `max_frame` is an error that
   says so; raise `Reading::max_frame`.
+- An item longer than a block is parsed again only once as much again as it
+  spans has arrived (or the window is full, or the input ends): a long line
+  through a pipe, which hands over 64 KiB a read, is parsed a handful of
+  times, not once per read. For a sender that sends such an item and then
+  waits for an answer - a request and its reply over one connection - set
+  `Reading::with_read_on(false)`: the stream would otherwise wait for bytes
+  that only come after the reply. An item of at most a block is parsed again
+  after every read either way, so a line typed at a terminal is handed over
+  as it ends.
 - Spans bound with `@` are positions in the whole stream.
 - A hand-written parser has two duties of its own: see below.
 
