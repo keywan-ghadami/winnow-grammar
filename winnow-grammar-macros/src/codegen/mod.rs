@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use winnow_grammar_model::ParsedGrammar;
 use winnow_grammar_model::frame::Frames;
-use winnow_grammar_model::model::{GrammarDefinition, InputKind};
+use winnow_grammar_model::model::{GrammarDefinition, InputKind, ModelPattern};
 use winnow_grammar_model::stream::{StreamPath, Streams};
 
 /// Is the rule a template that is not generated as a function of its own but
@@ -39,6 +39,65 @@ pub(crate) fn is_template(rule: &winnow_grammar_model::model::Rule) -> bool {
             .is_some_and(|seg| seg.ident == "Rule"),
         Some(_) => false,
     })
+}
+
+/// Whether the grammar's `WS` is a rule of one alternative that matches the
+/// empty string and has nothing to do: `WS = empty`, `rule WS = "" -> { }`.
+/// A grammar written so says it has no trivia between its tokens.
+fn empty_ws(grammar: &GrammarDefinition) -> bool {
+    let Some(ws) = grammar.rules.iter().find(|r| r.name == "WS") else {
+        return false;
+    };
+    if !ws.params.is_empty() || ws.variants.len() != 1 {
+        return false;
+    }
+    let v = &ws.variants[0];
+    let matches_nothing = match v.pattern.as_slice() {
+        [] => true,
+        [
+            ModelPattern::Lit {
+                binding: None,
+                lit: syn::Lit::Str(s),
+            },
+        ] => s.value().is_empty(),
+        [
+            ModelPattern::RuleCall {
+                binding: None,
+                rule_path,
+                generics,
+                args,
+            },
+        ] => {
+            args.is_empty()
+                && generics.is_empty()
+                && rule_path.leading_colon.is_none()
+                && rule_path.segments.len() == 1
+                && rule_path.segments[0].ident == "empty"
+                && !grammar.rules.iter().any(|r| r.name == "empty")
+        }
+        _ => false,
+    };
+    matches_nothing && does_nothing(&v.action) && !v.with_span && v.label.is_none()
+}
+
+/// Whether an action does nothing: none written, `{ }`, `()`, or a block
+/// of no statements but `()`. Read as Rust, not as text, so that spacing or
+/// a comment changes nothing - and anything else, a call included, counts
+/// as doing something.
+fn does_nothing(action: &TokenStream) -> bool {
+    if action.is_empty() {
+        return true;
+    }
+    let unit = |e: &syn::Expr| matches!(e, syn::Expr::Tuple(t) if t.elems.is_empty());
+    match syn::parse2::<syn::Expr>(action.clone()) {
+        Ok(syn::Expr::Block(b)) if b.label.is_none() => match b.block.stmts.as_slice() {
+            [] => true,
+            [syn::Stmt::Expr(e, None)] => unit(e),
+            _ => false,
+        },
+        Ok(e) => unit(&e),
+        Err(_) => false,
+    }
 }
 
 pub fn generate_rust(parsed: ParsedGrammar) -> syn::Result<TokenStream> {
@@ -158,6 +217,12 @@ pub struct Codegen<'a> {
     /// Whether an item of a stream may record a failure past its end, and
     /// the parsers note how far failures reach (`edge::reaches`).
     pub reach: bool,
+    /// The grammar's own `WS` matches nothing and does nothing
+    /// (`empty_ws`): then no skip is generated anywhere. Skipping nothing
+    /// leaves the input where it was and records no trivia that a later
+    /// `_span` would have to step over, so leaving the call out changes no
+    /// parse - only what it costs.
+    pub ws_empty: bool,
 }
 
 impl Codegen<'_> {
@@ -495,6 +560,7 @@ impl<'a> Codegen<'a> {
             tracked_rules,
             edge_k: edge::lookahead(grammar),
             reach,
+            ws_empty: empty_ws(grammar),
             grammar,
             user_rules,
             input_ident: format_ident!("input", span = Span::call_site()),
@@ -787,6 +853,54 @@ mod tests {
         let code = generated(rules);
         assert!(code.contains("scan_to_bytes"), "{code}");
         assert!(!code.contains("Parser :: take"), "{code}");
+    }
+
+    #[test]
+    fn an_empty_ws_is_skipped_nowhere() {
+        // Nikaia #4532: a grammar that says it has no trivia still called
+        // `skip_trivia` between every two tokens, in a stream through its
+        // tracked copy - six percent of a VCF parse that skips nothing.
+        let grammar = |ws: proc_macro2::TokenStream| {
+            generated(quote! {
+                input bytes;
+                #ws
+                #[stream]
+                pub lines -> usize = n:fold(line, || 0usize, |n: usize, _l: ()| n + 1) -> { n }
+                line -> () = until("\t" | "\n") "\t" ( "a" | "b" ) until("\n") "\n" -> { }
+                pub pair -> () = line line -> { }
+                // Every other place a skip is generated: a repetition, a
+                // count, a fold with a separator, delimiters, a cut, a
+                // labelled rule, alternatives, left recursion.
+                pub many -> usize = xs:"x"* n:count("y") "z"+ -> { xs.len() + n }
+                pub listed -> usize = n:fold("a", || 0usize, |n: usize, _a: &[u8]| n + 1, sep = ",") -> { n }
+                pub nested -> () = ( "a" "b" ) [ "c" ] { "d" } -> { }
+                pub committed -> () = "a" => "b" "c" -> { }
+                pub named -> () # "a name" = "a" "b" -> { }
+                pub either -> () = "a" "b" -> { } | "c" "d" -> { }
+                pub sum -> usize = s:sum "+" "1" -> { s + 1 } | "1" -> { 1 }
+            })
+        };
+        for ws in [
+            quote! { rule WS = "" -> { } },
+            quote! { WS -> () = empty -> { } },
+            quote! { WS = empty },
+            quote! { WS -> () = "" -> { () } },
+        ] {
+            let code = grammar(ws.clone());
+            assert!(!code.contains("skip_trivia"), "{ws}: {code}");
+        }
+        // A `WS` that matches something, or does something, is still called.
+        for ws in [
+            quote! { WS -> () = " "* -> { } },
+            quote! { WS -> () = "" -> { count() } },
+            quote! { WS -> () = "" -> { (); count() } },
+            quote! { WS -> () = " " -> { } },
+            quote! { WS -> () = "" -> { } | " " -> { } },
+            quote! {},
+        ] {
+            let code = grammar(ws.clone());
+            assert!(code.contains("skip_trivia"), "{ws}: {code}");
+        }
     }
 
     #[test]

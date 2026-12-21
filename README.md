@@ -241,7 +241,7 @@ If you use **Span Binding (`@`)**, your input type **must** implement `winnow::s
 ### Whitespace Handling
 By default, `winnow-grammar` automatically skips whitespace between tokens in syntactic rules (rules with lowercase names). The default whitespace parser is equivalent to `winnow::ascii::multispace0`.
 
-You can override this behavior by defining a special rule named `ws`. This is a powerful feature for handling more complex spacing, like comments. For example, to make your parser treat `//` style comments as whitespace:
+You can override this behavior by defining a special rule named `WS`. This is a powerful feature for handling more complex spacing, like comments. For example, to make your parser treat `//` style comments as whitespace:
 
 ```rust
 use winnow_grammar::{grammar, ParseContext};
@@ -250,7 +250,7 @@ use winnow::stream::{LocatingSlice, Stateful};
 
 grammar! {
     grammar CommentAware {
-        // Override 'ws' to skip spaces, newlines, and single-line comments.
+        // Override `WS` to skip spaces, newlines, and single-line comments.
         WSE = multispace1
         WS = (WSE | COMMENT)*
 
@@ -267,7 +267,7 @@ grammar! {
         // syntactic rule (lowercase name).
         pub add -> i32 =
             a:i32
-            // This is a comment, which our `ws` rule will now handle!
+            // This is a comment, which our `WS` rule will now handle!
             "+"
             b:i32
             -> { a + b }
@@ -285,12 +285,19 @@ fn main() {
 }
 ```
 
+A format with no trivia between its tokens says so with a `WS` that matches
+nothing and does nothing: `WS = empty` (or `WS -> () = "" -> { }`). The
+generator then leaves the skip out everywhere - between tokens, at a rule's
+start, in a stream's steps - so a lowercase rule costs no more than an
+uppercase one. Any other `WS`, even one that happens to match nothing but
+whose action does something, is called as written.
+
 ### Built-ins
 In addition to the portable built-ins (see [SYNTAX.md](SYNTAX.md)), `winnow-grammar` provides the following `winnow`-specific parsers:
 
 | Parser | Description |
 |---|---|
-| `multispace0` | Zero or more whitespace characters (default `ws`). |
+| `multispace0` | Zero or more whitespace characters (the default `WS`). |
 | `multispace1` | One or more whitespace characters. |
 | `space0` | Zero or more horizontal spaces. |
 | `space1` | One or more horizontal spaces. |
