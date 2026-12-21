@@ -728,7 +728,7 @@ impl<E> Sink<E> {
     }
 
     /// Holds `value` after what is held.
-    #[inline]
+    #[inline(always)]
     pub fn push(&mut self, value: E) {
         if self.first.is_none() {
             self.first = Some(value);
@@ -995,7 +995,7 @@ impl<C: Ctx, E, H> Ctx for Emitting<C, E, H> {
 }
 
 impl<C, E, H> Emits<E> for Emitting<C, E, H> {
-    #[inline]
+    #[inline(always)]
     fn emit(&mut self, value: E) -> bool {
         self.sink.push(value);
         true

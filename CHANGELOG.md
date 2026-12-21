@@ -5,6 +5,16 @@
 
 ### Changed
 
+- **An emitted value is held in the parse loop.** `Emitting::emit` and
+  `Sink::push` are inlined into the rule that emits (`#[inline(always)]`):
+  on Nikaia's VCF bench grammar with `until(...; max:)` on REF/ALT, LLVM
+  had kept `push` out of line, and inlined it runs 453k instructions fewer
+  in 56,649 records (49,225,314 to 48,771,823; callgrind). A second value
+  of a step stays on `Vec::push`, whose growth is out of line already: a
+  cold `push_more` for it cost 9 to 13 instructions a row where every row
+  emits two (`examples/emit_profile.rs`, `two`, +1.4 % to +1.9 %), and
+  gained nothing where it emits one. No parse changes.
+
 - **An empty `WS` is skipped nowhere (Nikaia #4532).** A grammar whose
   `WS` is one alternative that matches nothing and does nothing
   (`WS = empty`, `rule WS = "" -> { }`) says it has no trivia, yet every
