@@ -50,10 +50,51 @@ pub struct Buf<H: Holes = NoDrops> {
 pub trait Holes: Default + 'static {
     /// Whether the buffer drops ([`Buffer::SKIPS`]).
     const SKIPS: bool;
+    /// What a step's origin carries of the hole ([`Buffer::Hole`]).
+    type Hole: Hole;
     /// The hole: its index and length, or `usize::MAX` and 0.
     fn get(&self) -> (usize, usize);
     /// Sets the hole.
     fn set(&mut self, hole: (usize, usize));
+}
+
+/// **The hole a step's origin carries** (ADR 31): nothing in a buffer that
+/// never drops, so its steps move a position as they did before, and the
+/// hole's index and length in one that may.
+#[doc(hidden)]
+pub trait Hole: Copy + 'static {
+    /// No hole.
+    const NONE: Self;
+    /// From the hole's index and length.
+    fn new(hole: (usize, usize)) -> Self;
+    /// The hole's index and length, or `usize::MAX` and 0.
+    fn get(self) -> (usize, usize);
+}
+
+impl Hole for () {
+    const NONE: Self = ();
+
+    #[inline(always)]
+    fn new(_: (usize, usize)) -> Self {}
+
+    #[inline(always)]
+    fn get(self) -> (usize, usize) {
+        (usize::MAX, 0)
+    }
+}
+
+impl Hole for (usize, usize) {
+    const NONE: Self = (usize::MAX, 0);
+
+    #[inline(always)]
+    fn new(hole: (usize, usize)) -> Self {
+        hole
+    }
+
+    #[inline(always)]
+    fn get(self) -> (usize, usize) {
+        self
+    }
 }
 
 /// [`Holes`] of a grammar that drops nothing: there is never a hole.
@@ -63,6 +104,7 @@ pub struct NoDrops;
 
 impl Holes for NoDrops {
     const SKIPS: bool = false;
+    type Hole = ();
 
     #[inline(always)]
     fn get(&self) -> (usize, usize) {
@@ -88,6 +130,7 @@ impl Default for Drops {
 
 impl Holes for Drops {
     const SKIPS: bool = true;
+    type Hole = (usize, usize);
 
     #[inline(always)]
     fn get(&self) -> (usize, usize) {
@@ -441,6 +484,9 @@ pub trait Buffer {
     /// Whether [`Buffer::skip_through`] drops: a buffer whose kept items
     /// may view what it holds does not.
     const SKIPS: bool = false;
+    /// What a step's origin carries of the hole: `()` where [`Buffer::SKIPS`]
+    /// is false.
+    type Hole: Hole;
     /// The bytes an `until(t; keep: n)` dropped ([`Buf::hole`]): from that
     /// index, so many; `usize::MAX` and 0 where there are none.
     #[inline(always)]
@@ -534,6 +580,7 @@ impl<H: Holes> Buffer for Buf<H> {
     }
 
     const SKIPS: bool = H::SKIPS;
+    type Hole = H::Hole;
 
     #[inline(always)]
     fn hole(&self) -> (usize, usize) {
@@ -654,6 +701,7 @@ impl<H: Holes> Buffer for Shelved<H> {
     }
 
     const SKIPS: bool = H::SKIPS;
+    type Hole = H::Hole;
 
     #[inline(always)]
     fn hole(&self) -> (usize, usize) {

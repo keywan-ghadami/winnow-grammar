@@ -22,6 +22,7 @@
 //! dropped and the next block read. Positions are moved to the stream's own:
 //! errors, what the diagnosing pass recorded, spans (`ParseContext::origin`).
 
+use super::reader::Hole;
 use super::{reader, Input, InputOf, Slice, TRIVIA_UNSEEN};
 use crate::error::{Diagnostics, ParseError};
 use crate::{Diagnose, ParseContext};
@@ -1297,7 +1298,7 @@ impl<
             let d = ctx.drops.get_or_insert_with(Box::default);
             d.skip = None;
             d.can_skip = !R::DEFER && !WHOLE && !pass.last && self.buf.hole().0 == usize::MAX;
-            d.hole = origin.hole;
+            d.hole = origin.hole.get();
         }
         ctx.trivia_memo = TRIVIA_UNSEEN;
         ctx.last_trivia = (usize::MAX, usize::MAX);
@@ -2244,7 +2245,7 @@ impl<
     fn end_attempt<T>(
         &mut self,
         r: Result<(T, usize), Fail>,
-        origin: Origin,
+        origin: Origin<B::Hole>,
         recovered: usize,
     ) -> Result<(T, usize), Fail> {
         let ctx = self
@@ -2300,14 +2301,14 @@ impl<
     /// Where a step that begins at `buf[start]` begins in the stream, with
     /// the hole that lies after it.
     #[inline(always)]
-    fn origin_at(&self, start: usize) -> Origin {
+    fn origin_at(&self, start: usize) -> Origin<B::Hole> {
         let (h, d) = self.buf.hole();
         Origin {
             at: self.spos(start),
             hole: if B::SKIPS && start < h && h != usize::MAX {
-                (h - start, d)
+                B::Hole::new((h - start, d))
             } else {
-                NO_HOLE
+                B::Hole::NONE
             },
         }
     }
@@ -2681,9 +2682,9 @@ pub fn action_error(e: ErrMode<ParseError>) -> ParseError {
 /// What an attempt of a grammar that may drop does besides
 /// [`begin_attempt`] (ADR 31): the hole in its window, and no drop - only a
 /// step of the items' fold drops.
-fn begin_attempt_drops<S>(ctx: &mut ParseContext<S>, origin: Origin) {
+fn begin_attempt_drops<S, O: Hole>(ctx: &mut ParseContext<S>, origin: Origin<O>) {
     let d = ctx.drops.get_or_insert_with(Box::default);
-    d.hole = origin.hole;
+    d.hole = origin.hole.get();
     d.can_skip = false;
 }
 
@@ -2691,9 +2692,9 @@ fn begin_attempt_drops<S>(ctx: &mut ParseContext<S>, origin: Origin) {
 /// moved to the window's, what earlier steps recorded set aside. Returns
 /// where the step's recoveries begin.
 #[inline]
-fn begin_attempt<S>(
+fn begin_attempt<S, O: Hole>(
     ctx: &mut ParseContext<S>,
-    origin: Origin,
+    origin: Origin<O>,
     rules: &[&'static str],
     pass: &Pass,
 ) -> usize {
@@ -2764,12 +2765,14 @@ fn saved_furthest<S>(ctx: &ParseContext<S>) -> Option<ParseError> {
 /// the stream's `cut_stash` first, the earlier steps' records included: in
 /// memory the cut's `commit` took all of `furthest`, wherever it came from.
 /// Fields rather than `&mut Stream`: the step's view still borrows the
-/// buffer here.
-fn end_step<S>(
+/// buffer here. Inlined as on the base: out of line, every step paid
+/// for the call.
+#[inline(always)]
+fn end_step<S, O: Hole>(
     furthest: &mut Option<ParseError>,
     cut_stash: &mut Vec<Option<ParseError>>,
     ctx: &mut ParseContext<S>,
-    origin: Origin,
+    origin: Origin<O>,
 ) {
     if !ctx.cut_stash.is_empty() {
         set_aside(furthest, cut_stash, &mut ctx.cut_stash, origin);
@@ -2785,11 +2788,11 @@ fn end_step<S>(
 /// items it cost every item a dozen instructions inlined, open cut or not.
 #[cold]
 #[inline(never)]
-fn set_aside(
+fn set_aside<O: Hole>(
     furthest: &mut Option<ParseError>,
     cut_stash: &mut Vec<Option<ParseError>>,
     open: &mut Vec<Option<ParseError>>,
-    origin: Origin,
+    origin: Origin<O>,
 ) {
     cut_stash.push(furthest.take());
     cut_stash.extend(open.drain(..).map(|e| e.map(|e| shift(e, origin))));
@@ -2809,7 +2812,7 @@ fn drop_open_cuts(open: &mut Vec<Option<ParseError>>) {
     }
 }
 
-fn shift(mut e: ParseError, by: Origin) -> ParseError {
+fn shift<O: Hole>(mut e: ParseError, by: Origin<O>) -> ParseError {
     if e.is_undiagnosed() {
         return e;
     }
@@ -2826,17 +2829,17 @@ const NO_HOLE: (usize, usize) = (usize::MAX, 0);
 /// Where a step's window begins in the stream, and the hole in it: a
 /// position in the window moved to the stream's.
 #[derive(Debug, Clone, Copy)]
-struct Origin {
+struct Origin<O> {
     at: usize,
     /// The hole's index in the window and its length (ADR 31), or
     /// [`NO_HOLE`].
-    hole: (usize, usize),
+    hole: O,
 }
 
-impl Origin {
+impl<O: Hole> Origin<O> {
     #[inline(always)]
     fn map(self, x: usize) -> usize {
-        let (h, d) = self.hole;
+        let (h, d) = self.hole.get();
         self.at + x + if x >= h { d } else { 0 }
     }
 }
