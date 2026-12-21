@@ -616,8 +616,13 @@ impl<'a> Codegen<'a> {
             return TokenStream::new();
         }
         let input = &self.input_ident;
+        let at = if self.streams.drops {
+            quote! { span_past }
+        } else {
+            quote! { span_at }
+        };
         quote_spanned! {Span::mixed_site()=>
-            let #span_var = ::winnow_grammar::rt::span_at(#input, #span_var);
+            let #span_var = ::winnow_grammar::rt::#at(#input, #span_var);
         }
     }
 

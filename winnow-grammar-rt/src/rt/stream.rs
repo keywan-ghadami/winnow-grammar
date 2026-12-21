@@ -221,8 +221,20 @@ pub fn span_at<B: Slice, Cx: crate::Ctx>(
     input: &InputOf<B, Cx>,
     span: std::ops::Range<usize>,
 ) -> std::ops::Range<usize> {
+    let o = input.state.cx().origin;
+    span.start + o..span.end + o
+}
+
+/// [`span_at`] in a grammar that may drop bytes (`until(t; keep: n)`, ADR
+/// 31): a position past a drop lies further on by its length. Only such a
+/// grammar pays for the check.
+#[inline(always)]
+pub fn span_past<B: Slice, Cx: crate::Ctx>(
+    input: &InputOf<B, Cx>,
+    span: std::ops::Range<usize>,
+) -> std::ops::Range<usize> {
     // A position at a drop lies after it: what ends there ends with the
-    // `until` that dropped, which read the dropped bytes too (ADR 31).
+    // `until` that dropped, which read the dropped bytes too.
     let cx = input.state.cx();
     cx.pos(span.start)..cx.pos(span.end)
 }

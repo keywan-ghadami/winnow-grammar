@@ -27,6 +27,10 @@ pub const ATTR: &str = "stream";
 pub struct Streams {
     /// Stream rules by name.
     pub paths: HashMap<String, StreamPath>,
+    /// Whether the grammar has an `until(t; keep: n)`, so a stream may drop
+    /// bytes and positions past a drop move (ADR 31). Without one, a span
+    /// is only moved by the step's origin.
+    pub drops: bool,
 }
 
 /// The rules from a stream rule down to the one that holds the fold.
@@ -169,11 +173,13 @@ pub fn check(grammar: &GrammarDefinition, frames: &crate::frame::Frames) -> syn:
         );
     }
     if !streams.paths.is_empty() {
+        let drops = std::cell::Cell::new(false);
         for rule in &grammar.rules {
             for v in &rule.variants {
-                keeps_are_cut(&v.pattern, false, false)?;
+                keeps_are_cut(&v.pattern, false, false, &drops)?;
             }
         }
+        streams.drops = drops.get();
     }
     Ok(streams)
 }
@@ -184,7 +190,12 @@ pub fn check(grammar: &GrammarDefinition, frames: &crate::frame::Frames) -> syn:
 /// and read those bytes again - another alternative would see the field
 /// without them. `covered` is a cut earlier in an enclosing sequence,
 /// `cut_after` one right after the sequence.
-fn keeps_are_cut(seq: &[ModelPattern], covered: bool, cut_after: bool) -> syn::Result<()> {
+fn keeps_are_cut(
+    seq: &[ModelPattern],
+    covered: bool,
+    cut_after: bool,
+    drops: &std::cell::Cell<bool>,
+) -> syn::Result<()> {
     let mut covered = covered;
     for (i, p) in seq.iter().enumerate() {
         if let ModelPattern::Cut(_) = p {
@@ -196,16 +207,24 @@ fn keeps_are_cut(seq: &[ModelPattern], covered: bool, cut_after: bool) -> syn::R
             Some(_) => false,
             None => cut_after,
         };
-        keep_is_cut(p, covered, next_cut)?;
+        keep_is_cut(p, covered, next_cut, drops)?;
     }
     Ok(())
 }
 
-fn keep_is_cut(p: &ModelPattern, covered: bool, next_cut: bool) -> syn::Result<()> {
-    let one = |q: &ModelPattern, after: bool| keep_is_cut(q, covered, after);
+fn keep_is_cut(
+    p: &ModelPattern,
+    covered: bool,
+    next_cut: bool,
+    drops: &std::cell::Cell<bool>,
+) -> syn::Result<()> {
+    let one = |q: &ModelPattern, after: bool| keep_is_cut(q, covered, after, drops);
     match p {
         ModelPattern::Until { pattern, limit, .. } => {
             if let Some(l) = limit {
+                if l.kind == crate::parser::UntilKind::Keep {
+                    drops.set(true);
+                }
                 if l.kind == crate::parser::UntilKind::Keep && !covered && !next_cut {
                     return Err(syn::Error::new(
                         l.name.span(),
@@ -220,13 +239,13 @@ fn keep_is_cut(p: &ModelPattern, covered: bool, next_cut: bool) -> syn::Result<(
         }
         ModelPattern::Group { alts, .. } => {
             for (alt, _, _) in alts {
-                keeps_are_cut(alt, covered, next_cut)?;
+                keeps_are_cut(alt, covered, next_cut, drops)?;
             }
             Ok(())
         }
         ModelPattern::Bracketed(v, _)
         | ModelPattern::Braced(v, _)
-        | ModelPattern::Parenthesized(v, _) => keeps_are_cut(v, covered, next_cut),
+        | ModelPattern::Parenthesized(v, _) => keeps_are_cut(v, covered, next_cut, drops),
         ModelPattern::SpanBinding(q, _, _)
         | ModelPattern::LexicalScope(q, _)
         | ModelPattern::SpacedScope(q, _) => one(q, next_cut),
