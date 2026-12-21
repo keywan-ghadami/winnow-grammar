@@ -728,13 +728,20 @@ impl<E> Sink<E> {
     }
 
     /// Holds `value` after what is held.
-    #[inline]
+    #[inline(always)]
     pub fn push(&mut self, value: E) {
         if self.first.is_none() {
             self.first = Some(value);
         } else {
-            self.more.push(value);
+            self.push_more(value);
         }
+    }
+
+    /// A second value of one step: rare, kept out of the parse loop.
+    #[cold]
+    #[inline(never)]
+    fn push_more(&mut self, value: E) {
+        self.more.push(value);
     }
 
     /// How many values are held.
@@ -995,7 +1002,7 @@ impl<C: Ctx, E, H> Ctx for Emitting<C, E, H> {
 }
 
 impl<C, E, H> Emits<E> for Emitting<C, E, H> {
-    #[inline]
+    #[inline(always)]
     fn emit(&mut self, value: E) -> bool {
         self.sink.push(value);
         true
