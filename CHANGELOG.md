@@ -463,6 +463,18 @@
 
 ### Performance
 
+- **A stream checks the end of its window only where a parse can still
+  fail.** In a grammar with a `#[stream]` rule every parser was wrapped in
+  `rt::edge`, which notes a success near the end of the window too. A rule
+  that cannot fail after its last byte matched (no action or fold closure
+  in it that may return an error, not a template, not on the stream's path)
+  is now *covered*: inside it every wrapper notes only failures, and the
+  call from outside it is checked in full (ADR 27 §3, *Covered rules*).
+  What `peek`, `not`, `recover`, `until`'s fallback terminator and a
+  built-in with arguments match is still checked in full. Nikaia's VCF
+  grammar bench, 200 000 records: 152.2M -> 141.3M instructions, the same
+  output. `tests/stream_test.rs`.
+
 - **A field of 16 to 31 bytes ends before the AVX2 search.** Where the
   inline SSE2 head of `FindBytes2` / `FindBytes3` finds nothing in the
   first 16 bytes, the far search compares the next 16 with SSE2 as well,
@@ -709,6 +721,13 @@
   +0.48 % / +0.38 % on 200 000 spans (#43).
 
 ### Fixed
+
+- **A `b"…"` literal cut by the end of a stream's window reads on.** The
+  stream's lookahead counted a byte-string literal as one byte, so where
+  nothing longer looked ahead, a window that held `ab` of `b"abcdef"` took
+  the failure as final: `b"abcdef" | "x"` read `xabcdefx` in memory and
+  failed in a stream at every read size. It is counted at its length
+  (`tests/stream_test.rs`).
 
 - **`WINNOW_GRAMMAR_EDGES=1` builds every grammar again.** A grammar with a
   `#[stream]` rule did not compile in that mode (`__WgS` not found: the one
