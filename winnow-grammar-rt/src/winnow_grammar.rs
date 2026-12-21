@@ -733,15 +733,8 @@ impl<E> Sink<E> {
         if self.first.is_none() {
             self.first = Some(value);
         } else {
-            self.push_more(value);
+            self.more.push(value);
         }
-    }
-
-    /// A second value of one step: rare, kept out of the parse loop.
-    #[cold]
-    #[inline(never)]
-    fn push_more(&mut self, value: E) {
-        self.more.push(value);
     }
 
     /// How many values are held.
