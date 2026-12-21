@@ -201,23 +201,23 @@ pub(crate) fn replace_type(ty: &mut syn::Type, subst: &HashMap<String, syn::Type
 /// scan can *find* rather than *try* at every position. See
 /// [`Codegen::scan_terminator`] for what qualifies and
 /// [`Codegen::generate_skip_to`] for the parser it becomes.
-struct ScanSet {
+pub(super) struct ScanSet {
     /// String and char literals, deduplicated. `"\n"` is folded into
     /// `line_ending` when both are present.
-    lits: Vec<String>,
+    pub(super) lits: Vec<String>,
     /// The built-in `line_ending`: `\n`, with one look back for `\r`.
-    line_ending: bool,
+    pub(super) line_ending: bool,
     /// An ASCII class built-in (`digit`, `hex_digit`, `alpha1`, ...), as the
     /// constant of `ascii::AsciiClass`: the scan stops at its first byte.
     /// Only alone - a class with a literal beside it is no scan set.
-    class: Option<&'static str>,
+    pub(super) class: Option<&'static str>,
 }
 
 impl ScanSet {
     /// How many distinct byte strings the scan has to look for. The one-pass
     /// scan handles up to three (`memchr3` over the first bytes, then a
     /// check); more than that takes the position-by-position path.
-    fn needles(&self) -> usize {
+    pub(super) fn needles(&self) -> usize {
         self.lits.len() + usize::from(self.line_ending) + usize::from(self.class.is_some())
     }
 }
@@ -479,7 +479,16 @@ impl<'a> Codegen<'a> {
         let mut steps = Vec::new();
         let input = &self.input_ident;
 
-        for (i, p) in patterns.iter().enumerate() {
+        let mut i = 0;
+        while i < patterns.len() {
+            // A run of fields is one scan (Nikaia #4532); only in a lexical
+            // sequence, so there is no skip inside it.
+            if let Some(n) = self.field_run(patterns, i, in_cut, is_lexical) {
+                steps.push(self.field_run_steps(patterns, i, n, in_cut));
+                i += 2 * n;
+                continue;
+            }
+            let p = &patterns[i];
             // The skip in front of `=>` comes before the commitment; every
             // skip after it is under the cut (`rt::skip_trivia_cut`).
             let skip_in_cut = in_cut;
@@ -492,6 +501,7 @@ impl<'a> Codegen<'a> {
             }
 
             steps.push(self.generate_step(p, in_cut, is_lexical));
+            i += 1;
         }
         quote! { #(#steps)* }
     }
@@ -745,7 +755,7 @@ impl<'a> Codegen<'a> {
     /// the grammar's own under one of those names is that rule, not the
     /// built-in - the same precedence `generate_rule_call_parser` gives it -
     /// and takes the slow path.
-    fn scan_terminator(&self, pattern: &ModelPattern) -> Option<ScanSet> {
+    pub(super) fn scan_terminator(&self, pattern: &ModelPattern) -> Option<ScanSet> {
         self.scan_set_of(std::slice::from_ref(pattern))
     }
 
@@ -2242,7 +2252,27 @@ impl<'a> Codegen<'a> {
         let bound = guard_reads_a_label(seq);
         let mut in_cut = false;
 
-        for (i, p) in seq.iter().enumerate() {
+        let mut i = 0;
+        while i < seq.len() {
+            let p = &seq[i];
+            // A run of fields is one scan (Nikaia #4532), where nobody reads
+            // the values it would have yielded: one parser in the place of
+            // the run's elements.
+            if discard
+                && !bound
+                && let Some(n) = self.field_run(seq, i, in_cut, is_lexical)
+            {
+                let input = &self.input_ident;
+                let steps = self.field_run_steps(seq, i, n, in_cut);
+                parsers.push(quote_spanned! {span=>
+                    (|#input: &mut #input_ty| -> ::winnow::Result<(), ::winnow::error::ErrMode<__WgEr>> {
+                        #steps
+                        ::core::result::Result::Ok(())
+                    })
+                });
+                i += 2 * n;
+                continue;
+            }
             if let ModelPattern::Cut(_) = p {
                 in_cut = true;
                 if i > 0 && !is_lexical {
@@ -2254,6 +2284,7 @@ impl<'a> Codegen<'a> {
                 } else {
                     parsers.push(p_expr);
                 }
+                i += 1;
                 continue;
             }
 
@@ -2283,6 +2314,7 @@ impl<'a> Codegen<'a> {
                 names.push(None);
             }
             names.push(get_inner_binding(p).cloned());
+            i += 1;
         }
         names.resize(parsers.len(), None);
 

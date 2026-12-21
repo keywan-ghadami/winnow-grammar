@@ -360,10 +360,27 @@ impl<'a> Codegen<'a> {
         patterns: &[ModelPattern],
         in_cut: bool,
     ) -> Option<TokenStream> {
-        let shapes: Vec<Option<Fixed>> = patterns
+        let mut shapes: Vec<Option<Fixed>> = patterns
             .iter()
             .map(|p| self.fixed_element(p, true))
             .collect();
+        // A run of fields is one scan (Nikaia #4532), and its separators are
+        // no part of a run matched by index.
+        let mut fields = Vec::new();
+        let mut i = 0;
+        let mut cut = in_cut;
+        while i < patterns.len() {
+            if let Some(n) = self.field_run(patterns, i, cut, true) {
+                fields.push((i, n));
+                for s in &mut shapes[i..i + 2 * n] {
+                    *s = None;
+                }
+                i += 2 * n;
+                continue;
+            }
+            cut |= matches!(patterns[i], ModelPattern::Cut(_));
+            i += 1;
+        }
         let runs = Self::runs(&shapes);
         if runs.is_empty() {
             return None;
@@ -371,8 +388,17 @@ impl<'a> Codegen<'a> {
         let mut steps = TokenStream::new();
         let mut in_cut = in_cut;
         let mut runs = runs.into_iter().peekable();
+        let mut fields = fields.into_iter().peekable();
         let mut i = 0;
         while i < patterns.len() {
+            if let Some(&(a, n)) = fields.peek()
+                && a == i
+            {
+                fields.next();
+                steps.extend(self.field_run_steps(patterns, a, n, in_cut));
+                i += 2 * n;
+                continue;
+            }
             if let Some(&(a, z)) = runs.peek()
                 && a == i
             {
