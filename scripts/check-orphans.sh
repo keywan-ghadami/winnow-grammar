@@ -7,8 +7,9 @@
 # exactly which files it read, so this compares that with `git ls-files`.
 #
 # Run it after `cargo check` / `cargo clippy --workspace --all-targets`, which
-# write the dep-info (`target/debug/deps/*.d`, examples in
-# `target/debug/examples/*.d`). The files trybuild compiles on
+# write the dep-info: `target/debug/deps/*.d` and `target/debug/examples/*.d`
+# up to cargo 1.99, `target/debug/build/<package>/<hash>/out/*.d` in the
+# build-dir layout cargo uses from 1.100 on; both are read. The files trybuild compiles on
 # its own (`tests/ui/*.rs`) are taken from `tests/ui_tests.rs`, so a UI case
 # that is not registered there is reported as well.
 set -euo pipefail
@@ -16,7 +17,7 @@ cd "$(git rev-parse --show-toplevel)"
 
 debug="${CARGO_TARGET_DIR:-target}/debug"
 shopt -s nullglob
-dep_info=("$debug"/deps/*.d "$debug"/examples/*.d)
+dep_info=("$debug"/deps/*.d "$debug"/examples/*.d "$debug"/build/*/*/out/*.d)
 if [ ${#dep_info[@]} -eq 0 ]; then
     echo "no dep-info in $debug - run cargo check --workspace --all-targets first" >&2
     exit 2
