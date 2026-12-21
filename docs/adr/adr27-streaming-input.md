@@ -261,7 +261,10 @@ terminator of `until`'s fallback, `recover`, a built-in with arguments
 body of a template that may fail late. A call from an uncovered rule to a
 covered one is wrapped fully, or only for failures when every success of
 the callee ends in at least `k` bytes of literals (`edge::exact_tail`), the
-case of `tests/stream_item_at_end_test.rs`. The `reach` updates are those
+case of `tests/stream_item_at_end_test.rs`: every success in it that needed a
+check ended at least `k` bytes before the call, where the full wrapper would
+not have noted it either - which holds as long as no literal is counted
+longer than it is. The `reach` updates are those
 of before: failures are still noted. `tests/stream_test.rs`
 (`covered_rules_agree_with_the_parse_in_memory`) reads a byte at a time a
 grammar with a fallible action and a template that fail after a match that

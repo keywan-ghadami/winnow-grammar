@@ -722,6 +722,13 @@
 
 ### Fixed
 
+- **A `b"…"` literal cut by the end of a stream's window reads on.** The
+  stream's lookahead counted a byte-string literal as one byte, so where
+  nothing longer looked ahead, a window that held `ab` of `b"abcdef"` took
+  the failure as final: `b"abcdef" | "x"` read `xabcdefx` in memory and
+  failed in a stream at every read size. It is counted at its length
+  (`tests/stream_test.rs`).
+
 - **`WINNOW_GRAMMAR_EDGES=1` builds every grammar again.** A grammar with a
   `#[stream]` rule did not compile in that mode (`__WgS` not found: the one
   tracked copy lost the context parameter its stream steps take), so
