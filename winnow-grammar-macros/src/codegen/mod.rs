@@ -77,9 +77,27 @@ fn empty_ws(grammar: &GrammarDefinition) -> bool {
         }
         _ => false,
     };
-    let action = v.action.to_string();
-    let does_nothing = matches!(action.trim(), "" | "{ }" | "{}" | "()" | "{ () }");
-    matches_nothing && does_nothing && !v.with_span
+    matches_nothing && does_nothing(&v.action) && !v.with_span && v.label.is_none()
+}
+
+/// Whether an action does nothing: none written, `{ }`, `()`, or a block
+/// of no statements but `()`. Read as Rust, not as text, so that spacing or
+/// a comment changes nothing - and anything else, a call included, counts
+/// as doing something.
+fn does_nothing(action: &TokenStream) -> bool {
+    if action.is_empty() {
+        return true;
+    }
+    let unit = |e: &syn::Expr| matches!(e, syn::Expr::Tuple(t) if t.elems.is_empty());
+    match syn::parse2::<syn::Expr>(action.clone()) {
+        Ok(syn::Expr::Block(b)) if b.label.is_none() => match b.block.stmts.as_slice() {
+            [] => true,
+            [syn::Stmt::Expr(e, None)] => unit(e),
+            _ => false,
+        },
+        Ok(e) => unit(&e),
+        Err(_) => false,
+    }
 }
 
 pub fn generate_rust(parsed: ParsedGrammar) -> syn::Result<TokenStream> {
@@ -850,12 +868,23 @@ mod tests {
                 pub lines -> usize = n:fold(line, || 0usize, |n: usize, _l: ()| n + 1) -> { n }
                 line -> () = until("\t" | "\n") "\t" ( "a" | "b" ) until("\n") "\n" -> { }
                 pub pair -> () = line line -> { }
+                // Every other place a skip is generated: a repetition, a
+                // count, a fold with a separator, delimiters, a cut, a
+                // labelled rule, alternatives, left recursion.
+                pub many -> usize = xs:"x"* n:count("y") "z"+ -> { xs.len() + n }
+                pub listed -> usize = n:fold("a", || 0usize, |n: usize, _a: &[u8]| n + 1, sep = ",") -> { n }
+                pub nested -> () = ( "a" "b" ) [ "c" ] { "d" } -> { }
+                pub committed -> () = "a" => "b" "c" -> { }
+                pub named -> () # "a name" = "a" "b" -> { }
+                pub either -> () = "a" "b" -> { } | "c" "d" -> { }
+                pub sum -> usize = s:sum "+" "1" -> { s + 1 } | "1" -> { 1 }
             })
         };
         for ws in [
             quote! { rule WS = "" -> { } },
             quote! { WS -> () = empty -> { } },
             quote! { WS = empty },
+            quote! { WS -> () = "" -> { () } },
         ] {
             let code = grammar(ws.clone());
             assert!(!code.contains("skip_trivia"), "{ws}: {code}");
@@ -864,6 +893,9 @@ mod tests {
         for ws in [
             quote! { WS -> () = " "* -> { } },
             quote! { WS -> () = "" -> { count() } },
+            quote! { WS -> () = "" -> { (); count() } },
+            quote! { WS -> () = " " -> { } },
+            quote! { WS -> () = "" -> { } | " " -> { } },
             quote! {},
         ] {
             let code = grammar(ws.clone());
