@@ -23,7 +23,7 @@ jobs:
 
       # The pinned toolchain of `ci.yaml`: both revisions are built with it.
       - name: Install Rust Toolchain
-        uses: dtolnay/rust-toolchain@1.98.0
+        uses: dtolnay/rust-toolchain@1.100.1
 
       - name: Install valgrind
         run: sudo apt-get update && sudo apt-get install -y valgrind

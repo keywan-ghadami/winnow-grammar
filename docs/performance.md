@@ -142,7 +142,7 @@ an ADR, the CHANGELOG - says what it was measured with: the rustc version
 `scripts/perf-env.sh` prints that line, and `compare-perf.sh`,
 `profile-cut.sh` and `profile-stream.sh` put it above their tables (the
 first for both of its builds); copy it along with the numbers. Compare with the toolchain `perf.yaml` pins
-(`RUSTUP_TOOLCHAIN=1.98.0 scripts/compare-perf.sh`), not the local default:
+(`RUSTUP_TOOLCHAIN=1.100.1 scripts/compare-perf.sh`), not the local default:
 only those counts are the ones CI checks.
 
 ## The profiles
