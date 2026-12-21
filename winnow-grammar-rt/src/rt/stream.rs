@@ -1410,10 +1410,11 @@ impl<
         match stop {
             Stop::Refill => {
                 let more = (self.visible - self.pos).max(self.block);
-                let before = self.visible;
-                while self.visible == before && !self.eof {
+                let before = self.base + self.visible;
+                while self.base + self.visible == before && !self.eof {
                     self.read_once(more)?;
                 }
+                self.read_on(before, more)?;
                 Ok(true)
             }
             Stop::TooFar => Err(self.too_far()),
@@ -1694,6 +1695,7 @@ impl<
                 while self.base + self.visible == before && !self.eof {
                     self.read_once(more)?;
                 }
+                self.read_on(before, more)?;
                 if self.base + self.visible != before || self.visible != filled!(self) {
                     // What the attempt's cut set aside comes back: it is
                     // parsed again, and sets it aside again if it still cuts.
@@ -2226,6 +2228,26 @@ impl<
             .droppable(keep, self.max_frame.min(reader::LINE_KEPT))
     }
 
+    /// The reads after the first one a step waited for (`before`, the
+    /// stream position it saw up to), for a step that spans more than a
+    /// block: on until `more` bytes have come, the lookahead is full or the
+    /// input ends. A step is parsed again from its start after its reads,
+    /// so a long item read in short reads (a pipe hands over 64 KiB) would
+    /// be parsed again after each of them, its time growing with the square
+    /// of its length; reading as much again as it spans makes that a
+    /// logarithmic number of parses. A short step, a line typed at a
+    /// terminal, is parsed again after one read, as it arrives.
+    fn read_on(&mut self, before: usize, more: usize) -> Result<(), ParseError> {
+        if WHOLE || R::DEFER || more <= self.block {
+            return Ok(());
+        }
+        let target = (before + more).min(self.base + self.pos + self.lookahead);
+        while self.base + self.visible < target && !self.eof {
+            self.read_once(target - (self.base + self.visible))?;
+        }
+        Ok(())
+    }
+
     /// One read, of at least `want` bytes asked (at least a block), after
     /// dropping what lies before what the stream still needs where that is
     /// cheap ([`reader::Buffer::reclaim`]).
@@ -2342,8 +2364,16 @@ impl<
         loop {
             let want = self.waiting().wants.take().unwrap_or(0);
             let before = self.base + self.visible;
-            while self.base + self.visible == before && !self.eof {
-                if let Err(e) = self.read_async(source, want).await {
+            // As the blocking stream reads ([`Stream::read_on`]): a step
+            // that spans more than a block reads on until `want` has come.
+            let target = if want > self.block {
+                (before + want).min(self.base + self.pos + self.lookahead)
+            } else {
+                before + 1
+            };
+            while self.base + self.visible < target && !self.eof {
+                let ask = want.min(target - (self.base + self.visible));
+                if let Err(e) = self.read_async(source, ask).await {
                     let Some(failed) = self.waiting().failed.take() else {
                         return Err(e);
                     };
