@@ -448,10 +448,12 @@ where
                 && input.eof_offset() == 0
                 && keep > 0
                 && out.len_bytes() >= keep
-                && input.state.cx().can_skip
+                && input.state.cx().drops.as_ref().is_some_and(|d| d.can_skip)
             {
                 let cx = input.state.cx_mut();
-                cx.skip = Some(spec);
+                if let Some(d) = cx.drops.as_mut() {
+                    d.skip = Some(spec);
+                }
                 cx.touched = true;
             }
         }

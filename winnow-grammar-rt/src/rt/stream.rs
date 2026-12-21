@@ -1296,16 +1296,18 @@ impl<
         // A field longer than what is kept is dropped as it arrives where
         // the buffer can, the reader blocks and more is to come - and one
         // dropped already is gone from the buffer first (ADR 31).
-        ctx.skip = None;
-        ctx.can_skip =
-            B::SKIPS && !R::DEFER && !WHOLE && !pass.last && self.buf.hole().0 == usize::MAX;
+        if B::SKIPS {
+            let d = ctx.drops.get_or_insert_with(Box::default);
+            d.skip = None;
+            d.can_skip = !R::DEFER && !WHOLE && !pass.last && self.buf.hole().0 == usize::MAX;
+            d.hole = origin.hole;
+        }
         ctx.trivia_memo = TRIVIA_UNSEEN;
         ctx.last_trivia = (usize::MAX, usize::MAX);
         ctx.furthest = None;
         // `end_step` emptied it when the last step ended.
         debug_assert!(ctx.cut_stash.is_empty());
         ctx.origin = origin.at;
-        ctx.hole = origin.hole;
         ctx.rules.clear();
         if pass.diagnose {
             ctx.rules.extend_from_slice(rules);
@@ -1317,8 +1319,10 @@ impl<
         };
         ctx.rules.clear();
         ctx.origin = 0;
-        ctx.hole = NO_HOLE;
-        ctx.can_skip = false;
+        if let Some(d) = ctx.drops.as_mut().filter(|_| B::SKIPS) {
+            d.hole = NO_HOLE;
+            d.can_skip = false;
+        }
         // Checked here: the flush is cold, and nearly every step has nothing
         // pending.
         if !ctx.cut_stash.is_empty() && !self.pending.is_empty() {
@@ -1409,7 +1413,12 @@ impl<
                 if pass.diagnose {
                     input.state.furthest = recorded.take();
                 }
-                break if let Some(spec) = input.state.skip.take() {
+                let skip = if B::SKIPS {
+                    input.state.drops.as_mut().and_then(|d| d.skip.take())
+                } else {
+                    None
+                };
+                break if let Some(spec) = skip {
                     Stop::Skip(spec)
                 } else if window - at >= lookahead {
                     Stop::TooFar
@@ -1497,10 +1506,13 @@ impl<
                 Ok(true)
             }
             Stop::TooFar => Err(self.too_far()),
-            Stop::Skip(spec) => {
+            // Only a buffer that drops is asked to; the guard keeps the
+            // drop's code out of every other stream (ADR 31).
+            Stop::Skip(spec) if B::SKIPS => {
                 self.skip(spec)?;
                 Ok(true)
             }
+            Stop::Skip(_) => unreachable!("only a buffer that drops is asked to"),
             Stop::Halted => Ok(false),
             Stop::Ended => {
                 // What the item expected is kept for an error further on, as
@@ -2125,6 +2137,9 @@ impl<
             .as_deref_mut()
             .expect("the context is back between steps");
         let recovered = begin_attempt(ctx, origin, rules, &pass);
+        if B::SKIPS {
+            begin_attempt_drops(ctx, origin);
+        }
         if EACH && !WHOLE {
             let whole = visible == self.buf.end();
             let (read, tail, shelf) = self.buf.split_window(start, visible);
@@ -2199,6 +2214,9 @@ impl<
         let origin = self.origin_at(start);
         let ctx = self.ctx.take().expect("the context is back between steps");
         let recovered = begin_attempt(ctx, origin, rules, &pass);
+        if B::SKIPS {
+            begin_attempt_drops(ctx, origin);
+        }
         // The view ends here, before the context goes back to the stream.
         let (r, touched, ctx) = {
             let (read, current) = window!(self, start, self.visible);
@@ -2234,7 +2252,9 @@ impl<
             .expect("the context is back between steps");
         ctx.rules.clear();
         ctx.origin = 0;
-        ctx.hole = NO_HOLE;
+        if let Some(d) = ctx.drops.as_mut().filter(|_| B::SKIPS) {
+            d.hole = NO_HOLE;
+        }
         if !ctx.cut_stash.is_empty() && !self.pending.is_empty() {
             self.flush_before_cut();
         }
@@ -2283,7 +2303,11 @@ impl<
         let (h, d) = self.buf.hole();
         Origin {
             at: self.spos(start),
-            hole: if start < h { (h - start, d) } else { NO_HOLE },
+            hole: if B::SKIPS && start < h && h != usize::MAX {
+                (h - start, d)
+            } else {
+                NO_HOLE
+            },
         }
     }
 
@@ -2653,6 +2677,15 @@ pub fn action_error(e: ErrMode<ParseError>) -> ParseError {
     }
 }
 
+/// What an attempt of a grammar that may drop does besides
+/// [`begin_attempt`] (ADR 31): the hole in its window, and no drop - only a
+/// step of the items' fold drops.
+fn begin_attempt_drops<S>(ctx: &mut ParseContext<S>, origin: Origin) {
+    let d = ctx.drops.get_or_insert_with(Box::default);
+    d.hole = origin.hole;
+    d.can_skip = false;
+}
+
 /// What every attempt does before its step runs: the context's positions
 /// moved to the window's, what earlier steps recorded set aside. Returns
 /// where the step's recoveries begin.
@@ -2674,9 +2707,6 @@ fn begin_attempt<S>(
     // `end_step` emptied it when the last step ended.
     debug_assert!(ctx.cut_stash.is_empty());
     ctx.origin = origin.at;
-    ctx.hole = origin.hole;
-    // Only a step of the items' fold drops (ADR 31).
-    ctx.can_skip = false;
     ctx.rules.clear();
     if pass.diagnose {
         ctx.rules.extend_from_slice(rules);
@@ -2789,7 +2819,7 @@ fn shift(mut e: ParseError, by: Origin) -> ParseError {
     e
 }
 
-/// No hole in a step's window ([`ParseContext::hole`]).
+/// No hole in a step's window ([`crate::StepDrops::hole`]).
 const NO_HOLE: (usize, usize) = (usize::MAX, 0);
 
 /// Where a step's window begins in the stream, and the hole in it: a

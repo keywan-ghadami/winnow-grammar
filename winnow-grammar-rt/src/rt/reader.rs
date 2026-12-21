@@ -166,6 +166,9 @@ impl<H: Holes> Buf<H> {
     /// double what there was, so that the moves of a growing buffer stay
     /// within what it holds. What a read of `n` bytes may come to is
     /// allocated with the first of these, so that the room grows in place.
+    // Kept out of line, as it was while `Buf` was not generic: inlined, it
+    // keeps `read_from` out of the stream's read.
+    #[inline(never)]
     fn grow(&mut self, n: usize) {
         let want = room_for(n, self.filled, self.dropped + self.filled);
         if self.data.len() - self.filled < want {
