@@ -20,7 +20,7 @@ use winnow::stream::{LocatingSlice, Stream};
 /// where it is when its input is gone ([`Buf::excerpt`]).
 #[derive(Default)]
 #[doc(hidden)]
-pub struct Buf {
+pub struct Buf<H: Holes = NoDrops> {
     data: Vec<u8>,
     filled: usize,
     /// Bytes dropped so far: the stream's offset of `data[0]`.
@@ -36,9 +36,158 @@ pub struct Buf {
     /// so that a long line costs one pass, not one per read.
     scanned: usize,
     newline: Option<usize>,
+    /// Bytes an `until(t; keep: n)` dropped as they arrived
+    /// ([`Buf::skip_through`]): from the index, so many. What lies at or
+    /// after the index is that much further on in the stream, until the
+    /// front is dropped past it.
+    hole: H,
 }
 
-impl Buf {
+/// **Where a buffer keeps what an `until(t; keep: n)` dropped** (ADR 31):
+/// [`NoDrops`] in a buffer whose grammar drops nothing, which costs nothing,
+/// and [`Drops`] in one whose grammar may - the generated code picks it.
+#[doc(hidden)]
+pub trait Holes: Default + 'static {
+    /// Whether the buffer drops ([`Buffer::SKIPS`]).
+    const SKIPS: bool;
+    /// What a step's origin carries of the hole ([`Buffer::Hole`]).
+    type Hole: Hole;
+    /// The hole: its index and length, or `usize::MAX` and 0.
+    fn get(&self) -> (usize, usize);
+    /// Sets the hole.
+    fn set(&mut self, hole: (usize, usize));
+    /// The `\n` the hole holds, and the stream offset after the last of
+    /// them, or `usize::MAX` without one: what an `until` whose terminator
+    /// is not `\n` dropped of other lines, so that lines stay counted.
+    fn newlines(&self) -> (usize, usize);
+    /// Sets what [`Holes::newlines`] says.
+    fn set_newlines(&mut self, newlines: (usize, usize));
+}
+
+/// **The hole a step's origin carries** (ADR 31): nothing in a buffer that
+/// never drops, so its steps move a position as they did before, and the
+/// hole's index and length in one that may.
+#[doc(hidden)]
+pub trait Hole: Copy + 'static {
+    /// No hole.
+    const NONE: Self;
+    /// From the hole's index and length.
+    fn new(hole: (usize, usize)) -> Self;
+    /// The hole's index and length, or `usize::MAX` and 0.
+    fn get(self) -> (usize, usize);
+}
+
+impl Hole for () {
+    const NONE: Self = ();
+
+    #[inline(always)]
+    fn new(_: (usize, usize)) -> Self {}
+
+    #[inline(always)]
+    fn get(self) -> (usize, usize) {
+        (usize::MAX, 0)
+    }
+}
+
+impl Hole for (usize, usize) {
+    const NONE: Self = (usize::MAX, 0);
+
+    #[inline(always)]
+    fn new(hole: (usize, usize)) -> Self {
+        hole
+    }
+
+    #[inline(always)]
+    fn get(self) -> (usize, usize) {
+        self
+    }
+}
+
+/// [`Holes`] of a grammar that drops nothing: there is never a hole.
+#[derive(Default, Debug, Clone, Copy)]
+#[doc(hidden)]
+pub struct NoDrops;
+
+impl Holes for NoDrops {
+    const SKIPS: bool = false;
+    type Hole = ();
+
+    #[inline(always)]
+    fn get(&self) -> (usize, usize) {
+        (usize::MAX, 0)
+    }
+
+    #[inline(always)]
+    fn set(&mut self, hole: (usize, usize)) {
+        debug_assert!(hole.0 == usize::MAX, "a buffer without drops got a hole");
+    }
+
+    #[inline(always)]
+    fn newlines(&self) -> (usize, usize) {
+        (0, usize::MAX)
+    }
+
+    #[inline(always)]
+    fn set_newlines(&mut self, newlines: (usize, usize)) {
+        debug_assert!(newlines.0 == 0, "a buffer without drops got a hole");
+    }
+}
+
+/// [`Holes`] of a grammar with an `until(t; keep: n)`.
+#[derive(Debug, Clone, Copy)]
+#[doc(hidden)]
+pub struct Drops {
+    hole: (usize, usize),
+    newlines: (usize, usize),
+}
+
+impl Default for Drops {
+    fn default() -> Self {
+        Drops {
+            hole: (usize::MAX, 0),
+            newlines: (0, usize::MAX),
+        }
+    }
+}
+
+impl Holes for Drops {
+    const SKIPS: bool = true;
+    type Hole = (usize, usize);
+
+    #[inline(always)]
+    fn get(&self) -> (usize, usize) {
+        self.hole
+    }
+
+    #[inline(always)]
+    fn set(&mut self, hole: (usize, usize)) {
+        self.hole = hole;
+    }
+
+    #[inline(always)]
+    fn newlines(&self) -> (usize, usize) {
+        self.newlines
+    }
+
+    #[inline(always)]
+    fn set_newlines(&mut self, newlines: (usize, usize)) {
+        self.newlines = newlines;
+    }
+}
+
+/// Where [`Buf::skip_through`] stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum Skipped {
+    /// At the terminator, which is kept.
+    Found,
+    /// At the end of the input.
+    End,
+    /// At a byte that is not UTF-8, at that stream offset.
+    Invalid { at: usize, byte: u8 },
+}
+
+impl<H: Holes> Buf<H> {
     pub(crate) fn len(&self) -> usize {
         self.filled
     }
@@ -92,6 +241,9 @@ impl Buf {
     /// double what there was, so that the moves of a growing buffer stay
     /// within what it holds. What a read of `n` bytes may come to is
     /// allocated with the first of these, so that the room grows in place.
+    // Kept out of line, as it was while `Buf` was not generic: inlined, it
+    // keeps `read_from` out of the stream's read.
+    #[inline(never)]
     fn grow(&mut self, n: usize) {
         let want = room_for(n, self.filled, self.dropped + self.filled);
         if self.data.len() - self.filled < want {
@@ -149,15 +301,31 @@ impl Buf {
     }
 
     /// Drops the first `k` bytes, counting the lines in them if `lines`.
+    /// A hole they reach goes with them, and the lines it holds.
     pub(crate) fn drop_front(&mut self, k: usize, lines: bool) {
         let gone = &self.data[..k];
         if lines {
             self.lines += count_lines(gone);
         }
-        if let Some(i) = memchr::memrchr(b'\n', gone) {
-            self.line_start = self.dropped + i + 1;
+        let (h, d) = self.hole();
+        let (hole_lines, after_hole_line) = self.hole.newlines();
+        match memchr::memrchr(b'\n', gone) {
+            Some(i) if i >= h => self.line_start = self.dropped + i + 1 + d,
+            _ if k >= h && after_hole_line != usize::MAX => self.line_start = after_hole_line,
+            Some(i) => self.line_start = self.dropped + i + 1,
+            None => {}
         }
         self.dropped += k;
+        if k >= h {
+            if lines {
+                self.lines += hole_lines;
+            }
+            self.dropped += d;
+            self.hole.set((usize::MAX, 0));
+            self.hole.set_newlines((0, usize::MAX));
+        } else if h != usize::MAX {
+            self.hole.set((h - k, d));
+        }
         self.scanned = self.scanned.saturating_sub(k);
         self.newline = self.newline.and_then(|i| i.checked_sub(k));
         #[cfg(test)]
@@ -167,15 +335,133 @@ impl Buf {
     }
 
     /// The line the stream position `offset` is on, if the buffer still
-    /// holds it.
+    /// holds it. On a line with a hole, the column counts bytes, and the
+    /// line is shown cut.
     pub(crate) fn excerpt(&self, offset: usize) -> Option<crate::error::Excerpt> {
-        Lines {
+        let lines = Lines {
             bytes: self.bytes(),
             dropped: self.dropped,
             lines: self.lines,
             line_start: self.line_start,
+        };
+        let (h, d) = self.hole();
+        let at = offset.checked_sub(self.dropped)?;
+        if at < h {
+            return lines.excerpt(offset);
         }
-        .excerpt(offset)
+        // Past the hole: the bytes after it, with the lines before it and
+        // in it counted, and the line beginning in the hole or before it -
+        // shown from the hole on, as a line whose start is gone.
+        let before = &self.data[..h];
+        let (hole_lines, after_hole_line) = self.hole.newlines();
+        let line_start = if after_hole_line != usize::MAX {
+            after_hole_line
+        } else {
+            match memchr::memrchr(b'\n', before) {
+                Some(n) => self.dropped + n + 1,
+                None => self.line_start,
+            }
+        };
+        let after = Lines {
+            bytes: &self.data[h..self.filled],
+            dropped: self.dropped + h + d,
+            lines: self.lines + count_lines(before) + hole_lines,
+            line_start,
+        };
+        after.excerpt(offset.max(after.dropped))
+    }
+
+    /// The hole ([`Buf::skip_through`]): its index and length, or
+    /// `usize::MAX` and 0.
+    #[inline(always)]
+    pub(crate) fn hole(&self) -> (usize, usize) {
+        self.hole.get()
+    }
+
+    /// **Drops what arrives up to the terminator** of an `until(t; keep:
+    /// n)` (ADR 31): what lies from `from` on is dropped, and what is read
+    /// after it, until the first of `spec`'s bytes, which stays at `from` -
+    /// with a `\r` before it, for `line_ending`. Memory stays at what was
+    /// read plus a block, however far the terminator is. For text the bytes
+    /// dropped are checked as UTF-8, as they would have been read. What went
+    /// is the buffer's hole; there is none before.
+    pub(crate) fn skip_through(
+        &mut self,
+        reader: &mut impl Read,
+        from: usize,
+        spec: &super::stream::Skip,
+        block: usize,
+        text: bool,
+    ) -> std::io::Result<Skipped> {
+        debug_assert!(self.hole.get().0 == usize::MAX && from <= self.filled);
+        let mut gone = 0;
+        // The lines dropped: `\n` is not among the terminators of an
+        // `until(";"; keep: n)`, and the lines after it are counted on.
+        let mut newlines = (0, usize::MAX);
+        let out = loop {
+            let region = &self.data[from..self.filled];
+            let (mut cut, found) = match spec.find(region) {
+                Some(j) if spec.cr && j > 0 && region[j - 1] == b'\r' => (j - 1, true),
+                Some(j) => (j, true),
+                None if spec.cr && region.last() == Some(&b'\r') => (region.len() - 1, false),
+                None => (region.len(), false),
+            };
+            if text {
+                if let Err(e) = std::str::from_utf8(&region[..cut]) {
+                    // A character cut short is whole only at the end of
+                    // what has come; before a terminator it is not UTF-8.
+                    if e.error_len().is_some() || cut < region.len() {
+                        let v = e.valid_up_to();
+                        break Skipped::Invalid {
+                            at: self.dropped + from + gone + v,
+                            byte: region[v],
+                        };
+                    }
+                    cut = e.valid_up_to();
+                }
+            }
+            let dropped = &self.data[from..from + cut];
+            if let Some(j) = memchr::memrchr(b'\n', dropped) {
+                newlines.0 += count_lines(dropped);
+                newlines.1 = self.dropped + from + gone + j + 1;
+            }
+            self.data.copy_within(from + cut..self.filled, from);
+            self.filled -= cut;
+            gone += cut;
+            if found {
+                break Skipped::Found;
+            }
+            let got = loop {
+                match self.read_from(reader, block) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    r => break r,
+                }
+            };
+            match got {
+                Ok(0) if text && self.filled > from && self.data[from] != b'\r' => {
+                    break Skipped::Invalid {
+                        at: self.dropped + from + gone,
+                        byte: self.data[from],
+                    };
+                }
+                Ok(0) => break Skipped::End,
+                Ok(_) => {}
+                Err(e) => {
+                    if gone > 0 {
+                        self.hole.set((from, gone));
+                        self.hole.set_newlines(newlines);
+                    }
+                    return Err(e);
+                }
+            }
+        };
+        if gone > 0 {
+            self.hole.set((from, gone));
+            self.hole.set_newlines(newlines);
+        }
+        self.scanned = self.scanned.min(from);
+        self.newline = self.newline.filter(|&i| i < from);
+        Ok(out)
     }
 }
 
@@ -254,9 +540,32 @@ pub trait Buffer {
     fn extend_read(&mut self, got: usize, asked: usize);
     /// The line the stream position `offset` is on, if it is still kept.
     fn excerpt(&self, offset: usize) -> Option<crate::error::Excerpt>;
+    /// Whether [`Buffer::skip_through`] drops: a buffer whose kept items
+    /// may view what it holds does not.
+    const SKIPS: bool = false;
+    /// What a step's origin carries of the hole: `()` where [`Buffer::SKIPS`]
+    /// is false.
+    type Hole: Hole;
+    /// The bytes an `until(t; keep: n)` dropped ([`Buf::hole`]): from that
+    /// index, so many; `usize::MAX` and 0 where there are none.
+    #[inline(always)]
+    fn hole(&self) -> (usize, usize) {
+        (usize::MAX, 0)
+    }
+    /// [`Buf::skip_through`], where [`Buffer::SKIPS`].
+    fn skip_through(
+        &mut self,
+        _reader: &mut impl Read,
+        _from: usize,
+        _spec: &super::stream::Skip,
+        _block: usize,
+        _text: bool,
+    ) -> std::io::Result<Skipped> {
+        unreachable!("only a buffer that skips is asked to")
+    }
 }
 
-impl Buffer for Buf {
+impl<H: Holes> Buffer for Buf<H> {
     #[inline(always)]
     fn with(_: &Reading, _: crate::Positions) -> Self {
         // Whether lines are counted is asked where bytes go
@@ -328,6 +637,25 @@ impl Buffer for Buf {
     fn excerpt(&self, offset: usize) -> Option<crate::error::Excerpt> {
         Buf::excerpt(self, offset)
     }
+
+    const SKIPS: bool = H::SKIPS;
+    type Hole = H::Hole;
+
+    #[inline(always)]
+    fn hole(&self) -> (usize, usize) {
+        Buf::hole(self)
+    }
+
+    fn skip_through(
+        &mut self,
+        reader: &mut impl Read,
+        from: usize,
+        spec: &super::stream::Skip,
+        block: usize,
+        text: bool,
+    ) -> std::io::Result<Skipped> {
+        Buf::skip_through(self, reader, from, spec, block, text)
+    }
 }
 
 /// **[`Buf`] with a store for the text an action makes** (ADR 30): the
@@ -341,12 +669,12 @@ impl Buffer for Buf {
 /// live as long as the parse.
 #[derive(Default)]
 #[doc(hidden)]
-pub struct Shelved {
-    buf: Buf,
+pub struct Shelved<H: Holes = NoDrops> {
+    buf: Buf<H>,
     texts: super::pool::Texts,
 }
 
-impl Buffer for Shelved {
+impl<H: Holes> Buffer for Shelved<H> {
     fn with(reading: &Reading, positions: crate::Positions) -> Self {
         Shelved {
             buf: Buf::with(reading, positions),
@@ -429,6 +757,26 @@ impl Buffer for Shelved {
 
     fn excerpt(&self, offset: usize) -> Option<crate::error::Excerpt> {
         Buffer::excerpt(&self.buf, offset)
+    }
+
+    const SKIPS: bool = H::SKIPS;
+    type Hole = H::Hole;
+
+    #[inline(always)]
+    fn hole(&self) -> (usize, usize) {
+        Buf::hole(&self.buf)
+    }
+
+    fn skip_through(
+        &mut self,
+        reader: &mut impl Read,
+        from: usize,
+        spec: &super::stream::Skip,
+        block: usize,
+        text: bool,
+    ) -> std::io::Result<Skipped> {
+        self.texts.clear();
+        Buf::skip_through(&mut self.buf, reader, from, spec, block, text)
     }
 }
 
@@ -724,7 +1072,7 @@ where
     let lines = positions.counts_lines();
     let boundary = boundary.as_bytes();
     let block = reading.block.max(1);
-    let mut buf = Buf::default();
+    let mut buf = Buf::<NoDrops>::default();
     // Where what is not parsed yet begins in `buf`; before it, at most the
     // start of its line, kept for an error's excerpt.
     let mut start = 0usize;
@@ -875,7 +1223,7 @@ mod tests {
     /// where they were put.
     #[test]
     fn a_shelved_text_stays_while_more_is_put() {
-        let mut buf = Shelved::with(&Reading::new(8, 64), crate::Positions::Lines);
+        let mut buf = Shelved::<NoDrops>::with(&Reading::new(8, 64), crate::Positions::Lines);
         let input = b"abcdefgh";
         let mut data = Cursor::new(&input[..]);
         assert_eq!(buf.read_from(&mut data, 8, 0, 0, 0).unwrap(), 8);
@@ -895,7 +1243,7 @@ mod tests {
     /// An empty text is no text: it views nothing and keeps nothing.
     #[test]
     fn an_empty_text_keeps_nothing() {
-        let mut buf = Shelved::with(&Reading::new(8, 64), crate::Positions::Lines);
+        let mut buf = Shelved::<NoDrops>::with(&Reading::new(8, 64), crate::Positions::Lines);
         let mut shelf = buf.shelf(0);
         assert_eq!(shelf.shelve(String::new()).unwrap(), "");
         assert_eq!(shelf.shelve(String::from("x")).unwrap(), "x");
@@ -907,7 +1255,7 @@ mod tests {
     /// them or not, and the store takes more after.
     #[test]
     fn the_texts_go_at_the_next_read() {
-        let mut buf = Shelved::with(&Reading::new(4, 64), crate::Positions::Lines);
+        let mut buf = Shelved::<NoDrops>::with(&Reading::new(4, 64), crate::Positions::Lines);
         let input = b"abcdefghijkl";
         let mut data = Cursor::new(&input[..]);
         buf.read_from(&mut data, 4, 0, 0, 0).unwrap();

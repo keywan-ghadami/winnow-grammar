@@ -871,6 +871,20 @@ rule T = "bool"
 ### Special (`until`, `count`, `eof`, `fail`, `recover`)
 
 - **`until(terminator)`**: Consumes input until `terminator` is matched, and **returns the text it skipped** (`&'a str`). The terminator is not consumed. With no terminator in the rest of the input it consumes to the end rather than failing.
+- **`until(terminator; max: n)`**: as `until(terminator)`, but more than `n`
+  bytes before the terminator is **no match**, and the next alternative is
+  tried (ADR 31). `n` is a Rust expression, a `const` or a literal.
+- **`until(terminator; keep: n)`**: always matches and yields the field's
+  first `n` bytes (in text, never a split character); the rest up to the
+  terminator is consumed. In a stream the rest of a field longer than the
+  stream holds is dropped as it arrives, so a line of any length costs its
+  head. There no failure after a `keep:` may backtrack into the dropped
+  bytes: the `until` stands behind a cut `=>` in its sequence or right
+  before one, outside any `?`, `*`, `+` or alternative it could fail back
+  to, and not in `peek`, `not` or `recover`; a rule that ends in one is
+  called the same way where a failure after the call could go back to an
+  alternative. A failure nothing catches only ends the parse. Without it
+  the grammar does not compile. `keep: 0` is refused (ADR 31).
 - **`count(pattern)`**: Returns the number of times `pattern` matched (as `usize`).
 - **`eof`**: Succeeds only at the end of the input.
 - **`fail("message")`**: Explicitly fails with a custom error message.

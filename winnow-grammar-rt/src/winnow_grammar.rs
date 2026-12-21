@@ -220,6 +220,40 @@ pub struct ParseContext<S = ()> {
     /// generated code and the stream driver only.
     #[doc(hidden)]
     pub emitting: bool,
+    /// What a step of a grammar that may drop bytes (`until(t; keep: n)`,
+    /// ADR 31) needs: set by the stream driver of such a grammar only, so
+    /// that every other context stays as small as it was - it is moved per
+    /// parse.
+    #[doc(hidden)]
+    pub drops: Option<Box<StepDrops>>,
+}
+
+/// What a step of a grammar that may drop bytes needs (ADR 31):
+/// [`ParseContext::drops`].
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct StepDrops {
+    /// Whether an `until(t; keep: n)` may ask the stream to drop the rest of
+    /// a long field unread: set by the stream driver for a step over a
+    /// buffer that can drop, in a window that is not the last.
+    pub can_skip: bool,
+    /// What that `until` asked for: drop up to the next of these bytes.
+    /// Taken by the stream driver when the step ends.
+    pub skip: Option<&'static rt::stream::Skip>,
+    /// A drop inside the input of this step: the bytes from `hole.0` on
+    /// (counted from the step's start) lie `hole.1` bytes further on in the
+    /// whole input. `(usize::MAX, 0)` without one.
+    pub hole: (usize, usize),
+}
+
+impl Default for StepDrops {
+    fn default() -> Self {
+        Self {
+            can_skip: false,
+            skip: None,
+            hole: (usize::MAX, 0),
+        }
+    }
 }
 
 impl<S: Default> Default for ParseContext<S> {
@@ -245,11 +279,25 @@ impl<S: Default> Default for ParseContext<S> {
             origin: 0,
             reach: usize::MAX,
             emitting: false,
+            drops: None,
         }
     }
 }
 
 impl<S> ParseContext<S> {
+    /// Where position `x` of this step's input lies in the whole input:
+    /// moved by `origin`, and past a drop by its length (ADR 31).
+    #[doc(hidden)]
+    #[inline]
+    pub fn pos(&self, x: usize) -> usize {
+        self.origin
+            + x
+            + match &self.drops {
+                Some(d) if x >= d.hole.0 => d.hole.1,
+                _ => 0,
+            }
+    }
+
     /// A context around a user state, with a fresh interner and the default
     /// diagnostics settings.
     ///
@@ -278,6 +326,7 @@ impl<S> ParseContext<S> {
             origin: 0,
             reach: usize::MAX,
             emitting: false,
+            drops: None,
         }
     }
 

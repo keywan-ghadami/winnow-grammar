@@ -39,8 +39,7 @@ impl Codegen<'_> {
         let input_ty = self.input_ty();
         let vis = &rule.vis;
         let (kind, view) = (self.stream_kind(), self.stream_view());
-        let k = self.edge_k;
-        let reach = self.reach;
+        let (k, reach, plain_buf) = (self.edge_k, self.reach, self.plain_buffer());
         let reader_fn = format_ident!("parse_{}_reader", rule.name, span = span);
         let ret = &rule.return_type;
         let params: Vec<TokenStream> = rule
@@ -136,7 +135,7 @@ impl Codegen<'_> {
                 reading: ::winnow_grammar::rt::Reading,
                 #(#params),*
             ) -> ::core::result::Result<#ret, ::winnow_grammar::ParseError> {
-                let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, _, __WgS, #reach>::new(
+                let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, _, __WgS, #reach #plain_buf>::new(
                     reader, context, reading, #k,
                 );
                 let __value = #body;
@@ -170,6 +169,7 @@ impl Codegen<'_> {
         let vis = &rule.vis;
         let ret = &rule.return_type;
         let (k, reach) = (self.edge_k, self.reach);
+        let plain_buf = self.plain_buffer();
         let async_fn = format_ident!("parse_{}_reader_async", rule.name, span = span);
         let reader_doc = format!(
             " [`parse_{}_reader`], reading from `source` in a task: only its reads are\n              awaited, the steps between two of them parse what has arrived. The answer\n              and the errors are those of the blocking reader.",
@@ -234,7 +234,7 @@ impl Codegen<'_> {
                 reading: ::winnow_grammar::rt::Reading,
                 #(#params),*
             ) -> ::core::result::Result<#ret, ::winnow_grammar::ParseError> {
-                let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, ::winnow_grammar::rt::stream::Deferred, __WgS, #reach>::new(
+                let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, ::winnow_grammar::rt::stream::Deferred, __WgS, #reach #plain_buf>::new(
                     ::core::default::Default::default(), context, reading, #k,
                 );
                 let __value = #body;
@@ -496,13 +496,36 @@ impl Codegen<'_> {
     fn each_buffer(&self, path: &StreamPath) -> (TokenStream, TokenStream) {
         let shelving = self.shelves(&path.levels[0].rule);
         self.shelf_body.set(shelving);
+        let holes = self.holes();
         if shelving {
             (
-                quote! { , false, ::winnow_grammar::rt::Shelved },
+                quote! { , false, ::winnow_grammar::rt::Shelved #holes },
                 quote! { , ::winnow_grammar::rt::Shelved },
             )
         } else {
-            (quote! {}, quote! {})
+            (self.plain_buffer(), quote! {})
+        }
+    }
+
+    /// The buffer type of a reader entry that does not shelve, as the last
+    /// type arguments of its `Stream`: the default one, unless the grammar
+    /// may drop (`until(t; keep: n)`, ADR 31) - only then does the buffer
+    /// keep a hole, and only then do its steps pay for it.
+    fn plain_buffer(&self) -> TokenStream {
+        if self.streams.drops {
+            quote! { , false, ::winnow_grammar::rt::Buf<::winnow_grammar::rt::Drops> }
+        } else {
+            quote! {}
+        }
+    }
+
+    /// The type argument of a buffer that may keep a hole, where the
+    /// grammar may drop.
+    fn holes(&self) -> TokenStream {
+        if self.streams.drops {
+            quote! { <::winnow_grammar::rt::Drops> }
+        } else {
+            quote! {}
         }
     }
 

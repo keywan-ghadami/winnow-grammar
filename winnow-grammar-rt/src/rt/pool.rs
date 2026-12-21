@@ -911,6 +911,8 @@ impl Pool {
 }
 
 impl Buffer for Pool {
+    type Hole = ();
+
     fn with(reading: &Reading, positions: crate::Positions) -> Self {
         let buffers = reading.buffers.max(1);
         let home = Arc::new(Home::new(buffers));

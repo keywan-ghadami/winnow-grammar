@@ -926,6 +926,8 @@ pub enum Pattern {
     Until {
         binding: Option<Ident>,
         pattern: Box<Pattern>,
+        /// `until(t; max: n)` or `until(t; keep: n)` (ADR 31).
+        limit: Option<UntilLimit>,
         kw_token: kw::until,
     },
     Count {
@@ -1288,6 +1290,20 @@ impl Parse for Pattern {
     }
 }
 
+/// `until(p)` or `until(p; max: n)` back as tokens.
+fn until_to_tokens(pattern: &Pattern, limit: Option<&UntilLimit>, tokens: &mut TokenStream) {
+    kw::until::default().to_tokens(tokens);
+    token::Paren::default().surround(tokens, |t| {
+        pattern.to_tokens(t);
+        if let Some(l) = limit {
+            token::Semi::default().to_tokens(t);
+            l.name.to_tokens(t);
+            token::Colon::default().to_tokens(t);
+            l.value.to_tokens(t);
+        }
+    });
+}
+
 impl ToTokens for Pattern {
     fn to_tokens(&self, tokens: &mut TokenStream) {
         match self {
@@ -1343,10 +1359,13 @@ impl ToTokens for Pattern {
                 keyword_call(&kw::not::default(), p, tokens);
             }
             Pattern::Until {
-                binding, pattern, ..
+                binding,
+                pattern,
+                limit,
+                ..
             } => {
                 binding_to_tokens(binding.as_ref(), tokens);
-                keyword_call(&kw::until::default(), pattern, tokens);
+                until_to_tokens(pattern, limit.as_ref(), tokens);
             }
             Pattern::Count {
                 binding, pattern, ..
@@ -1853,11 +1872,65 @@ fn parse_until(input: ParseStream, binding: Option<Ident>) -> Result<Pattern> {
             token,
         }
     };
+    let limit = if content.peek(Token![;]) {
+        let _: Token![;] = content.parse()?;
+        let name: Ident = content.parse()?;
+        let kind = match name.to_string().as_str() {
+            "max" => UntilKind::Max,
+            "keep" => UntilKind::Keep,
+            _ => {
+                return Err(syn::Error::new(
+                    name.span(),
+                    "`until` takes one option, `max: n` or `keep: n`",
+                ))
+            }
+        };
+        let _: Token![:] = content.parse()?;
+        let value: syn::Expr = content.parse()?;
+        if !content.is_empty() {
+            return Err(content.error("`until` takes one option, `max: n` or `keep: n`"));
+        }
+        if let syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Int(n),
+            ..
+        }) = &value
+        {
+            if kind == UntilKind::Keep && n.base10_digits() == "0" {
+                return Err(syn::Error::new(
+                    n.span(),
+                    "`keep: 0` keeps nothing: drop a field with `until(t; keep: 1)` and ignore its head (ADR 31)",
+                ));
+            }
+        }
+        Some(UntilLimit { kind, name, value })
+    } else {
+        None
+    };
     Ok(Pattern::Until {
         binding,
         pattern: Box::new(pattern),
+        limit,
         kw_token,
     })
+}
+
+/// Which option an `until` has (ADR 31).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UntilKind {
+    /// `max: n`: more than `n` bytes before the terminator is no match.
+    Max,
+    /// `keep: n`: yields the first `n` bytes of what it skipped.
+    Keep,
+}
+
+/// `; max: n` or `; keep: n` in an `until`.
+#[derive(Debug, Clone)]
+pub struct UntilLimit {
+    pub kind: UntilKind,
+    /// The option's name as written, for its span.
+    pub name: Ident,
+    /// `n`: an expression of type `usize`, evaluated where the `until` runs.
+    pub value: syn::Expr,
 }
 
 /// `fold(p, init, step, …)` and `par_fold(p, init, step, merge)`.
@@ -2140,6 +2213,7 @@ fn parse_group_content(input: ParseStream) -> Result<Vec<GroupAlternative>> {
             && !input.peek(Token![|])
             && !input.peek(Token![#])
             && !input.peek(Token![->])
+            && !input.peek(Token![;])
         {
             let p: Pattern = input.parse()?;
             scope::bind(&p);

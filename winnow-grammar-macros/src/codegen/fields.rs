@@ -45,6 +45,7 @@ impl Codegen<'_> {
             ModelPattern::Until {
                 binding: None,
                 pattern,
+                limit: None,
                 ..
             } => self.stops_of(pattern),
             ModelPattern::RuleCall {
@@ -83,6 +84,7 @@ impl Codegen<'_> {
                     ModelPattern::Until {
                         binding: None,
                         pattern,
+                        limit: None,
                         ..
                     },
                 ] = variant.pattern.as_slice()

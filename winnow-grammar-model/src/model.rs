@@ -137,6 +137,8 @@ pub enum ModelPattern {
     Until {
         binding: Option<Ident>,
         pattern: Box<ModelPattern>,
+        /// `; max: n` or `; keep: n` (ADR 31).
+        limit: Option<parser::UntilLimit>,
         span: proc_macro2::Span,
     },
     Count {
@@ -462,10 +464,12 @@ impl ModelPattern {
             parser::Pattern::Until {
                 binding,
                 pattern,
+                limit,
                 kw_token,
             } => ModelPattern::Until {
                 binding,
                 pattern: Box::new((*pattern).into()),
+                limit,
                 span: kw_token.span(), // Custom Keyword has .span()
             },
             parser::Pattern::Fold {

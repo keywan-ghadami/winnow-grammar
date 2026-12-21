@@ -382,13 +382,21 @@ impl Codegen<'_> {
         self.streaming.get() || self.dual
     }
 
-    /// `+ input.state.origin` where spans are moved to the whole input's
-    /// positions - in a stream's steps.
-    pub fn origin(&self) -> TokenStream {
-        if !self.moves_spans() {
-            return TokenStream::new();
-        }
+    /// Where the parser stands now, as a position: in the whole input where
+    /// spans are moved (a stream's steps, past a drop too, ADR 31), else in
+    /// the input itself.
+    pub fn here(&self) -> TokenStream {
         let input = &self.input_ident;
-        quote_spanned! {Span::mixed_site()=> + ::winnow_grammar::Ctx::cx(&#input.state).origin }
+        let at = quote_spanned! {Span::mixed_site()=>
+            ::winnow::combinator::empty.with_span().parse_next(#input).map(|(_, s)| s.start)?
+        };
+        if !self.moves_spans() {
+            return at;
+        }
+        if !self.streams.drops {
+            return quote_spanned! {Span::mixed_site()=> #at + ::winnow_grammar::Ctx::cx(&#input.state).origin };
+        }
+        // The parse borrows the input mutably: take its position first.
+        quote_spanned! {Span::mixed_site()=> { let at = #at; ::winnow_grammar::Ctx::cx(&#input.state).pos(at) } }
     }
 }

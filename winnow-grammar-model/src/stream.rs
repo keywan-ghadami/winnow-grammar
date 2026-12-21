@@ -27,6 +27,10 @@ pub const ATTR: &str = "stream";
 pub struct Streams {
     /// Stream rules by name.
     pub paths: HashMap<String, StreamPath>,
+    /// Whether the grammar has an `until(t; keep: n)`, so a stream may drop
+    /// bytes and positions past a drop move (ADR 31). Without one, a span
+    /// is only moved by the step's origin.
+    pub drops: bool,
 }
 
 /// The rules from a stream rule down to the one that holds the fold.
@@ -168,7 +172,339 @@ pub fn check(grammar: &GrammarDefinition, frames: &crate::frame::Frames) -> syn:
             },
         );
     }
+    if !streams.paths.is_empty() {
+        streams.drops = keeps_are_cut(grammar)?;
+    }
     Ok(streams)
+}
+
+/// In a grammar with a stream rule, no failure may backtrack to before an
+/// `until(t; keep: n)` once it has run and parse on from there (ADR 31): the
+/// stream may drop the rest of the field as it reads it, and a parse that
+/// went back would read the field without those bytes - another alternative
+/// would yield a wrong value where the parse in memory yields the whole
+/// field. Whether a field is long enough to be dropped depends on the input;
+/// the check does not, so the grammar is refused where any input could go
+/// back.
+///
+/// A failure is a cut error or a backtrack. A cut error is caught by
+/// nothing (not by `recover` either); it ends the parse. A backtrack goes
+/// out through sequences, groups of one alternative and rules of one
+/// variant - out of a rule to its calls - until a combinator catches it and
+/// parses on from where it began: an alternative with one after it, `?`,
+/// `*`, `+`, a `fold`'s item, `peek`, `not`, `recover`'s body. One that
+/// began before the `until` reads the field again. Only a repetition whose
+/// item the `until` ends is fine: a failure in a later item goes back to
+/// that item's start. A backtrack that nothing catches ends the parse.
+///
+/// So the failures after an `until(t; keep: n)` are: those in the rest of
+/// its sequence, which a cut `=>` before it or right after it makes cut
+/// errors, and those after its sequence's end, which go where a failure
+/// after the enclosing pattern goes - out to every call of its rule.
+///
+/// Returns whether the grammar has an `until(t; keep: n)`.
+fn keeps_are_cut(grammar: &GrammarDefinition) -> syn::Result<bool> {
+    let mut walk = KeepWalk::default();
+    for rule in &grammar.rules {
+        walk.rule = rule.name.to_string();
+        let n = rule.variants.len();
+        for (i, v) in rule.variants.iter().enumerate() {
+            // A variant with one after it is an alternative that catches.
+            let fail = if i + 1 < n {
+                Goes::BACK
+            } else {
+                Goes::RULE_FAIL
+            };
+            walk.seq(&v.pattern, Goes::RULE_AFTER, fail, true);
+        }
+    }
+    let defined: HashSet<String> = grammar.rules.iter().map(|r| r.name.to_string()).collect();
+    // Which rules a failure after a call of them goes back into
+    // (`after`), and which ones a failure of them does (`fail`), with the
+    // call where that begins: the least sets closed over the calls.
+    let mut after: HashMap<String, Span> = HashMap::new();
+    let mut fail: HashMap<String, Span> = HashMap::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for c in walk.calls.iter().filter(|c| defined.contains(&c.callee)) {
+            if !after.contains_key(&c.callee) {
+                if let Some(root) = c.after.back(&c.caller, c.span, &after, &fail) {
+                    after.insert(c.callee.clone(), root);
+                    changed = true;
+                }
+            }
+            if !fail.contains_key(&c.callee) {
+                if let Some(root) = c.fail.back(&c.caller, c.span, &after, &fail) {
+                    fail.insert(c.callee.clone(), root);
+                    changed = true;
+                }
+            }
+        }
+    }
+    let mut errors: Option<syn::Error> = None;
+    for k in &walk.keeps {
+        let e = if k.after.has(Goes::BACK) {
+            syn::Error::new(k.span, KEEP_NOT_CUT)
+        } else if let Some(call) = k.after.back(&k.rule, k.span, &after, &fail) {
+            let mut e = syn::Error::new(
+                call,
+                format!(
+                    "a failure after this call can backtrack into rule `{}`, whose \
+                     `until(t; keep: n)` the stream may have dropped bytes of, and parse on: put \
+                     a cut `=>` before the call in its alternative or right after it, outside \
+                     any `?`, `*`, `+` or alternative it could fail back to (ADR 31)",
+                    k.rule
+                ),
+            );
+            e.combine(syn::Error::new(
+                k.span,
+                format!(
+                    "this `until(t; keep: n)` is the end of rule `{}`, and a cut in a rule does \
+                     not reach past the rule's end",
+                    k.rule
+                ),
+            ));
+            e
+        } else {
+            continue;
+        };
+        match &mut errors {
+            Some(all) => all.combine(e),
+            None => errors = Some(e),
+        }
+    }
+    match errors {
+        Some(e) => Err(e),
+        None => Ok(!walk.keeps.is_empty()),
+    }
+}
+
+const KEEP_NOT_CUT: &str = "in a grammar with a `#[stream]` rule, `until(t; keep: n)` needs a cut \
+     `=>` before it in its sequence or right after it, outside any `?`, `*`, `+` or alternative \
+     it could fail back to, and not in `peek`, `not` or `recover`: the stream drops the rest of \
+     a long field as it reads it, and a parse that backtracked to before the `until` would read \
+     the field without those bytes (ADR 31)";
+
+/// Where a backtrack goes ([`keeps_are_cut`]): a set of these, none for a
+/// backtrack that ends the parse or a cut error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Goes(u8);
+
+impl Goes {
+    const NOWHERE: Goes = Goes(0);
+    /// To a combinator that began before the pattern and parses on.
+    const BACK: Goes = Goes(1);
+    /// Where a failure after the end of the rule goes, at each of its
+    /// calls.
+    const RULE_AFTER: Goes = Goes(2);
+    /// Where a failure of the rule goes, at each of its calls.
+    const RULE_FAIL: Goes = Goes(4);
+
+    fn or(self, other: Goes) -> Goes {
+        Goes(self.0 | other.0)
+    }
+
+    fn has(self, g: Goes) -> bool {
+        self.0 & g.0 != 0
+    }
+
+    /// Whether a backtrack that goes here, in `rule`, goes back over the
+    /// pattern: the call where that begins - `here`, or one of `rule`'s.
+    fn back(
+        self,
+        rule: &str,
+        here: Span,
+        after: &HashMap<String, Span>,
+        fail: &HashMap<String, Span>,
+    ) -> Option<Span> {
+        if self.has(Goes::BACK) {
+            return Some(here);
+        }
+        if self.has(Goes::RULE_AFTER) {
+            if let Some(s) = after.get(rule) {
+                return Some(*s);
+            }
+        }
+        if self.has(Goes::RULE_FAIL) {
+            if let Some(s) = fail.get(rule) {
+                return Some(*s);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Default)]
+struct KeepWalk {
+    /// The rule walked.
+    rule: String,
+    keeps: Vec<Keep>,
+    calls: Vec<Call>,
+}
+
+/// An `until(t; keep: n)`, and where a failure after it goes.
+struct Keep {
+    rule: String,
+    after: Goes,
+    span: Span,
+}
+
+/// A call of a rule: where a failure after it goes, and one of it.
+struct Call {
+    caller: String,
+    callee: String,
+    after: Goes,
+    fail: Goes,
+    span: Span,
+}
+
+impl KeepWalk {
+    /// A sequence: `after` is where a failure after its end goes, `fail`
+    /// where a backtrack in it goes. `variant` marks a rule's alternative,
+    /// whose first call of the rule itself is its left recursion, a loop.
+    fn seq(&mut self, seq: &[ModelPattern], after: Goes, fail: Goes, variant: bool) {
+        let mut covered = false;
+        for (i, p) in seq.iter().enumerate() {
+            if let ModelPattern::Cut(_) = p {
+                covered = true;
+                continue;
+            }
+            // Behind a cut, a backtrack of this pattern, and of what follows
+            // it in the sequence, is a cut error; so is what follows a cut
+            // right after it.
+            let own = if covered { Goes::NOWHERE } else { fail };
+            let rest = if covered
+                || i + 1 == seq.len()
+                || matches!(seq.get(i + 1), Some(ModelPattern::Cut(_)))
+            {
+                Goes::NOWHERE
+            } else {
+                fail
+            };
+            if variant && i == 0 {
+                if let ModelPattern::RuleCall { rule_path, .. } = p {
+                    if rule_path.is_ident(&self.rule) {
+                        continue;
+                    }
+                }
+            }
+            self.one(p, after.or(rest), own);
+        }
+    }
+
+    /// A pattern: `after` is where a failure after it goes, `fail` where a
+    /// backtrack of it goes.
+    fn one(&mut self, p: &ModelPattern, after: Goes, fail: Goes) {
+        const BACK: Goes = Goes::BACK;
+        match p {
+            ModelPattern::Until { pattern, limit, .. } => {
+                if let Some(l) = limit {
+                    if l.kind == crate::parser::UntilKind::Keep {
+                        self.keeps.push(Keep {
+                            rule: self.rule.clone(),
+                            after,
+                            span: l.name.span(),
+                        });
+                    }
+                }
+                // The terminator is tried at each position.
+                self.one(pattern, BACK, BACK);
+            }
+            ModelPattern::Group { alts, .. } => {
+                // An alternative with one after it catches; the last one's
+                // backtrack is the group's.
+                let n = alts.len();
+                for (i, (alt, _, _)) in alts.iter().enumerate() {
+                    let fail = if i + 1 < n { BACK } else { fail };
+                    self.seq(alt, after, fail, false);
+                }
+            }
+            ModelPattern::Bracketed(v, _)
+            | ModelPattern::Braced(v, _)
+            | ModelPattern::Parenthesized(v, _) => self.seq(v, after, fail, false),
+            ModelPattern::SpanBinding(q, _, _)
+            | ModelPattern::LexicalScope(q, _)
+            | ModelPattern::SpacedScope(q, _) => self.one(q, after, fail),
+            // An item that fails goes back to its own start, after the items
+            // before it, and the repetition parses on.
+            ModelPattern::Optional(q, _)
+            | ModelPattern::Repeat(q, _)
+            | ModelPattern::Plus(q, _)
+            | ModelPattern::Count { pattern: q, .. } => self.one(q, after, BACK),
+            // Too few items fail the whole repetition, from its start.
+            ModelPattern::Bounded {
+                pattern: q,
+                min,
+                dynamic,
+                ..
+            } => {
+                let after = if *min > 1 || dynamic.is_some() {
+                    after.or(fail)
+                } else {
+                    after
+                };
+                self.one(q, after, BACK);
+            }
+            ModelPattern::Fold {
+                pattern,
+                sep,
+                min,
+                computed,
+                ..
+            } => {
+                let item = if *min > 1 || computed.is_some() {
+                    after.or(fail)
+                } else {
+                    after
+                };
+                self.one(pattern, item, BACK);
+                // A separator whose next item fails is gone back over.
+                if let Some(s) = sep {
+                    self.one(s, BACK, BACK);
+                }
+            }
+            // A lookahead goes back when it matches, too.
+            ModelPattern::Peek(q, _, _) | ModelPattern::Not(q, _) => self.one(q, BACK, BACK),
+            ModelPattern::Recover { body, sync, .. } => {
+                self.one(body, after, BACK);
+                // The sync is looked for at each position.
+                self.one(sync, BACK, BACK);
+            }
+            ModelPattern::RuleCall {
+                rule_path, args, ..
+            } => {
+                // `text(p)` and `bytes(p)` are `p`, its value the input it
+                // matched; what a rule does with a pattern it is passed is
+                // not known here.
+                let through =
+                    (rule_path.is_ident("text") || rule_path.is_ident("bytes")) && args.len() == 1;
+                for a in args {
+                    if let Some(q) = a.pattern() {
+                        if through {
+                            self.one(q, after, fail);
+                        } else {
+                            self.one(q, BACK, BACK);
+                        }
+                    }
+                }
+                if let Some(name) = rule_path.get_ident() {
+                    use syn::spanned::Spanned;
+                    self.calls.push(Call {
+                        caller: self.rule.clone(),
+                        callee: name.to_string(),
+                        after,
+                        fail,
+                        span: rule_path.span(),
+                    });
+                }
+            }
+            ModelPattern::Cut(_)
+            | ModelPattern::Lit { .. }
+            | ModelPattern::Fail { .. }
+            | ModelPattern::Guard { .. } => {}
+        }
+    }
 }
 
 fn err(span: Span, stream: &str, what: String) -> syn::Error {

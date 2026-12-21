@@ -1,0 +1,35 @@
+error: in a grammar with a `#[stream]` rule, `until(t; keep: n)` needs a cut `=>` before it in its sequence or right after it, outside any `?`, `*`, `+` or alternative it could fail back to, and not in `peek`, `not` or `recover`: the stream drops the rest of a long field as it reads it, and a parse that backtracked to before the `until` would read the field without those bytes (ADR 31)
+  --> tests/ui/until_keep.rs:12:33
+   |
+12 |             h:bytes(until("\n"; keep: 2)) "\n" "!" -> { h }
+   |                                 ^^^^
+
+error: a failure after this call can backtrack into rule `HEAD`, whose `until(t; keep: n)` the stream may have dropped bytes of, and parse on: put a cut `=>` before the call in its alternative or right after it, outside any `?`, `*`, `+` or alternative it could fail back to (ADR 31)
+  --> tests/ui/until_keep.rs:24:22
+   |
+24 |         LINE -> () = HEAD "!" "\n" -> { () } | until("\n") "\n" -> { () }
+   |                      ^^^^
+
+error: this `until(t; keep: n)` is the end of rule `HEAD`, and a cut in a rule does not reach past the rule's end
+  --> tests/ui/until_keep.rs:25:41
+   |
+25 |         HEAD -> () = "#" => until("\n"; keep: 4) -> { () }
+   |                                         ^^^^
+
+error: in a grammar with a `#[stream]` rule, `until(t; keep: n)` needs a cut `=>` before it in its sequence or right after it, outside any `?`, `*`, `+` or alternative it could fail back to, and not in `peek`, `not` or `recover`: the stream drops the rest of a long field as it reads it, and a parse that backtracked to before the `until` would read the field without those bytes (ADR 31)
+  --> tests/ui/until_keep.rs:35:42
+   |
+35 |         LINE -> () = "#" => (until("\n"; keep: 4) "!")? until("\n") "\n" -> { () }
+   |                                          ^^^^
+
+error: in a grammar with a `#[stream]` rule, `until(t; keep: n)` needs a cut `=>` before it in its sequence or right after it, outside any `?`, `*`, `+` or alternative it could fail back to, and not in `peek`, `not` or `recover`: the stream drops the rest of a long field as it reads it, and a parse that backtracked to before the `until` would read the field without those bytes (ADR 31)
+  --> tests/ui/until_keep.rs:44:46
+   |
+44 |         LINE -> () = "#" => peek(until("\n"; keep: 4)) until("\n") "\n" -> { () }
+   |                                              ^^^^
+
+error: `keep: 0` keeps nothing: drop a field with `until(t; keep: 1)` and ignore its head (ADR 31)
+  --> tests/ui/until_keep.rs:51:52
+   |
+51 |         pub A -> &'a str = h:text(until(";"; keep: 0)) ";" -> { h }
+   |                                                    ^

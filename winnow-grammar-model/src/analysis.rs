@@ -1,6 +1,6 @@
 use crate::model::{Argument, GrammarDefinition, ModelPattern, Rule, RuleVariant};
 use proc_macro2::{Ident, TokenStream};
-use quote::{format_ident, quote};
+use quote::{format_ident, quote, ToTokens};
 use std::collections::{HashMap, HashSet, VecDeque};
 use syn::visit::{self, Visit};
 use syn::{parse_quote, Lit, Result};
@@ -1213,6 +1213,35 @@ fn arguments_structure_eq(args1: &[Argument], args2: &[Argument]) -> bool {
         })
 }
 
+/// Whether two `until`s are the same: terminator, and option by kind and
+/// value (ADR 31).
+fn same_until(p1: &ModelPattern, p2: &ModelPattern) -> bool {
+    let (
+        ModelPattern::Until {
+            pattern: t1,
+            limit: l1,
+            ..
+        },
+        ModelPattern::Until {
+            pattern: t2,
+            limit: l2,
+            ..
+        },
+    ) = (p1, p2)
+    else {
+        return false;
+    };
+    let same_limit = match (l1, l2) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.kind == b.kind
+                && a.value.to_token_stream().to_string() == b.value.to_token_stream().to_string()
+        }
+        _ => false,
+    };
+    same_limit && pattern_structure_eq(t1, t2)
+}
+
 fn pattern_structure_eq(p1: &ModelPattern, p2: &ModelPattern) -> bool {
     let p1 = peel(p1);
     let p2 = peel(p2);
@@ -1297,9 +1326,7 @@ fn pattern_structure_eq(p1: &ModelPattern, p2: &ModelPattern) -> bool {
                 body: b2, sync: s2, ..
             },
         ) => pattern_structure_eq(b1, b2) && pattern_structure_eq(s1, s2),
-        (ModelPattern::Until { pattern: p1, .. }, ModelPattern::Until { pattern: p2, .. }) => {
-            pattern_structure_eq(p1, p2)
-        }
+        (ModelPattern::Until { .. }, ModelPattern::Until { .. }) => same_until(p1, p2),
         (ModelPattern::LexicalScope(p1, _), ModelPattern::LexicalScope(p2, _)) => {
             pattern_structure_eq(p1, p2)
         }
