@@ -21,7 +21,8 @@ and long inputs), `src/rt/find.rs` (§12b: the static searcher against
 `memchr2`/`memchr3`; §12c: `fields` against one search per field),
 `tests/field_run_test.rs` (§12c: each fused run against the same run with
 the fusion broken, in memory and in a stream fed a byte at a time and split
-in two at every byte). Where the tests and this ADR disagree,
+in two at every byte), `codegen/fields.rs` in the macros crate (§12c: which
+runs are fused). Where the tests and this ADR disagree,
 this ADR wins.
 **Measured on:** Nikaia's `examples/1brc.nika`, the workload that raised
 Part II ([Nikaia#392](https://github.com/Nikaia-Language/Nikaia/issues/392));
@@ -658,9 +659,14 @@ mispredictions 1.58 → 1.58.
 `until(S) l` - `S` the two or three single bytes of §12b, `l` a literal of one
 byte that is in `S`, the until's value unused - is one call of `rt::fields`
 (`rt::bytes::fields` over bytes). The until may be written inline or be a
-call of a rule whose one alternative is that until, with an empty action and
-no label, parameters or span. Each unit of the run must be the same: the
-fusion compares the steps it would generate. `rt::fields` asks the static
+call of a plain rule whose one alternative is that until, with an empty
+action and no label, parameters, span or attribute; a `frame_end` in such a
+rule is resolved as the rule's own code resolves it. The units of a run
+need not be written alike: they must stop at the same bytes (`line_ending`
+counts as `\n`) and end in the same separator. That is what makes them
+interchangeable to the scan - a field it consumed ends at the separator and
+holds none of the stops, however it was written, and a `\r` before the
+separator is no line ending. `rt::fields` asks the static
 searcher for `FindBytes::fields`, which counts the separators `l` up to `n`
 and stops at any other byte of `S`, or at the end, and answers how many fields
 it consumed. On x86-64 it takes the hits of 16 bytes at a time from one SSE2
@@ -668,7 +674,8 @@ compare and walks their bits, handing a chunk without a hit to the searcher;
 elsewhere it searches once per field.
 
 When the scan holds fewer than `n` fields, the rest of the run - from the
-start of the field it stopped in - is parsed as written. The fused run
+start of the field it stopped in - is parsed as written: in a loop where the
+units are written alike, unit by unit where they are not. The fused run
 therefore fails where and how the unfused one does, with the same error,
 since past the scan it *is* the unfused run. A run inside a fixed-shape
 sequence (§8) is fused before the indexed match takes the rest; a sequence

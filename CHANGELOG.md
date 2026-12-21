@@ -7,8 +7,11 @@
 
 - **A run of fields in a lexical rule is one scan (Nikaia #4532, ADR 24
   §12c).** `F "\t" F "\t" F "\t"`, with `F` an unbound `until` of two or
-  three single bytes (or a rule that is only that), was a search, a literal
-  and, in a stream, two edges per field. It is now one `rt::fields` /
+  three single bytes (or a plain rule that is only that), was a search, a
+  literal and, in a stream, two edges per field. The fields of a run may be
+  written differently - inline, through different rules, `line_ending` for
+  `\n` - as long as they stop at the same bytes and end in the same
+  separator. It is now one `rt::fields` /
   `rt::bytes::fields` call with the scan's static searcher
   (`FindBytes::fields`: 16 bytes a compare on x86-64, one search per field
   elsewhere) and one edge; a run the scan does not finish is parsed on as

@@ -483,7 +483,7 @@ impl<'a> Codegen<'a> {
         while i < patterns.len() {
             // A run of fields is one scan (Nikaia #4532); only in a lexical
             // sequence, so there is no skip inside it.
-            if let Some(n) = self.field_run(patterns, i, in_cut, is_lexical) {
+            if let Some(n) = self.field_run(patterns, i, is_lexical) {
                 steps.push(self.field_run_steps(patterns, i, n, in_cut));
                 i += 2 * n;
                 continue;
@@ -2260,7 +2260,7 @@ impl<'a> Codegen<'a> {
             // the run's elements.
             if discard
                 && !bound
-                && let Some(n) = self.field_run(seq, i, in_cut, is_lexical)
+                && let Some(n) = self.field_run(seq, i, is_lexical)
             {
                 let input = &self.input_ident;
                 let steps = self.field_run_steps(seq, i, n, in_cut);

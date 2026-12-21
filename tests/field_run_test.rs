@@ -8,6 +8,9 @@
 //! at, and on long random records, and must agree on the value, on how much
 //! was consumed, and on the rendered error.
 //!
+//! A run may mix fields written differently - an inline `until`, rules -
+//! as long as they stop at the same bytes and end in the same separator.
+//!
 //! The streams (ADR 27 §3) are run as well, fed a byte at a time and in two
 //! pieces split at every byte: the run is one edge there, and what a reader
 //! gives back must be what the parse in memory gives.
@@ -82,6 +85,13 @@ macro_rules! fields_grammar {
                 pub REP_REF -> usize =
                     (G ";" "" G ";" "")* r:until("\n" | eof) -> { r.len() }
 
+                // Fields written differently that stop at the same bytes:
+                // one run, the fields it did not find parsed one by one.
+                pub MIXED -> usize =
+                    F "\t" until("\n" | "\t") "\t" H "\t" E "\t" r:until("\n" | eof) -> { r.len() }
+                pub MIXED_REF -> usize =
+                    F "\t" "" until("\n" | "\t") "\t" "" H "\t" "" E "\t" "" r:until("\n" | eof) -> { r.len() }
+
                 // Records of fields, read from a stream: one with another
                 // alternative to fall back to, one without.
                 #[stream]
@@ -115,7 +125,17 @@ macro_rules! fields_grammar {
                     v:fold(LEREC_REF, Vec::new, |mut v: Vec<usize>, r: usize| { v.push(r); v }) -> { v }
                 LEREC_REF -> usize = not(eof) E "\t" "" E "\t" "" r:until(line_ending | eof) (line_ending | eof) -> { r.len() }
 
+                #[stream]
+                pub MIXRECS -> Vec<usize> =
+                    v:fold(MIXREC, Vec::new, |mut v: Vec<usize>, r: usize| { v.push(r); v }) -> { v }
+                MIXREC -> usize = not(eof) F "\t" H "\t" E "\t" r:until("\n" | eof) NL -> { r.len() }
+                #[stream]
+                pub MIXRECS_REF -> Vec<usize> =
+                    v:fold(MIXREC_REF, Vec::new, |mut v: Vec<usize>, r: usize| { v.push(r); v }) -> { v }
+                MIXREC_REF -> usize = not(eof) F "\t" "" H "\t" "" E "\t" "" r:until("\n" | eof) NL -> { r.len() }
+
                 rule F = until("\t" | "\n" | eof) -> { }
+                rule H = until("\n" | "\t") -> { }
                 rule G = until(";" | "\t" | "\n") -> { }
                 rule E = until("\t" | line_ending | eof) -> { }
                 rule NL = ("\n" | eof) -> { }
@@ -285,6 +305,11 @@ fn a_run_in_a_group_nobody_reads_agrees() {
 }
 
 #[test]
+fn a_run_of_fields_written_differently_agrees() {
+    agree!(parse_MIXED, parse_MIXED_REF);
+}
+
+#[test]
 fn a_run_yields_and_fails_where_the_fields_do() {
     let p = Text::parse_CALL;
     assert_eq!(run_text(p(), "a\tbb\t\tccc"), (Ok(3), 9));
@@ -412,6 +437,24 @@ fn records_read_from_a_stream_agree() {
         run_text,
         as_str,
         stream_of_text
+    );
+    agree_stream!(
+        Text,
+        parse_MIXRECS,
+        parse_MIXRECS_REF,
+        parse_MIXRECS_reader,
+        run_text,
+        as_str,
+        stream_of_text
+    );
+    agree_stream!(
+        Bytes,
+        parse_MIXRECS,
+        parse_MIXRECS_REF,
+        parse_MIXRECS_reader,
+        run_bytes,
+        as_bytes,
+        stream_of_bytes
     );
     agree_stream!(
         Bytes,

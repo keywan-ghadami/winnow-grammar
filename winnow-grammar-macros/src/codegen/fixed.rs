@@ -368,9 +368,8 @@ impl<'a> Codegen<'a> {
         // no part of a run matched by index.
         let mut fields = Vec::new();
         let mut i = 0;
-        let mut cut = in_cut;
         while i < patterns.len() {
-            if let Some(n) = self.field_run(patterns, i, cut, true) {
+            if let Some(n) = self.field_run(patterns, i, true) {
                 fields.push((i, n));
                 for s in &mut shapes[i..i + 2 * n] {
                     *s = None;
@@ -378,7 +377,6 @@ impl<'a> Codegen<'a> {
                 i += 2 * n;
                 continue;
             }
-            cut |= matches!(patterns[i], ModelPattern::Cut(_));
             i += 1;
         }
         let runs = Self::runs(&shapes);
