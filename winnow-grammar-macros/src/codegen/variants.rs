@@ -67,7 +67,7 @@ impl<'a> Codegen<'a> {
     fn variant_steps(&self, v: &RuleVariant, is_lexical: bool, skip_inside: bool) -> TokenStream {
         let ws = self.ws();
         let input = &self.input_ident;
-        let origin = self.origin();
+        let here = self.here();
         let mut steps_code = TokenStream::new();
 
         // 1. Optional Leading WS
@@ -77,8 +77,7 @@ impl<'a> Codegen<'a> {
 
         // 2. Capture Start
         if v.with_span {
-            steps_code
-                .extend(quote! { let start = ::winnow::combinator::empty.with_span().parse_next(#input).map(|(_, s)| s.start)? #origin; });
+            steps_code.extend(quote! { let start = #here; });
         }
 
         // 3. Parse Steps
@@ -86,8 +85,7 @@ impl<'a> Codegen<'a> {
 
         // 4. Capture End and Define _span
         if v.with_span {
-            steps_code
-                .extend(quote! { let end = ::winnow::combinator::empty.with_span().parse_next(#input).map(|(_, s)| s.start)? #origin; });
+            steps_code.extend(quote! { let end = #here; });
             steps_code.extend(quote! { #[allow(unused_variables)] let _span = start..end; });
         }
         steps_code
@@ -279,7 +277,7 @@ impl<'a> Codegen<'a> {
         let ws = self.ws();
         let span = Span::mixed_site();
         let input = &self.input_ident;
-        let origin = self.origin();
+        let here = self.here();
 
         let arms = variants.iter().map(|v| {
             let lhs_binding = match &v.pattern[0] {
@@ -313,7 +311,7 @@ impl<'a> Codegen<'a> {
             // Capture end and define _span
             if use_with_span {
                 steps_code
-                    .extend(quote! { let end = ::winnow::combinator::empty.with_span().parse_next(#input).map(|(_, s)| s.start)? #origin; });
+                    .extend(quote! { let end = #here; });
                 // For recursive steps, _span refers to the suffix extension.
                 steps_code.extend(quote! { #[allow(unused_variables)] let _span = start..end; });
             }
@@ -363,7 +361,7 @@ impl<'a> Codegen<'a> {
             // Start capture needs to happen before steps_code
             // 'start' here refers to start of suffix
             let start_capture = if use_with_span {
-                 quote! { let start = ::winnow::combinator::empty.with_span().parse_next(#input).map(|(_, s)| s.start)? #origin; }
+                 quote! { let start = #here; }
             } else {
                 quote! {}
             };

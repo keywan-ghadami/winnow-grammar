@@ -50,6 +50,13 @@ pub trait Slice:
     /// boundaries.
     #[doc(hidden)]
     fn piece(&self, range: std::ops::Range<usize>) -> Self;
+    /// Its length in bytes.
+    #[doc(hidden)]
+    fn len_bytes(&self) -> usize;
+    /// Its first `n` bytes at most; for text, cut back to the character
+    /// boundary at or before `n` (`until(t; keep: n)`, ADR 31).
+    #[doc(hidden)]
+    fn head(self, n: usize) -> Self;
 }
 
 impl Slice for &str {
@@ -57,12 +64,35 @@ impl Slice for &str {
     fn piece(&self, range: std::ops::Range<usize>) -> Self {
         &self[range]
     }
+    #[inline(always)]
+    fn len_bytes(&self) -> usize {
+        self.len()
+    }
+    #[inline]
+    fn head(self, n: usize) -> Self {
+        if n >= self.len() {
+            return self;
+        }
+        let mut end = n;
+        while !self.is_char_boundary(end) {
+            end -= 1;
+        }
+        &self[..end]
+    }
 }
 
 impl Slice for &[u8] {
     #[inline]
     fn piece(&self, range: std::ops::Range<usize>) -> Self {
         &self[range]
+    }
+    #[inline(always)]
+    fn len_bytes(&self) -> usize {
+        self.len()
+    }
+    #[inline]
+    fn head(self, n: usize) -> Self {
+        &self[..n.min(self.len())]
     }
 }
 
@@ -352,6 +382,79 @@ pub fn scan_to_bytes<'a, Cx: crate::Ctx, E, F: FindBytes>(
         // SAFETY: `hay[end]` is one of the searcher's bytes, all ASCII, or the
         // `\r` before a `\n`; or `end` is the end of the input.
         Ok(unsafe { take_to_hit(input, end) })
+    }
+}
+
+/// `until(t; max: n)` (ADR 31): the skip `scan`, which yields what it
+/// consumed before `t`, as a condition - more than `n` bytes before `t` is
+/// no match, and the next alternative is tried. The skip runs as it does
+/// without the option and its length is compared after, so the option costs
+/// a field that fits one compare.
+///
+/// In a stream a skip that reached the end of the window without finding
+/// `t` grows with more input and stays too long, so the failure is settled;
+/// only a needle of `longest` bytes that may begin before the end and run
+/// past it could still make the field short enough, and that case says it
+/// depends on the end ([`stream::touch`]).
+#[inline]
+pub fn until_max<B: Slice, Cx: crate::Ctx, E: ParserError<InputOf<B, Cx>>, P>(
+    max: usize,
+    longest: usize,
+    mut scan: P,
+) -> impl FnMut(&mut InputOf<B, Cx>) -> Result<B, ErrMode<E>>
+where
+    P: Parser<InputOf<B, Cx>, B, ErrMode<E>>,
+{
+    move |input| {
+        let start = input.checkpoint();
+        let out = scan.parse_next(input)?;
+        let n = out.len_bytes();
+        if n <= max {
+            return Ok(out);
+        }
+        if input.eof_offset() == 0 && n < max + longest {
+            stream::touch(input);
+        }
+        input.reset(&start);
+        Err(ErrMode::Backtrack(E::from_input(input)))
+    }
+}
+
+/// `until(t; keep: n)` (ADR 31): the skip `scan`, which yields what it
+/// consumed before `t`, cut to its first `n` bytes. Always matches.
+///
+/// In a stream the field may be longer than the stream holds: a skip that
+/// reached the end of the window without `t`, at least `n` bytes long, in a
+/// step nothing before had left open, asks the stream to drop what follows
+/// up to `t` unread ([`stream::Skip`]) - its head is in the window already,
+/// and the step runs again over the kept bytes and what follows the drop.
+/// `skip` is `None` where the drop cannot be made (a terminator the drop
+/// does not look for); the stream then holds the field as it holds any.
+#[inline]
+pub fn until_keep<B: Slice, Cx: crate::Ctx, E: ParserError<InputOf<B, Cx>>, P>(
+    keep: usize,
+    skip: Option<&'static stream::Skip>,
+    mut scan: P,
+) -> impl FnMut(&mut InputOf<B, Cx>) -> Result<B, ErrMode<E>>
+where
+    P: Parser<InputOf<B, Cx>, B, ErrMode<E>>,
+{
+    move |input| {
+        let clean = !input.state.cx().touched;
+        let out = scan.parse_next(input)?;
+        if let Some(spec) = skip {
+            if clean
+                && input.eof_offset() == 0
+                && keep > 0
+                && out.len_bytes() >= keep
+                && input.state.cx().can_skip
+            {
+                let cx = input.state.cx_mut();
+                cx.skip = Some(spec);
+                cx.touched = true;
+            }
+        }
+        Ok(out.head(keep))
     }
 }
 

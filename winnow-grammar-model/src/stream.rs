@@ -168,7 +168,103 @@ pub fn check(grammar: &GrammarDefinition, frames: &crate::frame::Frames) -> syn:
             },
         );
     }
+    if !streams.paths.is_empty() {
+        for rule in &grammar.rules {
+            for v in &rule.variants {
+                keeps_are_cut(&v.pattern, false, false)?;
+            }
+        }
+    }
     Ok(streams)
+}
+
+/// In a grammar with a stream rule, every `until(t; keep: n)` stands behind
+/// a cut `=>` or right before one (ADR 31): the stream may drop the rest of
+/// the field as it reads it, so nothing may backtrack to before the `until`
+/// and read those bytes again - another alternative would see the field
+/// without them. `covered` is a cut earlier in an enclosing sequence,
+/// `cut_after` one right after the sequence.
+fn keeps_are_cut(seq: &[ModelPattern], covered: bool, cut_after: bool) -> syn::Result<()> {
+    let mut covered = covered;
+    for (i, p) in seq.iter().enumerate() {
+        if let ModelPattern::Cut(_) = p {
+            covered = true;
+            continue;
+        }
+        let next_cut = match seq.get(i + 1) {
+            Some(ModelPattern::Cut(_)) => true,
+            Some(_) => false,
+            None => cut_after,
+        };
+        keep_is_cut(p, covered, next_cut)?;
+    }
+    Ok(())
+}
+
+fn keep_is_cut(p: &ModelPattern, covered: bool, next_cut: bool) -> syn::Result<()> {
+    let one = |q: &ModelPattern, after: bool| keep_is_cut(q, covered, after);
+    match p {
+        ModelPattern::Until { pattern, limit, .. } => {
+            if let Some(l) = limit {
+                if l.kind == crate::parser::UntilKind::Keep && !covered && !next_cut {
+                    return Err(syn::Error::new(
+                        l.name.span(),
+                        "in a grammar with a `#[stream]` rule, `until(t; keep: n)` needs a cut `=>` \
+                         before it in its alternative or right after it: the stream drops the rest \
+                         of a long field as it reads it, and a failure that backtracked to before \
+                         the `until` would read the field without those bytes (ADR 31)",
+                    ));
+                }
+            }
+            one(pattern, false)
+        }
+        ModelPattern::Group { alts, .. } => {
+            for (alt, _, _) in alts {
+                keeps_are_cut(alt, covered, next_cut)?;
+            }
+            Ok(())
+        }
+        ModelPattern::Bracketed(v, _)
+        | ModelPattern::Braced(v, _)
+        | ModelPattern::Parenthesized(v, _) => keeps_are_cut(v, covered, next_cut),
+        ModelPattern::SpanBinding(q, _, _)
+        | ModelPattern::LexicalScope(q, _)
+        | ModelPattern::SpacedScope(q, _) => one(q, next_cut),
+        ModelPattern::Optional(q, _)
+        | ModelPattern::Repeat(q, _)
+        | ModelPattern::Plus(q, _)
+        | ModelPattern::Peek(q, _, _)
+        | ModelPattern::Not(q, _)
+        | ModelPattern::Bounded { pattern: q, .. }
+        | ModelPattern::Count { pattern: q, .. } => one(q, false),
+        ModelPattern::Fold { pattern, sep, .. } => {
+            one(pattern, false)?;
+            match sep {
+                Some(s) => one(s, false),
+                None => Ok(()),
+            }
+        }
+        ModelPattern::Recover { body, sync, .. } => {
+            one(body, false)?;
+            one(sync, false)
+        }
+        ModelPattern::RuleCall {
+            rule_path, args, ..
+        } => {
+            // `text(p)` and `bytes(p)` are `p`, its value the input it matched.
+            let through = rule_path.is_ident("text") || rule_path.is_ident("bytes");
+            for a in args {
+                if let Some(q) = a.pattern() {
+                    one(q, through && args.len() == 1 && next_cut)?;
+                }
+            }
+            Ok(())
+        }
+        ModelPattern::Cut(_)
+        | ModelPattern::Lit { .. }
+        | ModelPattern::Fail { .. }
+        | ModelPattern::Guard { .. } => Ok(()),
+    }
 }
 
 fn err(span: Span, stream: &str, what: String) -> syn::Error {

@@ -147,6 +147,18 @@
 
 ### Added
 
+- **`until(t; max: n)` and `until(t; keep: n)` (Nikaia #4528, ADR 31).** A
+  field's length in the grammar. `max:` is a condition: more than `n`
+  bytes before `t` is no match, and the next alternative is tried. `keep:`
+  always matches and yields the field's first `n` bytes; in a stream the
+  rest of a field longer than the buffer is dropped as it arrives, so a
+  line of 4 MiB reads through a `max_frame` of 4 KiB and the lines after
+  it keep their offsets, spans, lines and columns in the whole input
+  (`tests/until_keep_stream_test.rs`). In a stream grammar a `keep:`
+  needs a cut `=>` before it or right after it, or the grammar does not
+  compile: a failure that backtracked into the dropped bytes would read
+  the field without them.
+
 - **A run that stops at an ASCII class is one word scan (Nikaia #3468).** A
   character loop whose only terminator is a class built-in - `(not(digit)
   any)*`, `(not(hex_digit) any)+`, `not(alpha1)`, and `until(digit)` - is

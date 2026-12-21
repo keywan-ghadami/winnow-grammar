@@ -1,0 +1,11 @@
+error: in a grammar with a `#[stream]` rule, `until(t; keep: n)` needs a cut `=>` before it in its alternative or right after it: the stream drops the rest of a long field as it reads it, and a failure that backtracked to before the `until` would read the field without those bytes (ADR 31)
+  --> tests/ui/until_keep.rs:12:33
+   |
+12 |             h:bytes(until("\n"; keep: 2)) "\n" "!" -> { h }
+   |                                 ^^^^
+
+error: `keep: 0` keeps nothing: drop a field with `until(t; keep: 1)` and ignore its head (ADR 31)
+  --> tests/ui/until_keep.rs:20:52
+   |
+20 |         pub A -> &'a str = h:text(until(";"; keep: 0)) ";" -> { h }
+   |                                                    ^

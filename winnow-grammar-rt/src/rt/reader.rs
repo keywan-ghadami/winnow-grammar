@@ -36,6 +36,23 @@ pub struct Buf {
     /// so that a long line costs one pass, not one per read.
     scanned: usize,
     newline: Option<usize>,
+    /// Bytes an `until(t; keep: n)` dropped as they arrived
+    /// ([`Buf::skip_through`]): from the index, so many. What lies at or
+    /// after the index is that much further on in the stream, until the
+    /// front is dropped past it.
+    hole: Option<(usize, usize)>,
+}
+
+/// Where [`Buf::skip_through`] stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum Skipped {
+    /// At the terminator, which is kept.
+    Found,
+    /// At the end of the input.
+    End,
+    /// At a byte that is not UTF-8, at that stream offset.
+    Invalid { at: usize, byte: u8 },
 }
 
 impl Buf {
@@ -149,15 +166,25 @@ impl Buf {
     }
 
     /// Drops the first `k` bytes, counting the lines in them if `lines`.
+    /// A hole they reach goes with them: the hole holds no `\n`.
     pub(crate) fn drop_front(&mut self, k: usize, lines: bool) {
         let gone = &self.data[..k];
         if lines {
             self.lines += count_lines(gone);
         }
+        let (h, d) = self.hole();
         if let Some(i) = memchr::memrchr(b'\n', gone) {
-            self.line_start = self.dropped + i + 1;
+            self.line_start = self.dropped + i + 1 + if i >= h { d } else { 0 };
         }
         self.dropped += k;
+        match self.hole {
+            Some(_) if k >= h => {
+                self.dropped += d;
+                self.hole = None;
+            }
+            Some((ref mut at, _)) => *at -= k,
+            None => {}
+        }
         self.scanned = self.scanned.saturating_sub(k);
         self.newline = self.newline.and_then(|i| i.checked_sub(k));
         #[cfg(test)]
@@ -167,15 +194,110 @@ impl Buf {
     }
 
     /// The line the stream position `offset` is on, if the buffer still
-    /// holds it.
+    /// holds it. On a line with a hole, the column counts bytes, and the
+    /// line is shown cut.
     pub(crate) fn excerpt(&self, offset: usize) -> Option<crate::error::Excerpt> {
-        Lines {
+        let lines = Lines {
             bytes: self.bytes(),
             dropped: self.dropped,
             lines: self.lines,
             line_start: self.line_start,
+        };
+        let (h, d) = self.hole();
+        let at = offset.checked_sub(self.dropped)?;
+        if at < h {
+            return lines.excerpt(offset);
         }
-        .excerpt(offset)
+        let i = at.saturating_sub(d).max(h);
+        let mut e = lines.excerpt(self.dropped + i)?;
+        if memchr::memchr(b'\n', &self.data[h..i]).is_none() {
+            let start = match memchr::memrchr(b'\n', &self.data[..h]) {
+                Some(n) => self.dropped + n + 1,
+                None => self.line_start,
+            };
+            e.column = offset - start + 1;
+            e.truncated = true;
+        }
+        Some(e)
+    }
+
+    /// The hole ([`Buf::skip_through`]): its index and length, or
+    /// `usize::MAX` and 0.
+    #[inline(always)]
+    pub(crate) fn hole(&self) -> (usize, usize) {
+        self.hole.unwrap_or((usize::MAX, 0))
+    }
+
+    /// **Drops what arrives up to the terminator** of an `until(t; keep:
+    /// n)` (ADR 31): what lies from `from` on is dropped, and what is read
+    /// after it, until the first of `spec`'s bytes, which stays at `from` -
+    /// with a `\r` before it, for `line_ending`. Memory stays at what was
+    /// read plus a block, however far the terminator is. For text the bytes
+    /// dropped are checked as UTF-8, as they would have been read. What went
+    /// is the buffer's hole; there is none before.
+    pub(crate) fn skip_through(
+        &mut self,
+        reader: &mut impl Read,
+        from: usize,
+        spec: &super::stream::Skip,
+        block: usize,
+        text: bool,
+    ) -> std::io::Result<Skipped> {
+        debug_assert!(self.hole.is_none() && from <= self.filled);
+        let mut gone = 0;
+        let out = loop {
+            let region = &self.data[from..self.filled];
+            let (mut cut, found) = match spec.find(region) {
+                Some(j) if spec.cr && j > 0 && region[j - 1] == b'\r' => (j - 1, true),
+                Some(j) => (j, true),
+                None if spec.cr && region.last() == Some(&b'\r') => (region.len() - 1, false),
+                None => (region.len(), false),
+            };
+            if text {
+                if let Err(e) = std::str::from_utf8(&region[..cut]) {
+                    // A character cut short is whole only at the end of
+                    // what has come; before a terminator it is not UTF-8.
+                    if e.error_len().is_some() || cut < region.len() {
+                        let v = e.valid_up_to();
+                        break Skipped::Invalid {
+                            at: self.dropped + from + gone + v,
+                            byte: region[v],
+                        };
+                    }
+                    cut = e.valid_up_to();
+                }
+            }
+            self.data.copy_within(from + cut..self.filled, from);
+            self.filled -= cut;
+            gone += cut;
+            if found {
+                break Skipped::Found;
+            }
+            let got = loop {
+                match self.read_from(reader, block) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    r => break r,
+                }
+            };
+            match got {
+                Ok(0) if text && self.filled > from && self.data[from] != b'\r' => {
+                    break Skipped::Invalid {
+                        at: self.dropped + from + gone,
+                        byte: self.data[from],
+                    };
+                }
+                Ok(0) => break Skipped::End,
+                Ok(_) => {}
+                Err(e) => {
+                    self.hole = (gone > 0).then_some((from, gone));
+                    return Err(e);
+                }
+            }
+        };
+        self.hole = (gone > 0).then_some((from, gone));
+        self.scanned = self.scanned.min(from);
+        self.newline = self.newline.filter(|&i| i < from);
+        Ok(out)
     }
 }
 
@@ -254,6 +376,26 @@ pub trait Buffer {
     fn extend_read(&mut self, got: usize, asked: usize);
     /// The line the stream position `offset` is on, if it is still kept.
     fn excerpt(&self, offset: usize) -> Option<crate::error::Excerpt>;
+    /// Whether [`Buffer::skip_through`] drops: a buffer whose kept items
+    /// may view what it holds does not.
+    const SKIPS: bool = false;
+    /// The bytes an `until(t; keep: n)` dropped ([`Buf::hole`]): from that
+    /// index, so many; `usize::MAX` and 0 where there are none.
+    #[inline(always)]
+    fn hole(&self) -> (usize, usize) {
+        (usize::MAX, 0)
+    }
+    /// [`Buf::skip_through`], where [`Buffer::SKIPS`].
+    fn skip_through(
+        &mut self,
+        _reader: &mut impl Read,
+        _from: usize,
+        _spec: &super::stream::Skip,
+        _block: usize,
+        _text: bool,
+    ) -> std::io::Result<Skipped> {
+        unreachable!("only a buffer that skips is asked to")
+    }
 }
 
 impl Buffer for Buf {
@@ -327,6 +469,24 @@ impl Buffer for Buf {
 
     fn excerpt(&self, offset: usize) -> Option<crate::error::Excerpt> {
         Buf::excerpt(self, offset)
+    }
+
+    const SKIPS: bool = true;
+
+    #[inline(always)]
+    fn hole(&self) -> (usize, usize) {
+        Buf::hole(self)
+    }
+
+    fn skip_through(
+        &mut self,
+        reader: &mut impl Read,
+        from: usize,
+        spec: &super::stream::Skip,
+        block: usize,
+        text: bool,
+    ) -> std::io::Result<Skipped> {
+        Buf::skip_through(self, reader, from, spec, block, text)
     }
 }
 
@@ -429,6 +589,25 @@ impl Buffer for Shelved {
 
     fn excerpt(&self, offset: usize) -> Option<crate::error::Excerpt> {
         Buffer::excerpt(&self.buf, offset)
+    }
+
+    const SKIPS: bool = true;
+
+    #[inline(always)]
+    fn hole(&self) -> (usize, usize) {
+        Buf::hole(&self.buf)
+    }
+
+    fn skip_through(
+        &mut self,
+        reader: &mut impl Read,
+        from: usize,
+        spec: &super::stream::Skip,
+        block: usize,
+        text: bool,
+    ) -> std::io::Result<Skipped> {
+        self.texts.clear();
+        Buf::skip_through(&mut self.buf, reader, from, spec, block, text)
     }
 }
 

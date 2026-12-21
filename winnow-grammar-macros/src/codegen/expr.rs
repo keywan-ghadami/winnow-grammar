@@ -890,6 +890,73 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    /// `until(t)`, `until(t; max: n)` or `until(t; keep: n)` (ADR 31): the
+    /// skip to `t`, as a condition on its length or cut to its head.
+    fn generate_until(
+        &self,
+        terminator: &ModelPattern,
+        limit: Option<&winnow_grammar_model::parser::UntilLimit>,
+        is_lexical: bool,
+    ) -> TokenStream {
+        let scan = self.generate_skip_to(terminator, is_lexical);
+        let Some(limit) = limit else {
+            return scan;
+        };
+        use winnow_grammar_model::parser::UntilKind;
+        let span = Span::mixed_site();
+        let value = &limit.value;
+        let n = quote_spanned! {limit.name.span()=> ::core::convert::identity::<usize>(#value) };
+        let set = self
+            .scan_terminator(terminator)
+            .filter(|s| s.needles() <= 3);
+        match limit.kind {
+            UntilKind::Max => {
+                // The longest needle: one that begins before the end of a
+                // stream's window and runs past it may still end the field
+                // in time. `line_ending` is two bytes, `\r\n`. A terminator
+                // without a scan is parsed at each position, and its own
+                // parsers say where they depend on the end.
+                let longest = match &set {
+                    Some(set) => set
+                        .lits
+                        .iter()
+                        .map(|l| l.len())
+                        .chain(set.line_ending.then_some(2))
+                        .max()
+                        .unwrap_or(1),
+                    None => 1,
+                };
+                quote_spanned! {span=>
+                    ::winnow_grammar::rt::until_max(#n, #longest, #scan)
+                }
+            }
+            UntilKind::Keep => {
+                // The stream drops a long field only for a terminator of
+                // single bytes, which it finds as it reads.
+                let skip = match &set {
+                    Some(set) if set.class.is_none() && set.lits.iter().all(|l| l.len() == 1) => {
+                        let mut bytes: Vec<u8> = set.lits.iter().map(|l| l.as_bytes()[0]).collect();
+                        if set.line_ending {
+                            bytes.push(b'\n');
+                        }
+                        let line_ending = set.line_ending;
+                        quote_spanned! {span=>
+                            {
+                                static SKIP: ::winnow_grammar::rt::stream::Skip =
+                                    ::winnow_grammar::rt::stream::Skip::new(&[#(#bytes),*], #line_ending);
+                                ::core::option::Option::Some(&SKIP)
+                            }
+                        }
+                    }
+                    _ => quote_spanned! {span=> ::core::option::Option::None },
+                };
+                quote_spanned! {span=>
+                    ::winnow_grammar::rt::until_keep(#n, #skip, #scan)
+                }
+            }
+        }
+    }
+
     /// The one-pass scan for a terminator of at most three needles: consumes
     /// everything before it and yields that as `&'a str`.
     fn generate_scan(&self, set: &ScanSet) -> TokenStream {
@@ -1421,8 +1488,9 @@ impl<'a> Codegen<'a> {
             ModelPattern::Until {
                 binding: None,
                 pattern,
+                limit,
                 ..
-            } => Some(self.generate_skip_to(pattern, is_lexical)),
+            } => Some(self.generate_until(pattern, limit.as_ref(), is_lexical)),
             _ => None,
         }
     }
@@ -1931,7 +1999,9 @@ impl<'a> Codegen<'a> {
                     ::winnow_grammar::rt::lookahead(::winnow::combinator::not(#p))
                 }
             }
-            ModelPattern::Until { pattern, .. } => self.generate_skip_to(pattern, is_lexical),
+            ModelPattern::Until { pattern, limit, .. } => {
+                self.generate_until(pattern, limit.as_ref(), is_lexical)
+            }
             ModelPattern::Count { pattern, .. } => self.count_parser(pattern, is_lexical),
             ModelPattern::Fold { .. } => self.fold_parser(pattern, is_lexical),
             ModelPattern::Fail { message, .. } => match message {

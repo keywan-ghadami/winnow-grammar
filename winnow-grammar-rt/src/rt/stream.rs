@@ -221,8 +221,57 @@ pub fn span_at<B: Slice, Cx: crate::Ctx>(
     input: &InputOf<B, Cx>,
     span: std::ops::Range<usize>,
 ) -> std::ops::Range<usize> {
-    let o = input.state.cx().origin;
-    span.start + o..span.end + o
+    // A position at a drop lies after it: what ends there ends with the
+    // `until` that dropped, which read the dropped bytes too (ADR 31).
+    let cx = input.state.cx();
+    cx.pos(span.start)..cx.pos(span.end)
+}
+
+/// **What an `until(t; keep: n)` drops** in a stream (ADR 31): the bytes up
+/// to the first of `bytes[..n]`, or to the end. A field the stream has not
+/// read to its end is dropped as it arrives, so a field longer than memory
+/// costs its head only. Made by the generated code, one `static` per `until`
+/// whose terminator is single bytes (`line_ending` is `\n`, with the `\r`
+/// before it kept).
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct Skip {
+    bytes: [u8; 3],
+    n: u8,
+    /// `line_ending` is one of the terminators: a `\r` just before the `\n`
+    /// found belongs to it and is kept.
+    pub(crate) cr: bool,
+}
+
+impl Skip {
+    /// A drop up to the first of `bytes` (none to three; none drops to the
+    /// end), and with `line_ending` the `\r` before a `\n`.
+    pub const fn new(bytes: &[u8], line_ending: bool) -> Self {
+        assert!(bytes.len() <= 3);
+        let mut b = [0u8; 3];
+        let mut i = 0;
+        while i < bytes.len() {
+            b[i] = bytes[i];
+            i += 1;
+        }
+        Skip {
+            bytes: b,
+            n: bytes.len() as u8,
+            cr: line_ending,
+        }
+    }
+
+    /// The first terminator in `hay`.
+    #[inline]
+    pub(crate) fn find(&self, hay: &[u8]) -> Option<usize> {
+        let b = self.bytes;
+        match self.n {
+            0 => None,
+            1 => memchr::memchr(b[0], hay),
+            2 => memchr::memchr2(b[0], b[1], hay),
+            _ => memchr::memchr3(b[0], b[1], b[2], hay),
+        }
+    }
 }
 
 /// What a stream reads: text, checked as UTF-8 where it arrives, or bytes.
@@ -625,6 +674,9 @@ enum Stop {
     Halted,
     /// An item failed.
     Failed(Fail),
+    /// An item's `until(t; keep: n)` reached the end of the window: drop
+    /// up to `t` as it arrives (ADR 31).
+    Skip(&'static Skip),
 }
 
 /// An item taken whose failures reached its own end: where it starts, the
@@ -1225,16 +1277,23 @@ impl<
             last,
             replay: false,
         };
-        let origin = self.base + self.pos;
+        let origin = self.origin_at(self.pos);
         let ctx = self.ctx.take().expect("the context is back between steps");
         let recovered = ctx.recovered.len();
         ctx.touched = false;
+        // A field longer than what is kept is dropped as it arrives where
+        // the buffer can, the reader blocks and more is to come - and one
+        // dropped already is gone from the buffer first (ADR 31).
+        ctx.skip = None;
+        ctx.can_skip =
+            B::SKIPS && !R::DEFER && !WHOLE && !pass.last && self.buf.hole().0 == usize::MAX;
         ctx.trivia_memo = TRIVIA_UNSEEN;
         ctx.last_trivia = (usize::MAX, usize::MAX);
         ctx.furthest = None;
         // `end_step` emptied it when the last step ended.
         debug_assert!(ctx.cut_stash.is_empty());
-        ctx.origin = origin;
+        ctx.origin = origin.at;
+        ctx.hole = origin.hole;
         ctx.rules.clear();
         if pass.diagnose {
             ctx.rules.extend_from_slice(rules);
@@ -1246,6 +1305,8 @@ impl<
         };
         ctx.rules.clear();
         ctx.origin = 0;
+        ctx.hole = NO_HOLE;
+        ctx.can_skip = false;
         // Checked here: the flush is cold, and nearly every step has nothing
         // pending.
         if !ctx.cut_stash.is_empty() && !self.pending.is_empty() {
@@ -1336,7 +1397,9 @@ impl<
                 if pass.diagnose {
                     input.state.furthest = recorded.take();
                 }
-                break if window - at >= lookahead {
+                break if let Some(spec) = input.state.skip.take() {
+                    Stop::Skip(spec)
+                } else if window - at >= lookahead {
                     Stop::TooFar
                 } else {
                     Stop::Refill
@@ -1414,14 +1477,18 @@ impl<
         match stop {
             Stop::Refill => {
                 let more = (self.visible - self.pos).max(self.block);
-                let before = self.base + self.visible;
-                while self.base + self.visible == before && !self.eof {
+                let before = self.spos(self.visible);
+                while self.spos(self.visible) == before && !self.eof {
                     self.read_once(more)?;
                 }
                 self.read_on(before, more)?;
                 Ok(true)
             }
             Stop::TooFar => Err(self.too_far()),
+            Stop::Skip(spec) => {
+                self.skip(spec)?;
+                Ok(true)
+            }
             Stop::Halted => Ok(false),
             Stop::Ended => {
                 // What the item expected is kept for an error further on, as
@@ -1439,7 +1506,7 @@ impl<
                     for r in rules.iter().rev() {
                         e.push_rule(r);
                     }
-                    let e = shift(e, self.base + self.pos);
+                    let e = shift(e, self.origin_at(self.pos));
                     match &self.furthest {
                         Some(f) => f.clone().merge(e),
                         None => e,
@@ -1563,7 +1630,7 @@ impl<
         }
         // A read may drop what lies before the step, never what the error is
         // about: it lies after the start of the step or of the item before.
-        while self.visible < e.offset - self.base + 64 && !self.eof {
+        while self.visible < self.bpos(e.offset) + 64 && !self.eof {
             if R::DEFER {
                 // The rest comes with the caller's read: the error waits
                 // for it there ([`Stream::refill`]).
@@ -1577,7 +1644,7 @@ impl<
                 break;
             }
         }
-        let at = e.offset - self.base;
+        let at = self.bpos(e.offset);
         if at <= self.visible {
             let (bytes, current) = window!(self, at, self.visible);
             let end = if current {
@@ -1614,7 +1681,7 @@ impl<
         let room = self.buf.reserve(self.block, keep, self.pos, self.visible);
         room.map_err(|e| {
             let len = filled!(self);
-            reader::at(self.base + len, format_args!("read failed: {e}"))
+            reader::at(self.spos(len), format_args!("read failed: {e}"))
         })
     }
 
@@ -1688,19 +1755,19 @@ impl<
                 // again, it would only be parsed over the same bytes.
                 let more = window.max(self.block);
                 // In stream positions: a read may drop what lies before.
-                let before = self.base + self.visible;
+                let before = self.spos(self.visible);
                 if EACH {
                     // What the attempt's probe read, or the end it found.
                     self.validate()?;
                 }
-                if R::DEFER && self.base + self.visible == before && !self.eof {
+                if R::DEFER && self.spos(self.visible) == before && !self.eof {
                     return Err(self.defer_step(depth, snapshot, saved, more));
                 }
-                while self.base + self.visible == before && !self.eof {
+                while self.spos(self.visible) == before && !self.eof {
                     self.read_once(more)?;
                 }
                 self.read_on(before, more)?;
-                if self.base + self.visible != before || self.visible != filled!(self) {
+                if self.spos(self.visible) != before || self.visible != filled!(self) {
                     // What the attempt's cut set aside comes back: it is
                     // parsed again, and sets it aside again if it still cuts.
                     self.cut_end(depth);
@@ -2039,7 +2106,7 @@ impl<
             Option<&mut Probe<'_>>,
         ) -> Result<T, Fail>,
     {
-        let origin = self.base + start;
+        let origin = self.origin_at(start);
         let visible = self.visible;
         let ctx = self
             .ctx
@@ -2117,7 +2184,7 @@ impl<
     where
         F: for<'w> FnMut(&mut Held<'w, K, S>, &Pass, usize, B::Shelf<'w>) -> Result<T, Fail>,
     {
-        let origin = self.base + start;
+        let origin = self.origin_at(start);
         let ctx = self.ctx.take().expect("the context is back between steps");
         let recovered = begin_attempt(ctx, origin, rules, &pass);
         // The view ends here, before the context goes back to the stream.
@@ -2146,7 +2213,7 @@ impl<
     fn end_attempt<T>(
         &mut self,
         r: Result<(T, usize), Fail>,
-        origin: usize,
+        origin: Origin,
         recovered: usize,
     ) -> Result<(T, usize), Fail> {
         let ctx = self
@@ -2155,6 +2222,7 @@ impl<
             .expect("the context is back between steps");
         ctx.rules.clear();
         ctx.origin = 0;
+        ctx.hole = NO_HOLE;
         if !ctx.cut_stash.is_empty() && !self.pending.is_empty() {
             self.flush_before_cut();
         }
@@ -2177,8 +2245,64 @@ impl<
         })
     }
 
+    /// The stream's offset of `buf[i]`.
+    #[inline(always)]
+    fn spos(&self, i: usize) -> usize {
+        let (h, d) = self.buf.hole();
+        self.base + i + if i >= h { d } else { 0 }
+    }
+
+    /// The index in `buf` of the stream's offset `o`, at least `base`: in
+    /// a hole, where the hole is.
+    fn bpos(&self, o: usize) -> usize {
+        let (h, d) = self.buf.hole();
+        let i = o - self.base;
+        if i >= h {
+            i.saturating_sub(d).max(h)
+        } else {
+            i
+        }
+    }
+
+    /// Where a step that begins at `buf[start]` begins in the stream, with
+    /// the hole that lies after it.
+    #[inline(always)]
+    fn origin_at(&self, start: usize) -> Origin {
+        let (h, d) = self.buf.hole();
+        Origin {
+            at: self.spos(start),
+            hole: if start < h { (h - start, d) } else { NO_HOLE },
+        }
+    }
+
+    /// An `until(t; keep: n)` reached the end of the window: what arrives
+    /// up to `t` is dropped as it comes, and the step is parsed again over
+    /// the field's head and what follows it (ADR 31).
+    #[cold]
+    #[inline(never)]
+    fn skip(&mut self, spec: &Skip) -> Result<(), ParseError> {
+        let from = self.visible;
+        match self
+            .buf
+            .skip_through(self.reader.reader(), from, spec, self.block, K::TEXT)
+        {
+            Ok(reader::Skipped::Found) => {}
+            Ok(reader::Skipped::End) => self.eof = true,
+            Ok(reader::Skipped::Invalid { at, byte }) => {
+                let mut err = reader::at(at, "invalid UTF-8");
+                err.invalid_utf8 = Some(byte);
+                return Err(err);
+            }
+            Err(e) => {
+                let len = filled!(self);
+                return Err(reader::at(self.spos(len), format_args!("read failed: {e}")));
+            }
+        }
+        self.validate()
+    }
+
     fn absolute(&self, e: ParseError) -> ParseError {
-        shift(e, self.base + self.pos)
+        shift(e, self.origin_at(self.pos))
     }
 
     /// What [`Stream::roll_back`] undoes the recoveries to.
@@ -2199,7 +2323,7 @@ impl<
 
     fn too_far(&self) -> ParseError {
         reader::at(
-            self.base + self.pos,
+            self.spos(self.pos),
             format_args!(
                 "the parse looked more than {} bytes ahead of where this step began; the input \
                  read so far does not decide it (raise `Reading::max_frame`)",
@@ -2246,9 +2370,9 @@ impl<
         if WHOLE || R::DEFER || !self.read_on || more <= self.block {
             return Ok(());
         }
-        let target = (before + more).min(self.base + self.pos + self.lookahead);
-        while self.base + self.visible < target && !self.eof {
-            self.read_once(target - (self.base + self.visible))?;
+        let target = (before + more).min(self.spos(self.pos) + self.lookahead);
+        while self.spos(self.visible) < target && !self.eof {
+            self.read_once(target - (self.spos(self.visible)))?;
         }
         Ok(())
     }
@@ -2282,10 +2406,7 @@ impl<
                 Ok(_) => break,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => {
-                    return Err(reader::at(
-                        self.base + len,
-                        format_args!("read failed: {e}"),
-                    ));
+                    return Err(reader::at(self.spos(len), format_args!("read failed: {e}")));
                 }
             }
         }
@@ -2300,9 +2421,14 @@ impl<
         let keep = self.needed();
         let ctx = &self.ctx;
         let lines = || ctx.as_ref().is_none_or(|c| c.positions.counts_lines());
+        let (h, d) = self.buf.hole();
         let shift = self.buf.reclaim(keep, self.block, lines);
         if shift > 0 {
             self.base += shift;
+            // The front went past the hole: it went with it.
+            if shift >= h {
+                self.base += d;
+            }
             self.visible -= shift;
             self.pos -= shift;
             self.prev_item = self.prev_item.map(|p| p - shift);
@@ -2368,16 +2494,16 @@ impl<
     ) -> Result<(), ParseError> {
         loop {
             let want = self.waiting().wants.take().unwrap_or(0);
-            let before = self.base + self.visible;
+            let before = self.spos(self.visible);
             // As the blocking stream reads ([`Stream::read_on`]): a step
             // that spans more than a block reads on until `want` has come.
             let target = if self.read_on && want > self.block {
-                (before + want).min(self.base + self.pos + self.lookahead)
+                (before + want).min(self.spos(self.pos) + self.lookahead)
             } else {
                 before + 1
             };
-            while self.base + self.visible < target && !self.eof {
-                let ask = want.min(target - (self.base + self.visible));
+            while self.spos(self.visible) < target && !self.eof {
+                let ask = want.min(target - (self.spos(self.visible)));
                 if let Err(e) = self.read_async(source, ask).await {
                     let Some(failed) = self.waiting().failed.take() else {
                         return Err(e);
@@ -2404,7 +2530,7 @@ impl<
         want: usize,
     ) -> Result<(), ParseError> {
         let keep = self.reclaim();
-        let at = self.base + filled!(self);
+        let at = self.spos(filled!(self));
         let n = want.max(self.block);
         let room = match self.buf.room(n, keep, self.pos, self.visible) {
             Ok(room) => room,
@@ -2438,7 +2564,7 @@ impl<
             Err(e) => {
                 self.visible += e.valid_up_to();
                 if e.error_len().is_some() || self.eof {
-                    let mut err = reader::at(self.base + self.visible, "invalid UTF-8");
+                    let mut err = reader::at(self.spos(self.visible), "invalid UTF-8");
                     err.invalid_utf8 = Some(window!(self, self.visible, filled!(self)).0[0]);
                     return Err(err);
                 }
@@ -2521,7 +2647,7 @@ pub fn action_error(e: ErrMode<ParseError>) -> ParseError {
 #[inline]
 fn begin_attempt<S>(
     ctx: &mut ParseContext<S>,
-    origin: usize,
+    origin: Origin,
     rules: &[&'static str],
     pass: &Pass,
 ) -> usize {
@@ -2535,7 +2661,10 @@ fn begin_attempt<S>(
     ctx.furthest = None;
     // `end_step` emptied it when the last step ended.
     debug_assert!(ctx.cut_stash.is_empty());
-    ctx.origin = origin;
+    ctx.origin = origin.at;
+    ctx.hole = origin.hole;
+    // Only a step of the items' fold drops (ADR 31).
+    ctx.can_skip = false;
     ctx.rules.clear();
     if pass.diagnose {
         ctx.rules.extend_from_slice(rules);
@@ -2597,7 +2726,7 @@ fn end_step<S>(
     furthest: &mut Option<ParseError>,
     cut_stash: &mut Vec<Option<ParseError>>,
     ctx: &mut ParseContext<S>,
-    origin: usize,
+    origin: Origin,
 ) {
     if !ctx.cut_stash.is_empty() {
         set_aside(furthest, cut_stash, &mut ctx.cut_stash, origin);
@@ -2617,7 +2746,7 @@ fn set_aside(
     furthest: &mut Option<ParseError>,
     cut_stash: &mut Vec<Option<ParseError>>,
     open: &mut Vec<Option<ParseError>>,
-    origin: usize,
+    origin: Origin,
 ) {
     cut_stash.push(furthest.take());
     cut_stash.extend(open.drain(..).map(|e| e.map(|e| shift(e, origin))));
@@ -2637,13 +2766,34 @@ fn drop_open_cuts(open: &mut Vec<Option<ParseError>>) {
     }
 }
 
-fn shift(mut e: ParseError, by: usize) -> ParseError {
+fn shift(mut e: ParseError, by: Origin) -> ParseError {
     if e.is_undiagnosed() {
         return e;
     }
-    e.offset += by;
+    e.offset = by.map(e.offset);
     if let Some(b) = e.begun_at {
-        e.begun_at = Some(b + by);
+        e.begun_at = Some(by.map(b));
     }
     e
+}
+
+/// No hole in a step's window ([`ParseContext::hole`]).
+const NO_HOLE: (usize, usize) = (usize::MAX, 0);
+
+/// Where a step's window begins in the stream, and the hole in it: a
+/// position in the window moved to the stream's.
+#[derive(Debug, Clone, Copy)]
+struct Origin {
+    at: usize,
+    /// The hole's index in the window and its length (ADR 31), or
+    /// [`NO_HOLE`].
+    hole: (usize, usize),
+}
+
+impl Origin {
+    #[inline(always)]
+    fn map(self, x: usize) -> usize {
+        let (h, d) = self.hole;
+        self.at + x + if x >= h { d } else { 0 }
+    }
 }

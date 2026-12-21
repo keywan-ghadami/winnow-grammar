@@ -18,4 +18,5 @@ fn ui() {
     t.compile_fail("tests/ui/visibility.rs");
     t.compile_fail("tests/ui/fold_args.rs");
     t.compile_fail("tests/ui/emit.rs");
+    t.compile_fail("tests/ui/until_keep.rs");
 }

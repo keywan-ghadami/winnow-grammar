@@ -220,6 +220,20 @@ pub struct ParseContext<S = ()> {
     /// generated code and the stream driver only.
     #[doc(hidden)]
     pub emitting: bool,
+    /// Whether an `until(t; keep: n)` may ask the stream to drop the rest of
+    /// a long field unread (ADR 31): set by the stream driver for a step
+    /// over a buffer that can drop, in a window that is not the last.
+    #[doc(hidden)]
+    pub can_skip: bool,
+    /// What that `until` asked for: drop up to the next of these bytes.
+    /// Taken by the stream driver when the step ends.
+    #[doc(hidden)]
+    pub skip: Option<&'static rt::stream::Skip>,
+    /// A drop inside the input of this step (ADR 31): the bytes from
+    /// `hole.0` on (counted from the step's start) lie `hole.1` bytes
+    /// further on in the whole input. `(usize::MAX, 0)` without one.
+    #[doc(hidden)]
+    pub hole: (usize, usize),
 }
 
 impl<S: Default> Default for ParseContext<S> {
@@ -245,11 +259,22 @@ impl<S: Default> Default for ParseContext<S> {
             origin: 0,
             reach: usize::MAX,
             emitting: false,
+            can_skip: false,
+            skip: None,
+            hole: (usize::MAX, 0),
         }
     }
 }
 
 impl<S> ParseContext<S> {
+    /// Where position `x` of this step's input lies in the whole input:
+    /// moved by `origin`, and past a drop by its length (ADR 31).
+    #[doc(hidden)]
+    #[inline]
+    pub fn pos(&self, x: usize) -> usize {
+        self.origin + x + if x >= self.hole.0 { self.hole.1 } else { 0 }
+    }
+
     /// A context around a user state, with a fresh interner and the default
     /// diagnostics settings.
     ///
@@ -278,6 +303,9 @@ impl<S> ParseContext<S> {
             origin: 0,
             reach: usize::MAX,
             emitting: false,
+            can_skip: false,
+            skip: None,
+            hole: (usize::MAX, 0),
         }
     }
 
