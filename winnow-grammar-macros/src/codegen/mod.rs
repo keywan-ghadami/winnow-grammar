@@ -142,6 +142,12 @@ pub struct Codegen<'a> {
     /// In a grammar with a `#[stream]` rule, unless `WINNOW_GRAMMAR_EDGES`
     /// asks for one tracked copy of everything.
     pub dual: bool,
+    /// Whether every rule is generic over its context (`__WgC`, a `Ctx`;
+    /// [`Self::ctx_ty`]): in a grammar with a `#[stream]` rule, whose steps
+    /// a stream lends its context to. Not the same as [`Self::dual`]:
+    /// `WINNOW_GRAMMAR_EDGES` makes one copy of such a grammar, still
+    /// generic, as its stream steps are.
+    pub generic_ctx: bool,
     /// The rules the tracked copy of a `dual` grammar holds: the stream
     /// rules, what they reach, and the grammar's own `WS`. A rule no stream
     /// reaches is only ever parsed in memory and gets no tracked copy.
@@ -264,7 +270,7 @@ impl Codegen<'_> {
     /// and out. Any other grammar holds it, `ParseContext<__WgS>`, so that
     /// its extern rules keep taking a `ParseInput`.
     pub fn ctx_ty(&self) -> TokenStream {
-        if self.dual {
+        if self.generic_ctx {
             quote! { __WgC }
         } else {
             quote! { ::winnow_grammar::ParseContext<__WgS> }
@@ -274,7 +280,7 @@ impl Codegen<'_> {
     /// A rule's generic parameter for its state and context, with `bound`
     /// (the grammar's [`Self::state_bound`], or nothing) on the user state.
     pub fn ctx_param(&self, bound: &TokenStream) -> TokenStream {
-        if self.dual {
+        if self.generic_ctx {
             let emits = self.emits_bound();
             let rule = self.current_rule.borrow().clone();
             let shelves = self.shelves_bound(&rule);
@@ -294,7 +300,7 @@ impl Codegen<'_> {
         self.emit_bounds.get_or_init(|| {
             use winnow_grammar_model::frame::reached_rules;
             let mut bounds: HashMap<String, Vec<(String, syn::Type)>> = HashMap::new();
-            if !self.dual {
+            if !self.generic_ctx {
                 return HashMap::new();
             }
             let emitting: std::collections::HashSet<String> = self
@@ -371,7 +377,7 @@ impl Codegen<'_> {
     fn shelve_rules(&self) -> &std::collections::HashSet<String> {
         self.shelve_rules.get_or_init(|| {
             use winnow_grammar_model::frame::reached_rules;
-            if !self.dual {
+            if !self.generic_ctx {
                 return std::collections::HashSet::new();
             }
             let shelving: std::collections::HashSet<String> = self
@@ -457,7 +463,8 @@ impl<'a> Codegen<'a> {
     pub fn new(grammar: &'a GrammarDefinition, frames: Frames, streams: Streams) -> Self {
         let user_rules = grammar.rules.iter().map(|r| r.name.to_string()).collect();
         let all_edges = std::env::var_os("WINNOW_GRAMMAR_EDGES").is_some();
-        let dual = streams.any() && !all_edges;
+        let generic_ctx = streams.any();
+        let dual = generic_ctx && !all_edges;
         let tracked_rules = if dual {
             let roots = streams
                 .paths
@@ -484,6 +491,7 @@ impl<'a> Codegen<'a> {
             emit_bounds: std::cell::OnceCell::new(),
             shelve_rules: std::cell::OnceCell::new(),
             dual,
+            generic_ctx,
             tracked_rules,
             edge_k: edge::lookahead(grammar),
             reach,
