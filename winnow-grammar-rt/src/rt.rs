@@ -34,7 +34,7 @@ pub use pool::{HeldItem, Hold, Kept, Sent};
 pub use pool::{Pool, Texts};
 pub use reader::{fold_reader, fold_reader_as, text_block, Reading};
 #[doc(hidden)]
-pub use reader::{Buf, Buffer, Shelved};
+pub use reader::{Buf, Buffer, Drops, Holes, NoDrops, Shelved};
 pub use stream::{
     edge, edge_exact, edge_quoted, edge_reach, edge_reach_exact, span_at, span_past, touch,
     AsyncRefill,

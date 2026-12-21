@@ -20,7 +20,7 @@ use winnow::stream::{LocatingSlice, Stream};
 /// where it is when its input is gone ([`Buf::excerpt`]).
 #[derive(Default)]
 #[doc(hidden)]
-pub struct Buf {
+pub struct Buf<H: Holes = NoDrops> {
     data: Vec<u8>,
     filled: usize,
     /// Bytes dropped so far: the stream's offset of `data[0]`.
@@ -40,7 +40,64 @@ pub struct Buf {
     /// ([`Buf::skip_through`]): from the index, so many. What lies at or
     /// after the index is that much further on in the stream, until the
     /// front is dropped past it.
-    hole: Option<(usize, usize)>,
+    hole: H,
+}
+
+/// **Where a buffer keeps what an `until(t; keep: n)` dropped** (ADR 31):
+/// [`NoDrops`] in a buffer whose grammar drops nothing, which costs nothing,
+/// and [`Drops`] in one whose grammar may - the generated code picks it.
+#[doc(hidden)]
+pub trait Holes: Default + 'static {
+    /// Whether the buffer drops ([`Buffer::SKIPS`]).
+    const SKIPS: bool;
+    /// The hole: its index and length, or `usize::MAX` and 0.
+    fn get(&self) -> (usize, usize);
+    /// Sets the hole.
+    fn set(&mut self, hole: (usize, usize));
+}
+
+/// [`Holes`] of a grammar that drops nothing: there is never a hole.
+#[derive(Default, Debug, Clone, Copy)]
+#[doc(hidden)]
+pub struct NoDrops;
+
+impl Holes for NoDrops {
+    const SKIPS: bool = false;
+
+    #[inline(always)]
+    fn get(&self) -> (usize, usize) {
+        (usize::MAX, 0)
+    }
+
+    #[inline(always)]
+    fn set(&mut self, hole: (usize, usize)) {
+        debug_assert!(hole.0 == usize::MAX, "a buffer without drops got a hole");
+    }
+}
+
+/// [`Holes`] of a grammar with an `until(t; keep: n)`.
+#[derive(Debug, Clone, Copy)]
+#[doc(hidden)]
+pub struct Drops(usize, usize);
+
+impl Default for Drops {
+    fn default() -> Self {
+        Drops(usize::MAX, 0)
+    }
+}
+
+impl Holes for Drops {
+    const SKIPS: bool = true;
+
+    #[inline(always)]
+    fn get(&self) -> (usize, usize) {
+        (self.0, self.1)
+    }
+
+    #[inline(always)]
+    fn set(&mut self, hole: (usize, usize)) {
+        (self.0, self.1) = hole;
+    }
 }
 
 /// Where [`Buf::skip_through`] stopped.
@@ -55,7 +112,7 @@ pub enum Skipped {
     Invalid { at: usize, byte: u8 },
 }
 
-impl Buf {
+impl<H: Holes> Buf<H> {
     pub(crate) fn len(&self) -> usize {
         self.filled
     }
@@ -177,13 +234,11 @@ impl Buf {
             self.line_start = self.dropped + i + 1 + if i >= h { d } else { 0 };
         }
         self.dropped += k;
-        match self.hole {
-            Some(_) if k >= h => {
-                self.dropped += d;
-                self.hole = None;
-            }
-            Some((ref mut at, _)) => *at -= k,
-            None => {}
+        if k >= h {
+            self.dropped += d;
+            self.hole.set((usize::MAX, 0));
+        } else if h != usize::MAX {
+            self.hole.set((h - k, d));
         }
         self.scanned = self.scanned.saturating_sub(k);
         self.newline = self.newline.and_then(|i| i.checked_sub(k));
@@ -225,7 +280,7 @@ impl Buf {
     /// `usize::MAX` and 0.
     #[inline(always)]
     pub(crate) fn hole(&self) -> (usize, usize) {
-        self.hole.unwrap_or((usize::MAX, 0))
+        self.hole.get()
     }
 
     /// **Drops what arrives up to the terminator** of an `until(t; keep:
@@ -243,7 +298,7 @@ impl Buf {
         block: usize,
         text: bool,
     ) -> std::io::Result<Skipped> {
-        debug_assert!(self.hole.is_none() && from <= self.filled);
+        debug_assert!(self.hole.get().0 == usize::MAX && from <= self.filled);
         let mut gone = 0;
         let out = loop {
             let region = &self.data[from..self.filled];
@@ -289,12 +344,16 @@ impl Buf {
                 Ok(0) => break Skipped::End,
                 Ok(_) => {}
                 Err(e) => {
-                    self.hole = (gone > 0).then_some((from, gone));
+                    if gone > 0 {
+                        self.hole.set((from, gone));
+                    }
                     return Err(e);
                 }
             }
         };
-        self.hole = (gone > 0).then_some((from, gone));
+        if gone > 0 {
+            self.hole.set((from, gone));
+        }
         self.scanned = self.scanned.min(from);
         self.newline = self.newline.filter(|&i| i < from);
         Ok(out)
@@ -398,7 +457,7 @@ pub trait Buffer {
     }
 }
 
-impl Buffer for Buf {
+impl<H: Holes> Buffer for Buf<H> {
     #[inline(always)]
     fn with(_: &Reading, _: crate::Positions) -> Self {
         // Whether lines are counted is asked where bytes go
@@ -471,7 +530,7 @@ impl Buffer for Buf {
         Buf::excerpt(self, offset)
     }
 
-    const SKIPS: bool = true;
+    const SKIPS: bool = H::SKIPS;
 
     #[inline(always)]
     fn hole(&self) -> (usize, usize) {
@@ -501,12 +560,12 @@ impl Buffer for Buf {
 /// live as long as the parse.
 #[derive(Default)]
 #[doc(hidden)]
-pub struct Shelved {
-    buf: Buf,
+pub struct Shelved<H: Holes = NoDrops> {
+    buf: Buf<H>,
     texts: super::pool::Texts,
 }
 
-impl Buffer for Shelved {
+impl<H: Holes> Buffer for Shelved<H> {
     fn with(reading: &Reading, positions: crate::Positions) -> Self {
         Shelved {
             buf: Buf::with(reading, positions),
@@ -591,7 +650,7 @@ impl Buffer for Shelved {
         Buffer::excerpt(&self.buf, offset)
     }
 
-    const SKIPS: bool = true;
+    const SKIPS: bool = H::SKIPS;
 
     #[inline(always)]
     fn hole(&self) -> (usize, usize) {
@@ -903,7 +962,7 @@ where
     let lines = positions.counts_lines();
     let boundary = boundary.as_bytes();
     let block = reading.block.max(1);
-    let mut buf = Buf::default();
+    let mut buf = Buf::<NoDrops>::default();
     // Where what is not parsed yet begins in `buf`; before it, at most the
     // start of its line, kept for an error's excerpt.
     let mut start = 0usize;
@@ -1054,7 +1113,7 @@ mod tests {
     /// where they were put.
     #[test]
     fn a_shelved_text_stays_while_more_is_put() {
-        let mut buf = Shelved::with(&Reading::new(8, 64), crate::Positions::Lines);
+        let mut buf = Shelved::<NoDrops>::with(&Reading::new(8, 64), crate::Positions::Lines);
         let input = b"abcdefgh";
         let mut data = Cursor::new(&input[..]);
         assert_eq!(buf.read_from(&mut data, 8, 0, 0, 0).unwrap(), 8);
@@ -1074,7 +1133,7 @@ mod tests {
     /// An empty text is no text: it views nothing and keeps nothing.
     #[test]
     fn an_empty_text_keeps_nothing() {
-        let mut buf = Shelved::with(&Reading::new(8, 64), crate::Positions::Lines);
+        let mut buf = Shelved::<NoDrops>::with(&Reading::new(8, 64), crate::Positions::Lines);
         let mut shelf = buf.shelf(0);
         assert_eq!(shelf.shelve(String::new()).unwrap(), "");
         assert_eq!(shelf.shelve(String::from("x")).unwrap(), "x");
@@ -1086,7 +1145,7 @@ mod tests {
     /// them or not, and the store takes more after.
     #[test]
     fn the_texts_go_at_the_next_read() {
-        let mut buf = Shelved::with(&Reading::new(4, 64), crate::Positions::Lines);
+        let mut buf = Shelved::<NoDrops>::with(&Reading::new(4, 64), crate::Positions::Lines);
         let input = b"abcdefghijkl";
         let mut data = Cursor::new(&input[..]);
         buf.read_from(&mut data, 4, 0, 0, 0).unwrap();
