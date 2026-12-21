@@ -1039,3 +1039,134 @@ fn covered_rules_agree_with_the_parse_in_memory() {
         covered_check(leak(input));
     }
 }
+
+// More covered rules: a guard that fails after the digits it reads matched
+// (the success before it ends at the window's end), a call whose callee ends
+// in two bytes of literals (`edge::exact_tail`), a count of covered items
+// and an optional part.
+grammar! {
+    grammar Covered2 {
+        #[stream]
+        pub file -> Vec<u32> =
+            items:fold(item, Vec::new, |mut v: Vec<u32>, i: u32| { v.push(i); v }) -> { items }
+
+        item -> u32 =
+            g:odd "." -> { g }
+          | t:tailed -> { t + 100 }
+          | "#" n:count(cell) ";" -> { n as u32 + 200 }
+          | "!" o:opt -> { o + 300 }
+          | d:digit1 -> { d.len() as u32 + 400 }
+
+        odd -> u32 = d:digit1 if(d.len() % 2 == 1) -> { d.len() as u32 }
+        tailed -> u32 = "<" n:digit1 ">>" -> { n.len() as u32 }
+        cell -> u32 = w:raw_ident "," -> { w.len() as u32 }
+        opt -> u32 = a:digit1 b:dash? "!" -> { a.len() as u32 + b.unwrap_or(0) }
+        dash -> u32 = "-" e:digit1 -> { e.len() as u32 }
+    }
+}
+
+const COVERED2_PIECES: &[&str] = &[
+    "1", "12", "123", ".", "<", ">", ">>", "#", "ab,", "a,", ";", "!", "-", "-1", " ", "\n", "1.",
+    "123.", "<1>>", "#ab,c,;", "!1!", "!1-22!",
+];
+
+#[test]
+fn more_covered_rules_agree_with_the_parse_in_memory() {
+    let check = |input: &'static str| {
+        let mem = mem_text(&mut Covered2::parse_file(), input, Diagnose::default());
+        for (step, block) in [(1, 1), (2, 3), (7, 1), (BIG, BIG)] {
+            let mut ctx = ParseContext::<()>::default();
+            let got = Covered2::parse_file_reader(
+                Trickle::new(input.as_bytes(), step),
+                &mut ctx,
+                reading(block, BIG),
+            );
+            agree(
+                &format!("{input:?}, step {step}, block {block}"),
+                &mem,
+                &got,
+                false,
+            );
+        }
+    };
+    for input in [
+        "", "1.", "12.", "123.", "12", "1234", "<1>>", "<12>", "<12>>", "#ab,c,;", "#ab,c", "!1!",
+        "!1-", "!1-22!", "!12-3",
+    ] {
+        check(input);
+    }
+    for input in pieces(0xc0e8, 1500, COVERED2_PIECES, 8) {
+        check(leak(input));
+    }
+}
+
+// A covered rule whose last literal is shorter than the grammar's lookahead
+// of 8 (`f64`): a window that cuts `1.5e-3` must not take what it holds as
+// the number.
+grammar! {
+    grammar Covered3 {
+        #[stream]
+        pub file -> Vec<f64> =
+            items:fold(item, Vec::new, |mut v: Vec<f64>, i: f64| { v.push(i); v }) -> { items }
+
+        item -> f64 = v:fx -> { v } | "," -> { 0.0 }
+        fx -> f64 = f:f64 "x" -> { f }
+    }
+}
+
+#[test]
+fn a_covered_rule_around_a_number_the_window_cuts() {
+    for input in [
+        "1e5x",
+        "1e5x,2.5x",
+        "12x",
+        "1.5e-3x 2x",
+        "1.x",
+        "1e5",
+        "1.5e-x",
+    ] {
+        let mem = mem_text(&mut Covered3::parse_file(), input, Diagnose::default());
+        for (step, block) in [(1, 1), (2, 3), (BIG, BIG)] {
+            let mut ctx = ParseContext::<()>::default();
+            let got = Covered3::parse_file_reader(
+                Trickle::new(input.as_bytes(), step),
+                &mut ctx,
+                reading(block, BIG),
+            );
+            agree(
+                &format!("{input:?}, step {step}, block {block}"),
+                &mem,
+                &got,
+                false,
+            );
+        }
+        if input == "1.5e-3x 2x" {
+            assert_eq!(mem.as_ref().ok(), Some(&vec![1.5e-3, 2.0]));
+        }
+    }
+}
+
+// A byte-string literal the window cuts asks for more: the lookahead counted
+// `b"abcdef"` as one byte, so a stream that held `ab` of it took the failure
+// as final.
+grammar! {
+    grammar ByteLit {
+        input bytes;
+        #[stream]
+        pub file -> usize = n:fold(item, || 0usize, |n: usize, _i: ()| n + 1) -> { n }
+        item -> () = b"abcdef" -> { () } | "x" -> { () }
+    }
+}
+
+#[test]
+fn a_byte_string_literal_cut_by_the_window_reads_on() {
+    for (step, block) in [(1, 1), (2, 3), (4, 1), (BIG, BIG)] {
+        let mut ctx = ParseContext::<()>::default();
+        let got = ByteLit::parse_file_reader(
+            Trickle::new(b"xabcdefxabcdef", step),
+            &mut ctx,
+            reading(block, BIG),
+        );
+        assert_eq!(got.ok(), Some(4), "step {step}, block {block}");
+    }
+}

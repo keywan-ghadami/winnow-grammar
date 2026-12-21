@@ -35,6 +35,9 @@ fn walk(p: &ModelPattern, k: &mut usize) {
             let n = match lit {
                 syn::Lit::Str(s) => s.value().len(),
                 syn::Lit::Char(c) => c.value().len_utf8(),
+                // `b"…"`: counted as one byte, a literal cut by the end of
+                // the window failed for good and the stream did not read on.
+                syn::Lit::ByteStr(b) => b.value().len(),
                 _ => 1,
             };
             *k = (*k).max(n);
@@ -407,6 +410,9 @@ fn literal_only(p: &ModelPattern, rules: &[Rule], seen: &mut Vec<String>) -> Opt
         ModelPattern::Lit { lit, .. } => Some(match lit {
             syn::Lit::Str(s) => s.value().len(),
             syn::Lit::Char(c) => c.value().len_utf8(),
+            syn::Lit::ByteStr(b) => b.value().len(),
+            // A byte, or a literal whose length is not read here: one byte
+            // at the least.
             _ => 1,
         }),
         ModelPattern::SpanBinding(q, _, _) => literal_only(q, rules, seen),
