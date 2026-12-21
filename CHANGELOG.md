@@ -5,6 +5,14 @@
 
 ### Changed
 
+- **A long stream item read in short reads is parsed again a logarithmic
+  number of times (Nikaia #4538, ADR 27 §3).** A step that spans more than a
+  block reads on until as much again as it spans has arrived before it is
+  parsed again; it was parsed again after every read, and a pipe hands over
+  64 KiB a read. 32 MiB in reads of 64 KiB: 25 parses where there were 516;
+  a 57 MiB line through `cat file |`: 1.27 s to 0.066 s (0.055 s from the
+  file). A step under a block is parsed again after each read, as before.
+
 - **A run of fields in a lexical rule is one scan (Nikaia #4532, ADR 24
   §12c).** `F "\t" F "\t" F "\t"`, with `F` an unbound `until` of two or
   three single bytes (or a plain rule that is only that), was a search, a
