@@ -161,6 +161,7 @@ only those counts are the ones CI checks.
 | `fixed_profile` | runs of fixed-shape elements matched by index (ADR 24 §8): the 1BRC line with its temperature taken into the run, and dates |
 | `esc_profile` | a fold whose item has a cut `=>`, next to the same fold without one: whether a cut on the success path makes the input escape and the fold reload its position (Nikaia #3504) |
 | `find_profile` | a scan for one of two bytes, `until(";" \| "\n")`, over names of 9, 24 and 40 bytes: the field ends in the inline 16-byte head, in the next 16 bytes, or in the AVX2 search (`winnow-grammar-rt/src/rt/find.rs`) |
+| `emit_profile` | `_state.emit` from a row's action under `_reader_each` (ADR 28): no emit, one value a row, two - the second goes to the sink's cold path |
 
 `scripts/profile-cut.sh` and `scripts/profile-stream.sh` turn the counts of
 one revision into instructions per item, the tables of the ADRs. A new
