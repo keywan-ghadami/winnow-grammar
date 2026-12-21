@@ -5,6 +5,20 @@
 
 ### Changed
 
+- **A run of fields in a lexical rule is one scan (Nikaia #4532, ADR 24
+  §12c).** `F "\t" F "\t" F "\t"`, with `F` an unbound `until` of two or
+  three single bytes (or a rule that is only that), was a search, a literal
+  and, in a stream, two edges per field. It is now one `rt::fields` /
+  `rt::bytes::fields` call with the scan's static searcher
+  (`FindBytes::fields`: 16 bytes a compare on x86-64, one search per field
+  elsewhere) and one edge; a run the scan does not finish is parsed on as
+  written from the field it stopped in, so it fails where and how it did.
+  Fused in statement sequences, discarded sequence parsers and before the
+  indexed match of a fixed-shape run. Callgrind over 140.5 MB of the GIAB
+  HG002 VCF (Nikaia's `@stream` VCF classifier): 176.3 to 158.0 million
+  instructions, 882.5 to 791.0 a record; simulated mispredictions 474k to
+  616k.
+
 - **A stream may count no lines: `ParseContext::positions` (Nikaia #4412,
   ADR-grammar-variants-v1).** `winnow_grammar::Positions` (`Lines`, the
   default, and `Offsets`) says what an error's position says; a context
