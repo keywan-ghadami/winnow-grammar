@@ -870,7 +870,7 @@ fn collect_outside_lookahead(
 }
 
 /// Applies `f` to every sub-pattern of `p`, one level down.
-fn for_each_child(p: &ModelPattern, f: &mut impl FnMut(&ModelPattern)) {
+pub fn for_each_child(p: &ModelPattern, f: &mut impl FnMut(&ModelPattern)) {
     match p {
         ModelPattern::Cut(_)
         | ModelPattern::Fail { .. }

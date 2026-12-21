@@ -877,7 +877,9 @@ impl<'a> Codegen<'a> {
             Some(set) => self.generate_scan(&set),
             None => {
                 // The terminator is only looked for, never read.
-                let p = self.generate_parser_expr(terminator, is_lexical, true);
+                let p = self.with_covering(false, || {
+                    self.generate_parser_expr(terminator, is_lexical, true)
+                });
                 quote_spanned! {span=>
                     ::winnow::Parser::take(::winnow::combinator::repeat::<_, _, (), _, _>(0.., (
                         ::winnow::combinator::not(::winnow::combinator::peek(#p)),
@@ -1069,7 +1071,11 @@ impl<'a> Codegen<'a> {
             }
         }
 
-        self.builtin_call_parser(rule_path, &name_str, call_generics, args, is_lexical)
+        // A built-in may fail after its argument matched (`text` on bytes
+        // that are not UTF-8): the argument's successes are checked in full.
+        self.with_covering(self.covering.get() && args.is_empty(), || {
+            self.builtin_call_parser(rule_path, &name_str, call_generics, args, is_lexical)
+        })
     }
 
     /// A call of a template rule: its body inlined, with the parser
@@ -1152,14 +1158,18 @@ impl<'a> Codegen<'a> {
 
         let combined_lexical = is_lexical || target_rule.is_lexical || target_rule.name == "WS";
         // The inlined rule keeps its own label: what it is called is a
-        // property of the rule, not of where it was written out.
-        let body = self.generate_variants_body(
-            &inlined_variants,
-            &ret_type,
-            combined_lexical,
-            true,
-            target_rule.label.as_deref(),
-        );
+        // property of the rule, not of where it was written out. Inlined
+        // into a covered rule it is covered, unless it may fail late.
+        let covering = self.covering.get() && !super::edge::fails_late(target_rule);
+        let body = self.with_covering(covering, || {
+            self.generate_variants_body(
+                &inlined_variants,
+                &ret_type,
+                combined_lexical,
+                true,
+                target_rule.label.as_deref(),
+            )
+        });
         let inner_err_type = quote_spanned! {span=> ::winnow::error::ErrMode<__WgEr> };
         let input_var = &self.input_ident; // <-- NEW: use the defined identifier
 
@@ -1914,17 +1924,24 @@ impl<'a> Codegen<'a> {
                 let input_ty = self.input_ty();
                 quote_spanned! {span=> (|i: &mut #input_ty| ::winnow_grammar::rt::commit(i)) }
             }
-            ModelPattern::Recover { body, sync, .. } => self.recover_parser(body, sync, is_lexical),
+            ModelPattern::Recover { body, sync, .. } => {
+                self.with_covering(false, || self.recover_parser(body, sync, is_lexical))
+            }
             // Unbound, what `peek` matched is never read either.
+            // What lookahead matched lies past where it stops: checked in
+            // full wherever it stands (`edge::covered_rules`).
             ModelPattern::Peek(inner, _, _) => {
-                let p = self.generate_parser_expr(inner, is_lexical, is_discarded);
+                let p = self.with_covering(false, || {
+                    self.generate_parser_expr(inner, is_lexical, is_discarded)
+                });
                 quote_spanned! {span=>
                     ::winnow_grammar::rt::lookahead(::winnow::combinator::peek(#p))
                 }
             }
             // What `not` matched is never read: its alternatives may differ.
             ModelPattern::Not(inner, _) => {
-                let p = self.generate_parser_expr(inner, is_lexical, true);
+                let p = self
+                    .with_covering(false, || self.generate_parser_expr(inner, is_lexical, true));
                 quote_spanned! {span=>
                     ::winnow_grammar::rt::lookahead(::winnow::combinator::not(#p))
                 }

@@ -919,3 +919,123 @@ fn an_error_of_a_stream_renders_as_the_parse_in_memory_renders_it() {
     }
     assert!(compared > 100, "{compared}");
 }
+
+// --- Covered rules: edges recorded only where a parse can fail -------------
+//
+// A rule that cannot fail after its last byte matched records only its
+// failures (ADR 27 §3, *Covered rules*). These items mix such rules with the
+// ones that must still record their successes: an action that may fail
+// (`return Err`), a template with one, a call to a covered rule that ends in
+// a literal, `peek` and `not` around covered rules.
+
+grammar! {
+    grammar Covered {
+        #[stream]
+        pub file -> Vec<u32> =
+            items:fold(item, Vec::new, |mut v: Vec<u32>, i: u32| { v.push(i); v }) -> { items }
+
+        item -> u32 =
+            d:small "." -> { d }
+          | d:num -> { d + 1000 }
+          | "[" p:pair<u32, u32>(l=num, r=word) "]" -> { p.0 + p.1 }
+          | "<" v:checked<u32>(p=num) ">" -> { v }
+          | "{" w:word "}" -> { w }
+          | "?" peek(word) w:word -> { w + 2000 }
+          | "~" not(word) w:num -> { w + 3000 }
+          | "=" p:pick -> { p }
+          | "/" p:pick_t -> { p }
+
+        // `small` fails after its digits matched; inside `pick` a buffer
+        // ending in the middle of the digits must still ask for more.
+        pick -> u32 = d:small -> { d } | "1" -> { 7 }
+        pick_t -> u32 = d:odd<u32>(p=one) -> { d } | "1" -> { 9 }
+        one -> u32 = "1" -> { 1 }
+        odd<T>(p: Rule<T>) -> u32 =
+            _o:p d:digit1 -> {
+                if d.len() % 2 == 0 {
+                    return Err(::winnow::error::ErrMode::Backtrack(
+                        <__WgEr as ::winnow_grammar::error::Diagnostics>::external(input, "even"),
+                    ));
+                }
+                d.len() as u32
+            }
+
+        small -> u32 =
+            d:digit1 -> {
+                if d.len() > 2 || d.len() % 2 == 0 {
+                    return Err(::winnow::error::ErrMode::Backtrack(
+                        <__WgEr as ::winnow_grammar::error::Diagnostics>::external(input, "more than two digits"),
+                    ));
+                }
+                d.parse().unwrap()
+            }
+        num -> u32 = d:digit1 -> { d.len() as u32 }
+        word -> u32 = w:raw_ident ";" -> { w.len() as u32 }
+        pair<S, E>(l: Rule<S>, r: Rule<E>) -> (S, E) = a:l "," b:r -> { (a, b) }
+        checked<T>(p: Rule<T>) -> T =
+            v:p ";" -> {
+                if false {
+                    return Err(::winnow::error::ErrMode::Backtrack(
+                        <__WgEr as ::winnow_grammar::error::Diagnostics>::external(input, "never"),
+                    ));
+                }
+                v
+            }
+    }
+}
+
+const COVERED_PIECES: &[&str] = &[
+    "1", "12", "123", ".", "[", "]", ",", "<", ">", ";", "{", "}", "?", "~", "ab", "x", " ", "\n",
+    "=", "=1", "=12", "=123", "/1", "/12", "/123", "12.", "[1,ab;]", "<12;>", "{ab;}", "?ab;",
+    "~12", "~ab;",
+];
+
+fn covered_check(input: &'static str) {
+    let mem = mem_text(&mut Covered::parse_file(), input, Diagnose::default());
+    for (step, block) in [(1, 1), (2, 3), (7, 1), (BIG, BIG)] {
+        let mut ctx = ParseContext::<()>::default();
+        let got = Covered::parse_file_reader(
+            Trickle::new(input.as_bytes(), step),
+            &mut ctx,
+            reading(block, BIG),
+        );
+        agree(
+            &format!("{input:?}, step {step}, block {block}"),
+            &mem,
+            &got,
+            false,
+        );
+    }
+}
+
+#[test]
+fn covered_rules_agree_with_the_parse_in_memory() {
+    for input in [
+        "",
+        "12. 123 [1,ab;] <12;> {ab;} ?ab; ~12",
+        "123.",
+        "12",
+        "[1,ab",
+        "[1,ab;",
+        "<12>",
+        "<12;",
+        "{ab}",
+        "{ab;",
+        "?ab",
+        "~ab;",
+        "~ab",
+        "=1",
+        "=12",
+        "=123",
+        "/1",
+        "/12",
+        "/123 =1",
+        "/12",
+        "/1234",
+    ] {
+        covered_check(input);
+    }
+    for input in pieces(0xc0e7, 1500, COVERED_PIECES, 8) {
+        covered_check(leak(input));
+    }
+}

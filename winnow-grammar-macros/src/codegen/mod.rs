@@ -152,6 +152,12 @@ pub struct Codegen<'a> {
     /// Whether an item of a stream may record a failure past its end, and
     /// the parsers note how far failures reach (`edge::reaches`).
     pub reach: bool,
+    /// The rules whose tracked copy checks only failures
+    /// (`edge::covered_rules`, ADR 27 §3, *Covered rules*).
+    pub covered_rules: std::collections::HashSet<String>,
+    /// Whether the parser being written stands in a covered rule's body,
+    /// where `edge` checks only failures.
+    pub covering: std::cell::Cell<bool>,
 }
 
 impl Codegen<'_> {
@@ -469,6 +475,14 @@ impl<'a> Codegen<'a> {
             std::collections::HashSet::new()
         };
         let reach = edge::reaches(grammar, &streams);
+        let covered_rules = if dual {
+            edge::covered_rules(grammar, &tracked_rules, &streams)
+        } else if all_edges && streams.any() {
+            let all = grammar.rules.iter().map(|r| r.name.to_string()).collect();
+            edge::covered_rules(grammar, &all, &streams)
+        } else {
+            std::collections::HashSet::new()
+        };
         Self {
             streams,
             streaming: std::cell::Cell::new(all_edges),
@@ -487,6 +501,8 @@ impl<'a> Codegen<'a> {
             tracked_rules,
             edge_k: edge::lookahead(grammar),
             reach,
+            covered_rules,
+            covering: std::cell::Cell::new(false),
             grammar,
             user_rules,
             input_ident: format_ident!("input", span = Span::call_site()),
@@ -507,7 +523,7 @@ impl<'a> Codegen<'a> {
             .grammar
             .rules
             .iter()
-            .map(|r| self.generate_rule(r))
+            .map(|r| self.generate_covered(r))
             .collect();
         let tracked: Vec<TokenStream> = if self.dual {
             self.streaming.set(true);
@@ -516,7 +532,7 @@ impl<'a> Codegen<'a> {
                 .rules
                 .iter()
                 .filter(|r| self.tracked_rules.contains(&r.name.to_string()))
-                .map(|r| self.generate_rule(r))
+                .map(|r| self.generate_covered(r))
                 .collect();
             self.streaming.set(false);
             tracked
@@ -524,6 +540,12 @@ impl<'a> Codegen<'a> {
             Vec::new()
         };
         (rules, tracked)
+    }
+
+    /// `rule`, with only its failures checked where it is a covered rule.
+    fn generate_covered(&self, rule: &winnow_grammar_model::model::Rule) -> TokenStream {
+        let covered = self.covered_rules.contains(&rule.name.to_string());
+        self.with_covering(covered, || self.generate_rule(rule))
     }
 
     /// The whitespace skip `WS` the generated parsers call between tokens:

@@ -217,6 +217,36 @@ codegen unit: `stream_profile` `stream` 52.7M / 63.3M -> 51.7M / 50.3M,
 instructions without it; an out-of-line diagnosing pass (`#[cold]`) and
 `#[inline(never)]` on the tracked copy were measured and left out.
 
+**Covered rules (2026-12-21).** Wrapping every node costs a check per node
+and item, and most of those checks only repeat one made further out: a
+success that ends inside a rule is followed by more of that rule, which is
+checked in its turn. A rule is *covered* when it is reached by the stream,
+is not `WS`, not a template, not on the stream's path, and cannot fail after
+its last byte matched: no action, alternative action or fold closure in it
+may return an error (a `?`, a `return`, an `Err`, or a macro other than the
+ones that only build a value or panic; `edge::may_fail`). Inside a covered
+rule every wrapper notes only failures (`rt::edge_exact`,
+`rt::edge_reach_exact`). The argument: a success kept on the parse's path
+ends at or before the end of the call that holds it, and that call is
+checked in full where an uncovered rule calls it; a success that is
+abandoned is abandoned because something after it failed, and that failure
+began at or after its end and is noted. Neither holds where a match is
+thrown away for a reason other than a failure after it, so these are
+generated as before, with full wrappers: what `peek` and `not` look at, the
+terminator of `until`'s fallback, `recover`, a built-in with arguments
+(`text(..)`, `dec(..)`, which may fail after the argument matched), and the
+body of a template that may fail late. A call from an uncovered rule to a
+covered one is wrapped fully, or only for failures when every success of
+the callee ends in at least `k` bytes of literals (`edge::exact_tail`), the
+case of `tests/stream_item_at_end_test.rs`. The `reach` updates are those
+of before: failures are still noted. `tests/stream_test.rs`
+(`covered_rules_agree_with_the_parse_in_memory`) reads a byte at a time a
+grammar with a fallible action and a template that fail after a match that
+ends at the window's end; with `edge::fails_late` answering `false` it
+fails. Nikaia's `benches/vcf/grammar.nika` (200 000 records, with the
+whitespace skip of an empty `WS` left out): 152.2M -> 141.3M instructions,
+the same output.
+
 ### The path
 
 `#[stream]` marks a rule that reaches one `fold(ITEM, init, step)`: the rule
