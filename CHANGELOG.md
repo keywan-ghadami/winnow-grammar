@@ -5,6 +5,15 @@
 
 ### Changed
 
+- **An emitted value is held in the parse loop, a second one out of it.**
+  `Emitting::emit` and `Sink::push` are inlined into the rule that emits,
+  and `Sink::push` keeps its rare second value (`more`) in a cold,
+  out-of-line `push_more`, so the common step is one store and a test.
+  Measured with callgrind on Nikaia's VCF bench grammar (56,649 records):
+  the grammar with `until(...; max:)` on REF/ALT runs 453k instructions
+  fewer (49,225,314 to 48,771,823); the grammar without them is within
+  0.1% (47,864,418 to 47,921,124). No parse changes.
+
 - **An empty `WS` is skipped nowhere (Nikaia #4532).** A grammar whose
   `WS` is one alternative that matches nothing and does nothing
   (`WS = empty`, `rule WS = "" -> { }`) says it has no trivia, yet every
