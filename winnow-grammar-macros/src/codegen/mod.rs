@@ -1,5 +1,6 @@
 pub mod edge;
 pub mod expr;
+pub mod fields;
 pub mod fixed;
 pub mod rule;
 pub mod stream;

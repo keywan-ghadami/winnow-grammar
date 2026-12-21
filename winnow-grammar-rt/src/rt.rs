@@ -354,6 +354,29 @@ pub fn scan_to_bytes<'a, Cx: crate::Ctx, E, F: FindBytes>(
         Ok(unsafe { take_to_hit(input, end) })
     }
 }
+
+/// `until(S) sep` repeated `n` times, where `sep` is one of the single bytes
+/// of `S` and the until's value is not used (Nikaia #4532): one scan with the
+/// set's searcher that counts the `sep`s and consumes the fields it found,
+/// up to the first other byte of `S` or the end. Never fails; it yields how
+/// many fields it consumed, and the generated code parses the rest of the run
+/// as written, from the start of the field it stopped in, so a run that does
+/// not hold `n` fields fails where and how the unfused one does.
+#[inline]
+pub fn fields<'a, Cx: crate::Ctx, E, F: FindBytes>(
+    find: &'static F,
+    sep: u8,
+    n: usize,
+) -> impl FnMut(&mut ParseInputOf<'a, Cx>) -> Result<usize, ErrMode<E>> {
+    move |input| {
+        let (end, m) = find.fields(rest(input).as_bytes(), sep, n);
+        // SAFETY: `end` is 0 or just past `sep`, an ASCII byte: a character
+        // boundary.
+        unsafe { take_on_boundary(input, end) };
+        Ok(m)
+    }
+}
+
 /// How `parse_<rule>_pieces` runs the pieces of a `par_fold` rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Parallelism {

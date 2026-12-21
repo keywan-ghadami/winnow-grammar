@@ -259,6 +259,21 @@ pub fn scan_to_bytes<'a, Cx: crate::Ctx, E, F: super::FindBytes>(
     }
 }
 
+/// [`super::fields`] over bytes.
+#[inline]
+pub fn fields<'a, Cx: crate::Ctx, E, F: super::FindBytes>(
+    find: &'static F,
+    sep: u8,
+    n: usize,
+) -> impl FnMut(&mut ParseBytesOf<'a, Cx>) -> Result<usize, ErrMode<E>> {
+    move |input| {
+        let (end, m) = find.fields(rest(input), sep, n);
+        // SAFETY: `end` is 0 or just past a byte of the input.
+        unsafe { take_in_bounds(input, end) };
+        Ok(m)
+    }
+}
+
 /// [`super::class`] over bytes: a run of an ASCII class, yielding `&'a str`
 /// as it does in a text grammar - by construction, not by a check (D2).
 pub fn class<'a, Cx: crate::Ctx, E: RtError<'a, Cx, &'a [u8]>>(

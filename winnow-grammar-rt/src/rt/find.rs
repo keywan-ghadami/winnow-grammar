@@ -35,6 +35,94 @@ use std::sync::OnceLock;
 pub trait FindBytes: Sync {
     /// The first position in `hay` whose byte is in the set.
     fn find(&self, hay: &[u8]) -> Option<usize>;
+
+    /// Up to `n` fields of `hay`, each ended by `sep`, one of the set's
+    /// bytes: `(end, m)`, the `m` fields found and the position just after
+    /// the last one's `sep` (0 when there is none). It stops at the first
+    /// byte of the set that is not `sep`, or at the end of `hay`, with fewer
+    /// than `n`: the run `until(S) sep` repeated `n` times, fused into one
+    /// scan (Nikaia #4532).
+    fn fields(&self, hay: &[u8], sep: u8, n: usize) -> (usize, usize) {
+        fields_by(|h| self.find(h), hay, sep, n)
+    }
+}
+
+/// [`FindBytes::fields`], one search per field.
+#[inline(always)]
+fn fields_by(
+    find: impl Fn(&[u8]) -> Option<usize>,
+    hay: &[u8],
+    sep: u8,
+    n: usize,
+) -> (usize, usize) {
+    let mut end = 0;
+    let mut m = 0;
+    while m < n {
+        match find(&hay[end..]) {
+            Some(at) if hay[end + at] == sep => {
+                end += at + 1;
+                m += 1;
+            }
+            _ => break,
+        }
+    }
+    (end, m)
+}
+
+/// [`FindBytes::fields`] on x86-64: the hits of 16 bytes at a time taken
+/// from one SSE2 compare, so that a field of a few bytes costs a bit of a
+/// mask rather than a search; a chunk without a hit hands the rest to `find`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn fields_chunked<const N: usize>(
+    splat: &[[u8; 16]; N],
+    find: impl Fn(&[u8]) -> Option<usize>,
+    hay: &[u8],
+    sep: u8,
+    n: usize,
+) -> (usize, usize) {
+    let mut end = 0;
+    let mut m = 0;
+    let mut at = 0;
+    if n == 0 {
+        return (0, 0);
+    }
+    loop {
+        let found = match hay.get(at..).and_then(<[u8]>::first_chunk::<16>) {
+            Some(chunk) => {
+                let mut mask = hits(splat, chunk);
+                if mask != 0 {
+                    while mask != 0 {
+                        let i = at + mask.trailing_zeros() as usize;
+                        if hay[i] != sep {
+                            return (end, m);
+                        }
+                        end = i + 1;
+                        m += 1;
+                        if m == n {
+                            return (end, m);
+                        }
+                        mask &= mask - 1;
+                    }
+                    at += 16;
+                    continue;
+                }
+                find(&hay[at + 16..]).map(|i| at + 16 + i)
+            }
+            None => find(&hay[at..]).map(|i| at + i),
+        };
+        match found {
+            Some(i) if hay[i] == sep => {
+                end = i + 1;
+                m += 1;
+                if m == n {
+                    return (end, m);
+                }
+                at = end;
+            }
+            _ => return (end, m),
+        }
+    }
 }
 
 /// Two bytes, for a `static` the generated code builds with [`FindBytes2::new`].
@@ -94,6 +182,11 @@ impl FindBytes for FindBytes2 {
         }
         self.find_far(hay)
     }
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn fields(&self, hay: &[u8], sep: u8, n: usize) -> (usize, usize) {
+        fields_chunked(&self.splat, |h| self.find(h), hay, sep, n)
+    }
 }
 
 /// Three bytes, as [`FindBytes2`].
@@ -151,6 +244,11 @@ impl FindBytes for FindBytes3 {
             return Some(found);
         }
         self.find_far(hay)
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn fields(&self, hay: &[u8], sep: u8, n: usize) -> (usize, usize) {
+        fields_chunked(&self.splat, |h| self.find(h), hay, sep, n)
     }
 }
 
@@ -262,6 +360,89 @@ mod tests {
                 memchr::memchr3(b';', b'\n', b'\r', &h),
                 "{h:?}"
             );
+        }
+    }
+
+    /// Haystacks of fields: every length up to past two AVX2 vectors, made
+    /// of fields of 0 to 40 bytes ended by `;`, with now and then a `\n` or
+    /// `\r` among them.
+    fn field_haystacks() -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as usize
+        };
+        for len in 0..100usize {
+            for _ in 0..20 {
+                let mut h = Vec::with_capacity(len);
+                let mut field = next() % 41;
+                while h.len() < len {
+                    if field == 0 {
+                        h.push(match next() % 12 {
+                            0 => b'\n',
+                            1 => b'\r',
+                            _ => b';',
+                        });
+                        field = [0, 1, 2, 5, 15, 16, 17, 40][next() % 8];
+                    } else {
+                        h.push(b'a' + (next() % 23) as u8);
+                        field -= 1;
+                    }
+                }
+                out.push(h);
+            }
+        }
+        out
+    }
+
+    /// The fields a `memchr` search finds, one search per field.
+    fn fields_by_memchr(
+        find: impl Fn(&[u8]) -> Option<usize>,
+        hay: &[u8],
+        sep: u8,
+        n: usize,
+    ) -> (usize, usize) {
+        let (mut end, mut m) = (0, 0);
+        while m < n {
+            match find(&hay[end..]) {
+                Some(at) if hay[end + at] == sep => {
+                    end += at + 1;
+                    m += 1;
+                }
+                _ => break,
+            }
+        }
+        (end, m)
+    }
+
+    #[test]
+    fn two_counts_the_fields_memchr2_finds() {
+        static FIND: FindBytes2 = FindBytes2::new(b';', b'\n');
+        for h in field_haystacks() {
+            for n in [0, 1, 2, 3, 7, 100] {
+                assert_eq!(
+                    FIND.fields(&h, b';', n),
+                    fields_by_memchr(|h| memchr::memchr2(b';', b'\n', h), &h, b';', n),
+                    "{n} fields of {h:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn three_counts_the_fields_memchr3_finds() {
+        static FIND: FindBytes3 = FindBytes3::new(b';', b'\n', b'\r');
+        for h in field_haystacks() {
+            for n in [0, 1, 2, 3, 7, 100] {
+                assert_eq!(
+                    FIND.fields(&h, b';', n),
+                    fields_by_memchr(|h| memchr::memchr3(b';', b'\n', b'\r', h), &h, b';', n),
+                    "{n} fields of {h:?}"
+                );
+            }
         }
     }
 }
