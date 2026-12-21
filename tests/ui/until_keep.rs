@@ -14,6 +14,37 @@ grammar! {
     }
 }
 
+// A cut in the rule of the `until` does not hold for its caller: after
+// `HEAD` returned, `"!"` fails and `LINE` goes back to its second
+// alternative, which reads the line without what `HEAD` dropped.
+grammar! {
+    grammar Caller {
+        #[stream]
+        pub file -> usize = n:fold(LINE, || 0usize, |n: usize, _l: ()| n + 1) -> { n }
+        LINE -> () = HEAD "!" "\n" -> { () } | until("\n") "\n" -> { () }
+        HEAD -> () = "#" => until("\n"; keep: 4) -> { () }
+    }
+}
+
+// A cut before a `?` does not hold inside it: the `?` catches the failure of
+// `"!"` and goes back to before the `until`.
+grammar! {
+    grammar Inside {
+        #[stream]
+        pub file -> usize = n:fold(LINE, || 0usize, |n: usize, _l: ()| n + 1) -> { n }
+        LINE -> () = "#" => (until("\n"; keep: 4) "!")? until("\n") "\n" -> { () }
+    }
+}
+
+// A lookahead goes back by design.
+grammar! {
+    grammar Look {
+        #[stream]
+        pub file -> usize = n:fold(LINE, || 0usize, |n: usize, _l: ()| n + 1) -> { n }
+        LINE -> () = "#" => peek(until("\n"; keep: 4)) until("\n") "\n" -> { () }
+    }
+}
+
 // `keep: 0` keeps nothing.
 grammar! {
     grammar Zero {

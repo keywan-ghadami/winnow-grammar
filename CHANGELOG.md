@@ -154,10 +154,13 @@
   rest of a field longer than the buffer is dropped as it arrives, so a
   line of 4 MiB reads through a `max_frame` of 4 KiB and the lines after
   it keep their offsets, spans, lines and columns in the whole input
-  (`tests/until_keep_stream_test.rs`). In a stream grammar a `keep:`
-  needs a cut `=>` before it or right after it, or the grammar does not
-  compile: a failure that backtracked into the dropped bytes would read
-  the field without them.
+  (`tests/until_keep_stream_test.rs`); the lines a dropped field held are
+  counted. In a stream grammar no failure after a `keep:` may backtrack
+  into the dropped bytes, or the grammar does not compile: the `until`
+  needs a cut `=>` before it in its sequence or right after it, outside
+  any `?`, `*`, `+` or alternative it could fail back to, and a rule that
+  ends in one is called the same way - a backtrack would read the field
+  without them.
 
 - **A run that stops at an ASCII class is one word scan (Nikaia #3468).** A
   character loop whose only terminator is a class built-in - `(not(digit)

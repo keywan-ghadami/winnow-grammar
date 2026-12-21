@@ -56,6 +56,12 @@ pub trait Holes: Default + 'static {
     fn get(&self) -> (usize, usize);
     /// Sets the hole.
     fn set(&mut self, hole: (usize, usize));
+    /// The `\n` the hole holds, and the stream offset after the last of
+    /// them, or `usize::MAX` without one: what an `until` whose terminator
+    /// is not `\n` dropped of other lines, so that lines stay counted.
+    fn newlines(&self) -> (usize, usize);
+    /// Sets what [`Holes::newlines`] says.
+    fn set_newlines(&mut self, newlines: (usize, usize));
 }
 
 /// **The hole a step's origin carries** (ADR 31): nothing in a buffer that
@@ -115,16 +121,32 @@ impl Holes for NoDrops {
     fn set(&mut self, hole: (usize, usize)) {
         debug_assert!(hole.0 == usize::MAX, "a buffer without drops got a hole");
     }
+
+    #[inline(always)]
+    fn newlines(&self) -> (usize, usize) {
+        (0, usize::MAX)
+    }
+
+    #[inline(always)]
+    fn set_newlines(&mut self, newlines: (usize, usize)) {
+        debug_assert!(newlines.0 == 0, "a buffer without drops got a hole");
+    }
 }
 
 /// [`Holes`] of a grammar with an `until(t; keep: n)`.
 #[derive(Debug, Clone, Copy)]
 #[doc(hidden)]
-pub struct Drops(usize, usize);
+pub struct Drops {
+    hole: (usize, usize),
+    newlines: (usize, usize),
+}
 
 impl Default for Drops {
     fn default() -> Self {
-        Drops(usize::MAX, 0)
+        Drops {
+            hole: (usize::MAX, 0),
+            newlines: (0, usize::MAX),
+        }
     }
 }
 
@@ -134,12 +156,22 @@ impl Holes for Drops {
 
     #[inline(always)]
     fn get(&self) -> (usize, usize) {
-        (self.0, self.1)
+        self.hole
     }
 
     #[inline(always)]
     fn set(&mut self, hole: (usize, usize)) {
-        (self.0, self.1) = hole;
+        self.hole = hole;
+    }
+
+    #[inline(always)]
+    fn newlines(&self) -> (usize, usize) {
+        self.newlines
+    }
+
+    #[inline(always)]
+    fn set_newlines(&mut self, newlines: (usize, usize)) {
+        self.newlines = newlines;
     }
 }
 
@@ -269,20 +301,28 @@ impl<H: Holes> Buf<H> {
     }
 
     /// Drops the first `k` bytes, counting the lines in them if `lines`.
-    /// A hole they reach goes with them: the hole holds no `\n`.
+    /// A hole they reach goes with them, and the lines it holds.
     pub(crate) fn drop_front(&mut self, k: usize, lines: bool) {
         let gone = &self.data[..k];
         if lines {
             self.lines += count_lines(gone);
         }
         let (h, d) = self.hole();
-        if let Some(i) = memchr::memrchr(b'\n', gone) {
-            self.line_start = self.dropped + i + 1 + if i >= h { d } else { 0 };
+        let (hole_lines, after_hole_line) = self.hole.newlines();
+        match memchr::memrchr(b'\n', gone) {
+            Some(i) if i >= h => self.line_start = self.dropped + i + 1 + d,
+            _ if k >= h && after_hole_line != usize::MAX => self.line_start = after_hole_line,
+            Some(i) => self.line_start = self.dropped + i + 1,
+            None => {}
         }
         self.dropped += k;
         if k >= h {
+            if lines {
+                self.lines += hole_lines;
+            }
             self.dropped += d;
             self.hole.set((usize::MAX, 0));
+            self.hole.set_newlines((0, usize::MAX));
         } else if h != usize::MAX {
             self.hole.set((h - k, d));
         }
@@ -309,17 +349,26 @@ impl<H: Holes> Buf<H> {
         if at < h {
             return lines.excerpt(offset);
         }
-        let i = at.saturating_sub(d).max(h);
-        let mut e = lines.excerpt(self.dropped + i)?;
-        if memchr::memchr(b'\n', &self.data[h..i]).is_none() {
-            let start = match memchr::memrchr(b'\n', &self.data[..h]) {
+        // Past the hole: the bytes after it, with the lines before it and
+        // in it counted, and the line beginning in the hole or before it -
+        // shown from the hole on, as a line whose start is gone.
+        let before = &self.data[..h];
+        let (hole_lines, after_hole_line) = self.hole.newlines();
+        let line_start = if after_hole_line != usize::MAX {
+            after_hole_line
+        } else {
+            match memchr::memrchr(b'\n', before) {
                 Some(n) => self.dropped + n + 1,
                 None => self.line_start,
-            };
-            e.column = offset - start + 1;
-            e.truncated = true;
-        }
-        Some(e)
+            }
+        };
+        let after = Lines {
+            bytes: &self.data[h..self.filled],
+            dropped: self.dropped + h + d,
+            lines: self.lines + count_lines(before) + hole_lines,
+            line_start,
+        };
+        after.excerpt(offset.max(after.dropped))
     }
 
     /// The hole ([`Buf::skip_through`]): its index and length, or
@@ -346,6 +395,9 @@ impl<H: Holes> Buf<H> {
     ) -> std::io::Result<Skipped> {
         debug_assert!(self.hole.get().0 == usize::MAX && from <= self.filled);
         let mut gone = 0;
+        // The lines dropped: `\n` is not among the terminators of an
+        // `until(";"; keep: n)`, and the lines after it are counted on.
+        let mut newlines = (0, usize::MAX);
         let out = loop {
             let region = &self.data[from..self.filled];
             let (mut cut, found) = match spec.find(region) {
@@ -367,6 +419,11 @@ impl<H: Holes> Buf<H> {
                     }
                     cut = e.valid_up_to();
                 }
+            }
+            let dropped = &self.data[from..from + cut];
+            if let Some(j) = memchr::memrchr(b'\n', dropped) {
+                newlines.0 += count_lines(dropped);
+                newlines.1 = self.dropped + from + gone + j + 1;
             }
             self.data.copy_within(from + cut..self.filled, from);
             self.filled -= cut;
@@ -392,6 +449,7 @@ impl<H: Holes> Buf<H> {
                 Err(e) => {
                     if gone > 0 {
                         self.hole.set((from, gone));
+                        self.hole.set_newlines(newlines);
                     }
                     return Err(e);
                 }
@@ -399,6 +457,7 @@ impl<H: Holes> Buf<H> {
         };
         if gone > 0 {
             self.hole.set((from, gone));
+            self.hole.set_newlines(newlines);
         }
         self.scanned = self.scanned.min(from);
         self.newline = self.newline.filter(|&i| i < from);

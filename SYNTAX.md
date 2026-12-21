@@ -878,8 +878,12 @@ rule T = "bool"
   first `n` bytes (in text, never a split character); the rest up to the
   terminator is consumed. In a stream the rest of a field longer than the
   stream holds is dropped as it arrives, so a line of any length costs its
-  head. There a `keep:` stands behind a cut `=>` in its alternative or right
-  before one, so that nothing backtracks into the dropped bytes; without it
+  head. There no failure after a `keep:` may backtrack into the dropped
+  bytes: the `until` stands behind a cut `=>` in its sequence or right
+  before one, outside any `?`, `*`, `+` or alternative it could fail back
+  to, and not in `peek`, `not` or `recover`; a rule that ends in one is
+  called the same way where a failure after the call could go back to an
+  alternative. A failure nothing catches only ends the parse. Without it
   the grammar does not compile. `keep: 0` is refused (ADR 31).
 - **`count(pattern)`**: Returns the number of times `pattern` matched (as `usize`).
 - **`eof`**: Succeeds only at the end of the input.

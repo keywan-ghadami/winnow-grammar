@@ -1038,7 +1038,7 @@ pub struct Stream<
     /// an error: `max_frame` plus the grammar's own lookahead.
     lookahead: usize,
     max_frame: usize,
-    /// [`Reading::read_on`]: a step that spans more than a block reads on
+    /// [`Reading::read_on`](super::Reading::read_on): a step that spans more than a block reads on
     /// before it is parsed again ([`Stream::read_on`]).
     read_on: bool,
     buf: B,
@@ -2403,7 +2403,7 @@ impl<
     /// of its length; reading as much again as it spans makes that a
     /// logarithmic number of parses. A short step, a line typed at a
     /// terminal, is parsed again after one read, as it arrives; so is every
-    /// step where [`Reading::read_on`] is off.
+    /// step where [`Reading::read_on`](super::Reading::read_on) is off.
     fn read_on(&mut self, before: usize, more: usize) -> Result<(), ParseError> {
         if WHOLE || R::DEFER || !self.read_on || more <= self.block {
             return Ok(());

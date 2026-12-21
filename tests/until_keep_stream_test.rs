@@ -88,6 +88,50 @@ grammar! {
     }
 }
 
+// The `until` in a rule of its own: the cut that keeps the parse from going
+// back into the dropped bytes is at the call (ADR 31), and the alternatives
+// of `LINE` are tried before anything is dropped.
+grammar! {
+    grammar Called {
+        #[stream]
+        pub file -> Vec<String> =
+            v:fold(LINE, Vec::new, |mut v: Vec<String>, l: String| { v.push(l); v }) -> { v }
+
+        LINE -> String =
+            h:HEAD => "\n" -> { format!("head {h}") }
+          | w:text(until("\n")) @ s "\n" -> { format!("word {w} {s:?}") }
+
+        HEAD -> &'a str = "#" h:text(until("\n"; keep: 4)) -> { h }
+    }
+}
+
+// A line too long for `max:` falls to the next alternative without making
+// the stream read it whole, and the `keep:` there drops it.
+grammar! {
+    grammar Either {
+        #[stream]
+        pub file -> Vec<String> =
+            v:fold(LINE, Vec::new, |mut v: Vec<String>, l: String| { v.push(l); v }) -> { v }
+
+        LINE -> String =
+            w:text(until("\n"; max: 16)) "\n" -> { format!("short {w}") }
+          | not(eof) h:text(until("\n"; keep: 8)) => "\n" -> { format!("long {h}") }
+    }
+}
+
+// A field that ends at `;` may hold lines: the lines after it are counted
+// on, with the ones it dropped. The `eof` after the fold fails back to
+// before an item only to end the parse, so the `keep:` compiles.
+grammar! {
+    grammar Semi {
+        #[stream]
+        pub file -> usize =
+            v:fold(ITEM, || 0usize, |n: usize, _h: ()| n + 1) eof -> { v }
+
+        ITEM -> () = "#" => until(";"; keep: 2) ";" -> { () } | "ok" ";" -> { () }
+    }
+}
+
 const FRAME: usize = 1 << 12;
 
 fn reading() -> Reading {
@@ -199,4 +243,90 @@ fn bytes_drop_too() {
         state: ParseContext::<()>::default(),
     });
     assert_eq!(mem.ok(), Some(got));
+}
+
+#[test]
+fn a_keep_in_a_called_rule_cut_at_the_call_drops_too() {
+    let tail = b"\nab\n#cd\n";
+    for len in [0, 3, 100, FRAME * 3 + 5, 1 << 20] {
+        let mut ctx = ParseContext::<()>::default();
+        let got = Called::parse_file_reader(Long::new(b"#", len, tail, 4096), &mut ctx, reading())
+            .unwrap_or_else(|e| panic!("len {len}: {e:?}"));
+        let head: String = (0..len.min(4))
+            .map(|i| (b'a' + (i % 26) as u8) as char)
+            .collect();
+        let at = 1 + len + 1;
+        assert_eq!(
+            got,
+            vec![
+                format!("head {head}"),
+                format!("word ab {:?}", at..at + 2),
+                "head cd".to_string(),
+            ],
+            "len {len}"
+        );
+        if len < 1 << 16 {
+            let whole = in_memory(&mut Long::new(b"#", len, tail, 4096));
+            let mem = Called::parse_file().parse_next(&mut ParseInput {
+                input: LocatingSlice::new(std::str::from_utf8(&whole).unwrap()),
+                state: ParseContext::<()>::default(),
+            });
+            assert_eq!(mem.ok(), Some(got), "len {len}");
+        }
+    }
+}
+
+#[test]
+fn a_line_over_max_falls_to_a_keep_that_drops_it() {
+    for len in [1, 16, 17, FRAME * 2, 1 << 20] {
+        let mut ctx = ParseContext::<()>::default();
+        let got =
+            Either::parse_file_reader(Long::new(b"", len, b"\nab\n", 4096), &mut ctx, reading())
+                .unwrap_or_else(|e| panic!("len {len}: {e:?}"));
+        let line: String = (0..len).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+        let first = if len <= 16 {
+            format!("short {line}")
+        } else {
+            format!("long {}", &line[..8])
+        };
+        assert_eq!(got, vec![first, "short ab".to_string()], "len {len}");
+        if len < 1 << 16 {
+            let whole = in_memory(&mut Long::new(b"", len, b"\nab\n", 4096));
+            let mem = Either::parse_file().parse_next(&mut ParseInput {
+                input: LocatingSlice::new(std::str::from_utf8(&whole).unwrap()),
+                state: ParseContext::<()>::default(),
+            });
+            assert_eq!(mem.ok(), Some(got), "len {len}");
+        }
+    }
+}
+
+#[test]
+fn the_lines_a_drop_held_are_counted() {
+    let mut field = Vec::new();
+    for _ in 0..3000 {
+        field.extend(b"abcdefghi\n");
+    }
+    // The error on a line after the field, and on the field's last line.
+    for (between, tail) in [(&b"\n"[..], &b"ok;\n bad;"[..]), (b"", b"tail;ok; bad")] {
+        let mut line = b"#".to_vec();
+        line.extend(&field);
+        line.extend(between);
+        line.extend(tail);
+        let whole = line.clone();
+        let mem = Semi::parse_file().parse_next(&mut ParseInput {
+            input: LocatingSlice::new(std::str::from_utf8(&whole).unwrap()),
+            state: ParseContext::<()>::default(),
+        });
+        let mem = mem.unwrap_err();
+        let want = mem.line_column(&whole);
+        for step in [7, 256, 4096] {
+            let mut ctx = ParseContext::<()>::default();
+            let e = Semi::parse_file_reader(Long::new(&line, 0, b"", step), &mut ctx, reading())
+                .unwrap_err();
+            assert_eq!(e.offset, mem.offset, "step {step}");
+            let x = e.excerpt.as_ref().expect("the stream kept the line");
+            assert_eq!((x.line, x.column), want, "step {step}: {x:?}");
+        }
+    }
 }

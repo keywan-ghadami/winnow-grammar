@@ -4,8 +4,10 @@
 **Tests:** `tests/until_limit_test.rs` (in memory, text and bytes, the scans
 the terminators take), `tests/until_keep_stream_test.rs` (a stream: a line of
 4 MiB through a frame of 4 KiB, `\r\n`, invalid UTF-8 in the dropped part,
-`max:` in a stream, bytes), `tests/ui/until_keep.rs` (the cut a `keep:`
-needs, `keep: 0`).
+`max:` in a stream, a `max:` that falls to a `keep:`, a `keep:` in a rule
+of its own, the lines a drop held, bytes), `tests/ui/until_keep.rs` (the
+cut a `keep:` needs - in its alternative, at a call of its rule, outside a
+`?` and a lookahead - and `keep: 0`).
 **Raised by:** Nikaia #4528 (*Does a stream grammar read on past an item
 longer than its cap?*). A VCF file may hold a `#CHROM` line of 300 MiB; a
 stream grammar buffered it whole, or failed with "looked more than
@@ -57,17 +59,43 @@ first `keep` bytes. They change what a grammar matches and yields, as
 A dropped part is gone. If a failure after the `until` backtracked to
 before it, another alternative would read the field without those bytes,
 and yield a wrong value where it should fail or match the whole. In a
-grammar with a `#[stream]` rule, every `until(t; keep: n)` therefore stands
-**behind a cut `=>`** in its alternative, or **right before one**:
+grammar with a `#[stream]` rule, no failure after an `until(t; keep: n)`
+may therefore go back to before it and parse on. The `until` stands
+**behind a cut `=>`** in its sequence, or **right before one**:
 
 ```text
 LINE = "#" => h:text(until(line_ending; keep: 64)) line_ending -> { … }
 LINE = h:bytes(until("\n"; keep: 3)) => "\n" -> { h }
 ```
 
-Without it the grammar does not compile. A cut makes every later failure
-an error (`ErrMode::Cut`), which no alternative catches, so nothing
-re-reads the field.
+A cut makes a failure in the rest of its sequence an error
+(`ErrMode::Cut`), which nothing catches - no alternative, and not
+`recover` either. A failure after the sequence's end is a backtrack again,
+and it goes out through sequences, groups of one alternative and rules of
+one variant until a combinator catches it and parses on from where that
+combinator began: an alternative with one after it, `?`, `*`, `+`, a
+`fold`'s item, `peek`, `not`, the body of `recover`. If that began before
+the `until`, it reads the field again. So:
+
+* **At a call.** A cut in the rule of the `until` does not hold for its
+  caller: `LINE = HEAD "!" | …` goes back into `HEAD` when `"!"` fails.
+  A rule whose `until(t; keep: n)` ends it is called behind a cut or right
+  before one (`h:HEAD => "!"`), where a failure could go back to an
+  alternative. The error points at the call and at the `until`.
+* **In `?`, `*`, `+` and a group of alternatives.** These catch a failure
+  inside them before a cut outside sees it: `"#" => (until(…; keep: 4)
+  "!")?` goes back to before the `until` when `"!"` fails. The cut stands
+  inside them. A `keep:` that ends an item of a repetition is fine: the next
+  item goes back to its own start only. (A repetition with a minimum above
+  one, `p{3}`, fails from its start when an item is missing.)
+* **Never in `peek`, `not`, `recover`'s sync, a separator or a
+  terminator.** They go back by design.
+* **A failure nothing catches ends the parse**, and reads nothing again:
+  `file = fold(LINE, …) eof`, where `eof` fails, is fine.
+
+The check follows the grammar, not the input: a grammar that could go back
+into a dropped field does not compile, rather than read wrong bytes on a
+long line nobody tested.
 
 ## How the stream drops
 
@@ -93,8 +121,10 @@ re-reads the field.
   the `until` sees its head, the end of the window, then the terminator.
   Every position past the hole is moved by its length -
   `ParseContext::pos`, `span_at`, the spans of `@`, `_span`, errors,
-  excerpts, line and column. A drop never holds a `\n` that is a needle, so
-  the line count stays exact; one that holds another `\n` is counted.
+  excerpts, line and column. A drop never holds a `\n` that is a needle;
+  one that holds another `\n` (`until(";"; keep: n)`) counts them, and the
+  line after the last of them begins in the hole: its excerpt is shown
+  from the hole's end, cut, with the column in bytes from the line's start.
 * **One at a time.** A buffer has at most one hole; it is folded into the
   stream's base when the front of the buffer is dropped past it.
 
