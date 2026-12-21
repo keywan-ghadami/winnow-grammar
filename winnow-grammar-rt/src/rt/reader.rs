@@ -623,16 +623,32 @@ pub struct Reading {
     /// `(buffers - 1) * block / 2` bytes before the item just shown never
     /// fails.
     pub buffers: usize,
+    /// Whether a step that spans more than a [`block`](Reading::block)
+    /// reads on - until as much again as it spans has come, the lookahead
+    /// is full or the input ends - before it is parsed again. On by default:
+    /// a step is parsed again from its start, and a long item read in short
+    /// reads (a pipe hands over 64 KiB a read) would otherwise be parsed
+    /// once per read, its time growing with the square of its length.
+    ///
+    /// Turn it off ([`with_read_on(false)`](Reading::with_read_on)) for a
+    /// source that sends an item longer than a block and then waits for an
+    /// answer - a request and its reply over one connection: the stream
+    /// would wait for bytes that only come after the reply, and hand over
+    /// the item only when the input ends. A step of at most a block is
+    /// parsed again after every read either way.
+    pub read_on: bool,
 }
 
 impl Reading {
-    /// Blocks of `block` bytes, frames of up to `max_frame`, and four
-    /// [`buffers`](Reading::buffers).
+    /// Blocks of `block` bytes, frames of up to `max_frame`, four
+    /// [`buffers`](Reading::buffers), and a long step that
+    /// [reads on](Reading::read_on).
     pub const fn new(block: usize, max_frame: usize) -> Self {
         Reading {
             block,
             max_frame,
             buffers: 4,
+            read_on: true,
         }
     }
 
@@ -640,10 +656,15 @@ impl Reading {
     pub const fn with_buffers(self, buffers: usize) -> Self {
         Reading { buffers, ..self }
     }
+
+    /// The same with [`read_on`](Reading::read_on) as given.
+    pub const fn with_read_on(self, read_on: bool) -> Self {
+        Reading { read_on, ..self }
+    }
 }
 
 impl Default for Reading {
-    /// Blocks of 1 MiB, frames of up to 16 MiB, four buffers.
+    /// Blocks of 1 MiB, frames of up to 16 MiB, four buffers, reading on.
     fn default() -> Self {
         Reading::new(1 << 20, 1 << 24)
     }

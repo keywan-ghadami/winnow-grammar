@@ -1,12 +1,15 @@
 error[E0425]: cannot find function `parse_FILE_reader` in module `Borrowing`
   --> tests/ui/reader.rs:19:24
    |
- 5 | grammar! {
-   | -------- similarly named function `parse_FILE_inner` defined here
-...
 19 |     let _ = Borrowing::parse_FILE_reader(
-   |                        ^^^^^^^^^^^^^^^^^
+   |                        ^^^^^^^^^^^^^^^^^ not found in `Borrowing`
    |
+note: similarly named function `parse_FILE_inner` defined here
+  --> tests/ui/reader.rs:5:1
+   |
+ 5 | grammar! {
+   | ^^^^^^^^
+   = note: this error originates in the macro `grammar` (in Nightly builds, run with -Z macro-backtrace for more info)
 help: a function with a similar name exists
    |
 19 -     let _ = Borrowing::parse_FILE_reader(

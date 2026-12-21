@@ -170,6 +170,29 @@ type, the generated parsers' signatures, or a grammar without `#[stream]`
 changes; with `WINNOW_GRAMMAR_EDGES=1` the whole suite runs once more with
 every grammar wrapped, and every result stays what it was.
 
+**A long step reads on (2026-12-21, Nikaia #4538).** A step parsed again
+after one read saw only what that read brought, and a pipe brings 64 KiB: an
+item of 57 MiB from `cat file |` was parsed about 900 times, its time growing
+with the square of its length (1.27 s through the pipe against 0.055 s from
+the file, `examples`-style probe of one `until("\n")` line). A step that
+already spans more than a block now reads on until as much again as it spans
+has arrived, the lookahead is full or the input ends (`Stream::read_on`, and
+the same rule in the async `Stream::refill`), so a long item is parsed a
+logarithmic number of times: 32 MiB in reads of 64 KiB, 25 parses where there
+were 516 (`tests/stream_long_item_test.rs`), and 57 MiB through the pipe in
+0.066 s. A step under a block reads once and is parsed again at once, as
+before, so a line typed at a terminal is handed over when it ends. The price:
+a stream that pauses inside an item longer than a block, past the point
+where that item is complete, holds it until the reads come or the input
+ends - over a connection whose sender waits for an answer to that item,
+for good. `Reading::read_on` (on by default; `with_read_on(false)`) turns
+the reading on off for such a source, in the blocking and the async reader
+alike, and a long step is parsed again after every read as before
+(`tests/stream_long_item_test.rs` pauses the sender after the item and
+checks which comes first). Rejected: resuming a step where it stopped, which changes every
+generated parser; asking whether more is waiting (`poll`, `FIONREAD`), which
+a `Read` does not say.
+
 **Per-mode copies (2026-11-19).** The wrapping is the stream's business, but
 it was generated into the one parser every entry runs: a grammar that gains a
 `#[stream]` rule paid for `rt::edge` on its plain entries too. Nikaia's YAML

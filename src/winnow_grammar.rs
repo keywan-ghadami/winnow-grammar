@@ -13,6 +13,11 @@ pub use winnow_grammar_rt::*;
 // The macro.
 pub use winnow_grammar_macros::grammar;
 
+// For `test_case!`: its expansion names `paste` through `$crate`, so a crate
+// that uses it needs no dependency of its own on `paste`.
+#[doc(hidden)]
+pub use paste;
+
 /// A macro to define a test case using the winnow backend.
 #[macro_export]
 macro_rules! test_case {
@@ -64,7 +69,7 @@ macro_rules! test_case_impl {
     ) => {
         #[allow(non_snake_case)]
         mod $name {
-            use paste::paste;
+            use $crate::paste::paste;
             use $grammar_macro as grammar;
             use $test_trait;
             // Import `ParseContext` so it's available in the user's `check` closure.

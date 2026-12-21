@@ -45,8 +45,8 @@ ahash-compile-time-rng = ["winnow-grammar-rt/ahash-compile-time-rng"]
 [dependencies]
 winnow-grammar-rt = { path = "winnow-grammar-rt", version = "0.2.0", default-features = false }
 winnow-grammar-macros = { path = "winnow-grammar-macros", version = "0.2.0" }
-# Emitted in the body of `test_case_impl!`, so it must be available to users
-# of the macro as well - not only to our own tests.
+# Named in the body of `test_case_impl!` as `$crate::paste` (re-exported,
+# hidden), so a crate using the macro needs no dependency on it of its own.
 paste = "1.0"
 
 [dev-dependencies]

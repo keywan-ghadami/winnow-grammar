@@ -27,7 +27,7 @@ jobs:
       # release adds a lint. The `lint-preview` job below keeps running on
       # `stable` and reports new lints without blocking.
       - name: Install Rust Toolchain
-        uses: dtolnay/rust-toolchain@1.98.0
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy, rustfmt
 
@@ -65,6 +65,13 @@ jobs:
         # Runs doc tests and integration tests as well
         run: cargo test --workspace --verbose
 
+      - name: Run Tests with every parser wrapped in rt::edge
+        # ADR 27 §3: `WINNOW_GRAMMAR_EDGES=1` generates one tracked copy of
+        # every grammar, as a stream's steps are; every result must stay what
+        # it is. Without this step the mode went unbuilt, and a grammar with
+        # a `#[stream]` rule stopped compiling in it unnoticed.
+        run: scripts/test-edges.sh
+
       - name: Check Documentation
         env:
           RUSTDOCFLAGS: -D warnings
@@ -82,7 +89,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install Rust Toolchain
-        uses: dtolnay/rust-toolchain@1.98.0
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: wasm32-unknown-unknown
 
@@ -154,7 +161,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install Rust Toolchain
-        uses: dtolnay/rust-toolchain@1.98.0
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
 

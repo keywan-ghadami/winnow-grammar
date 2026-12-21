@@ -5,6 +5,17 @@
 
 ### Changed
 
+- **A long stream item read in short reads is parsed again a logarithmic
+  number of times (Nikaia #4538, ADR 27 §3).** A step that spans more than a
+  block reads on until as much again as it spans has arrived before it is
+  parsed again; it was parsed again after every read, and a pipe hands over
+  64 KiB a read. 32 MiB in reads of 64 KiB: 25 parses where there were 516;
+  a 57 MiB line through `cat file |`: 1.27 s to 0.066 s (0.055 s from the
+  file). A step under a block is parsed again after each read, as before.
+  `Reading::read_on` (new, on by default; `Reading::with_read_on(false)`)
+  turns it off for a sender that sends a long item and then waits for an
+  answer, which the stream would otherwise wait past.
+
 - **A run of fields in a lexical rule is one scan (Nikaia #4532, ADR 24
   §12c).** `F "\t" F "\t" F "\t"`, with `F` an unbound `until` of two or
   three single bytes (or a plain rule that is only that), was a search, a
@@ -666,6 +677,21 @@
   +0.48 % / +0.38 % on 200 000 spans (#43).
 
 ### Fixed
+
+- **`WINNOW_GRAMMAR_EDGES=1` builds every grammar again.** A grammar with a
+  `#[stream]` rule did not compile in that mode (`__WgS` not found: the one
+  tracked copy lost the context parameter its stream steps take), so
+  `scripts/test-edges.sh` failed on 24 test targets. Fixed, and CI runs it.
+
+- **`test_case!` compiles in a crate without a dependency on `paste`.** Its
+  expansion wrote `use paste::paste;`, resolved in the user's crate; it now
+  names the re-export `winnow_grammar::paste` (hidden). Cargo's "unused
+  dependency `paste`" warning goes with it.
+
+- **The UI tests match the toolchain in use.** CI is pinned to Rust 1.100.1
+  (was 1.98.0), the current stable, and `tests/ui/{emit,reader,state}.stderr`
+  hold its wording; on 1.100.1 they failed over rustc's notes alone, not over
+  any message of the macro's.
 
 - **A stream item that ends where the input read so far ends is taken
   before the next read (Nikaia #3436).** `rt::edge` noted a parser that
