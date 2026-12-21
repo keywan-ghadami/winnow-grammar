@@ -393,6 +393,7 @@ impl Codegen<'_> {
         if !self.moves_spans() {
             return at;
         }
-        quote_spanned! {Span::mixed_site()=> ::winnow_grammar::Ctx::cx(&#input.state).pos(#at) }
+        // The parse borrows the input mutably: take its position first.
+        quote_spanned! {Span::mixed_site()=> { let at = #at; ::winnow_grammar::Ctx::cx(&#input.state).pos(at) } }
     }
 }
