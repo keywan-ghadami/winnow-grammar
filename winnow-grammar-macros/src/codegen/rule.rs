@@ -297,7 +297,7 @@ impl<'a> Codegen<'a> {
         // rejected in the sequential parse. Skipping nothing makes the two
         // agree on every input, which is the property `par_fold` promises.
         let is_par_fold = self.frames.par_folds.contains_key(&rule_name_str);
-        let (ws_before, ws_after) = if is_par_fold {
+        let (ws_before, ws_after) = if is_par_fold || self.ws_empty {
             (quote! {}, quote! {})
         } else {
             (

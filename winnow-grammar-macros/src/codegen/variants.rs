@@ -47,7 +47,7 @@ impl<'a> Codegen<'a> {
             // Hoisted without a label to wrap it: the skip still happens once,
             // before the alternation, rather than once inside each of its
             // arms.
-            let body = if hoist && label.is_none() && !is_lexical {
+            let body = if hoist && label.is_none() && !is_lexical && !self.ws_empty {
                 quote_spanned! {span=>
                     {
                         ::winnow_grammar::rt::skip_trivia(#ws, #input)?;
@@ -71,7 +71,7 @@ impl<'a> Codegen<'a> {
         let mut steps_code = TokenStream::new();
 
         // 1. Optional Leading WS
-        if skip_inside && !is_lexical {
+        if skip_inside && !is_lexical && !self.ws_empty {
             steps_code.extend(quote! { ::winnow_grammar::rt::skip_trivia(#ws, #input)?; });
         }
 
@@ -252,7 +252,7 @@ impl<'a> Codegen<'a> {
         };
         let span = Span::mixed_site();
         let input = &self.input_ident;
-        let lead = if is_rule_start && !is_lexical {
+        let lead = if is_rule_start && !is_lexical && !self.ws_empty {
             quote! { ::winnow_grammar::rt::skip_trivia(#ws, #input)?; }
         } else {
             quote! {}
@@ -304,7 +304,7 @@ impl<'a> Codegen<'a> {
             // In recursive step, LHS is already parsed.
             // pattern[1] follows LHS.
             // If !is_lexical, we must consume ws between LHS and pattern[1].
-            if !is_lexical {
+            if !is_lexical && !self.ws_empty {
                 steps_code.extend(quote! { ::winnow_grammar::rt::skip_trivia(#ws, #input)?; });
             }
 

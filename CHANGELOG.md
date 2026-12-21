@@ -5,6 +5,18 @@
 
 ### Changed
 
+- **An empty `WS` is skipped nowhere (Nikaia #4532).** A grammar whose
+  `WS` is one alternative that matches nothing and does nothing
+  (`WS = empty`, `rule WS = "" -> { }`) says it has no trivia, yet every
+  two tokens still called `skip_trivia`, and in a stream its tracked copy
+  with an edge. Skipping nothing leaves the input where it was and records
+  no trivia a `_span` steps over, so the calls are now left out: between
+  elements, before repetitions, folds, separators and delimiters, at a
+  rule's start and end and in a stream's steps. No parse changes.
+  Callgrind over 140.5 MB of the GIAB HG002 VCF (Nikaia's `@stream` VCF
+  classifier): 158.0 to 152.2 million instructions, 791.0 to 761.0 a
+  record.
+
 - **A run of fields in a lexical rule is one scan (Nikaia #4532, ADR 24
   §12c).** `F "\t" F "\t" F "\t"`, with `F` an unbound `until` of two or
   three single bytes (or a plain rule that is only that), was a search, a
