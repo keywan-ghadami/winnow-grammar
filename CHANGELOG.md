@@ -5,6 +5,18 @@
 
 ### Changed
 
+- **An empty `WS` is skipped nowhere (Nikaia #4532).** A grammar whose
+  `WS` is one alternative that matches nothing and does nothing
+  (`WS = empty`, `rule WS = "" -> { }`) says it has no trivia, yet every
+  two tokens still called `skip_trivia`, and in a stream its tracked copy
+  with an edge. Skipping nothing leaves the input where it was and records
+  no trivia a `_span` steps over, so the calls are now left out: between
+  elements, before repetitions, folds, separators and delimiters, at a
+  rule's start and end and in a stream's steps. No parse changes.
+  Callgrind over 140.5 MB of the GIAB HG002 VCF (Nikaia's `@stream` VCF
+  classifier): 158.0 to 152.2 million instructions, 791.0 to 761.0 a
+  record.
+
 - **A long stream item read in short reads is parsed again a logarithmic
   number of times (Nikaia #4538, ADR 27 §3).** A step that spans more than a
   block reads on until as much again as it spans has arrived before it is

@@ -510,7 +510,9 @@ impl<'a> Codegen<'a> {
     /// failing skip is a cut failure.
     pub fn skip_stmt(&self, input: &syn::Ident, in_cut: bool) -> TokenStream {
         let ws = self.ws();
-        if in_cut {
+        if self.ws_empty {
+            quote! {}
+        } else if in_cut {
             quote! { ::winnow_grammar::rt::skip_trivia_cut(#ws, #input)?; }
         } else {
             quote! { ::winnow_grammar::rt::skip_trivia(#ws, #input)?; }
@@ -1812,7 +1814,7 @@ impl<'a> Codegen<'a> {
             return run;
         }
         let p = self.generate_parser_expr(inner, is_lexical, is_discarded);
-        let elem = if is_lexical {
+        let elem = if is_lexical || self.ws_empty {
             quote_spanned! {span=> #p }
         } else {
             // `WS` is a function and `preceded` wants a parser.
@@ -2024,7 +2026,7 @@ impl<'a> Codegen<'a> {
         let span = Span::mixed_site();
         // Only the matches are counted; their values are never read.
         let p = self.generate_parser_expr(pattern, is_lexical, true);
-        if !is_lexical {
+        if !is_lexical && !self.ws_empty {
             quote_spanned! {span=> ::winnow_grammar::rt::repeat_counting(0, ::winnow::combinator::preceded(|i: &mut #input_ty| ::winnow_grammar::rt::skip_trivia(#ws, i), #p)) }
         } else {
             quote_spanned! {span=> ::winnow_grammar::rt::repeat_counting(0, #p) }
@@ -2146,7 +2148,7 @@ impl<'a> Codegen<'a> {
         // the fold's zero-progress guard left out (`rt::fold_recording`).
         let may_be_empty =
             !winnow_grammar_model::analysis::always_consumes(pattern, &self.consuming_rules);
-        let p = if is_lexical {
+        let p = if is_lexical || self.ws_empty {
             p
         } else {
             quote_spanned! {span=> ::winnow::combinator::preceded(|i: &mut #input_ty| ::winnow_grammar::rt::skip_trivia(#ws, i), #p) }
@@ -2173,7 +2175,7 @@ impl<'a> Codegen<'a> {
             let sep = match sep {
                 Some(sep) => {
                     let q = self.generate_parser_expr(sep, is_lexical, true);
-                    if is_lexical {
+                    if is_lexical || self.ws_empty {
                         q
                     } else {
                         quote_spanned! {span=> ::winnow::combinator::preceded(|i: &mut #input_ty| ::winnow_grammar::rt::skip_trivia(#ws, i), #q) }
@@ -2275,7 +2277,7 @@ impl<'a> Codegen<'a> {
             }
             if let ModelPattern::Cut(_) = p {
                 in_cut = true;
-                if i > 0 && !is_lexical {
+                if i > 0 && !is_lexical && !self.ws_empty {
                     parsers.push(quote_spanned! {span=> (|i: &mut #input_ty| ::winnow_grammar::rt::skip_trivia(#ws, i)) });
                 }
                 let p_expr = self.generate_parser_expr(p, is_lexical, discard);
@@ -2289,7 +2291,7 @@ impl<'a> Codegen<'a> {
             }
 
             // Infix WS - under the cut once it is passed
-            if i > 0 && !is_lexical {
+            if i > 0 && !is_lexical && !self.ws_empty {
                 if in_cut {
                     parsers.push(
                         quote_spanned! {span=> (|i: &mut #input_ty| ::winnow_grammar::rt::skip_trivia_cut(#ws, i)) },
@@ -2350,7 +2352,7 @@ impl<'a> Codegen<'a> {
 
         // A cut inside holds up to the closing delimiter, as in
         // `generate_delimited_step`.
-        let close = if is_lexical {
+        let close = if is_lexical || self.ws_empty {
             close_p
         } else {
             quote_spanned! {span=> preceded(|i: &mut #input_ty| ::winnow_grammar::rt::skip_trivia(#ws, i), #close_p) }
@@ -2361,7 +2363,7 @@ impl<'a> Codegen<'a> {
             close
         };
 
-        if is_lexical {
+        if is_lexical || self.ws_empty {
             quote_spanned! {span=>
                 delimited(#open_p, #inner_parser, #close)
             }

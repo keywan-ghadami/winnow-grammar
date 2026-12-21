@@ -17,6 +17,17 @@ use winnow_grammar_model::parser::FoldBounds;
 use winnow_grammar_model::stream::{Level, StreamPath};
 
 impl Codegen<'_> {
+    /// The body of a stream's end step: the trivia after the last item, or
+    /// nothing where the grammar's `WS` is empty (`ws_empty`).
+    fn end_skip(&self, ws: &syn::Ident) -> TokenStream {
+        let span = Span::mixed_site();
+        if self.ws_empty {
+            quote_spanned! {span=> let _ = input; ::core::result::Result::Ok(()) }
+        } else {
+            quote_spanned! {span=> ::winnow_grammar::rt::skip_trivia(#ws, input) }
+        }
+    }
+
     pub fn generate_stream_fns(&self, rule: &Rule) -> TokenStream {
         let ws = self.ws();
         let name = rule.name.to_string();
@@ -47,12 +58,13 @@ impl Codegen<'_> {
         let rt_error = self.rt_error();
         let emits_bound = self.path_emits_bound(path);
         let end_def = |end_fn: &syn::Ident, ws: &syn::Ident| {
+            let end_body = self.end_skip(ws);
             quote_spanned! {span=>
                 #[allow(dead_code, non_snake_case)]
                 fn #end_fn<'a, __WgC: ::winnow_grammar::Ctx<State: ::std::fmt::Debug + Clone #state_bound> #emits_bound, __WgEr: #rt_error>(
                     input: &mut #input_ty,
                 ) -> ::winnow::Result<(), ::winnow::error::ErrMode<__WgEr>> {
-                    ::winnow_grammar::rt::skip_trivia(#ws, input)
+                    #end_body
                 }
             }
         };
@@ -699,7 +711,11 @@ impl Codegen<'_> {
         let at = level.at;
         let lexical = rule.is_lexical;
         let input = &self.input_ident;
-        let skip = quote_spanned! {span=> ::winnow_grammar::rt::skip_trivia(#ws, #input)?; };
+        let skip = if self.ws_empty {
+            quote! {}
+        } else {
+            quote_spanned! {span=> ::winnow_grammar::rt::skip_trivia(#ws, #input)?; }
+        };
         let params = value_params(rule);
         let prefix_fn = self.step_name(format!("__stream_{}_{}_prefix", path.levels[0].rule, j));
         let mut steps = TokenStream::new();
@@ -913,7 +929,7 @@ impl Codegen<'_> {
             .iter()
             .map(|p| p.ty.as_ref().expect("value parameter"))
             .collect();
-        let skip = if lexical {
+        let skip = if lexical || self.ws_empty {
             quote! {}
         } else {
             quote_spanned! {span=> ::winnow_grammar::rt::skip_trivia(#ws, #input)?; }
