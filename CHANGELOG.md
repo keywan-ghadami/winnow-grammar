@@ -5,6 +5,17 @@
 
 ### Changed
 
+- **`peek(p)` gives an alternative its first byte (Nikaia #4572).** The
+  fast pass's first-byte guard passed over a lookahead: `peek("#C")` before
+  an `until(…)`, whose first byte is anything, left the alternative without
+  a set, and it was tried at every position. A `peek` matches only where its
+  pattern does, so its byte is one the pattern begins with, whatever
+  follows; where what follows is known, the byte is in both sets. `not(p)`
+  still says nothing. No parse changes. Callgrind, Nikaia's VCF bench
+  grammar over 56,649 records with its first alternative written
+  `peek("#C") h:bytes(until(…))`: 42,108,895 to 41,429,054 instructions
+  (12 a record), against 41,428,930 with `"#C"` consumed.
+
 - **An emitted value is held in the parse loop.** `Emitting::emit` and
   `Sink::push` are inlined into the rule that emits (`#[inline(always)]`):
   on Nikaia's VCF bench grammar with `until(...; max:)` on REF/ALT, LLVM

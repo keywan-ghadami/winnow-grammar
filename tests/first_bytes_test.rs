@@ -202,3 +202,50 @@ fn a_capture_is_not_entered_at_a_byte_its_pattern_cannot_begin_with() {
         "only the alternative that matched was entered"
     );
 }
+
+grammar! {
+    grammar Lookahead {
+        // The probe of Nikaia #4572: what follows the `peek` says nothing of
+        // its first byte.
+        pub LINE -> String =
+            peek("#C") if(enter()) h:until("\n" | eof) => NL -> { h.to_string() }
+          | "#" until("\n" | eof) NL -> { "meta".to_string() }
+          | w:text(ident) NL -> { w.to_string() }
+        NL = ("\n" | eof) -> { }
+        // Entered at `a` through the first alternative of the group.
+        pub EITHER -> char =
+            if(enter()) ("a" | peek("b")) c:any -> { c }
+          | "c" -> { '-' }
+    }
+}
+
+#[test]
+fn a_lookahead_is_not_entered_at_a_byte_it_cannot_match() {
+    // The guard `if(…)` stands after the `peek`, so it counts only where the
+    // `peek` matched; before it, in `EITHER`, it counts every entry.
+    entered();
+    let line = |text: &str, want: &str| {
+        Lookahead::parse_LINE()
+            .parse_test(text)
+            .assert_success_is(want.to_string());
+    };
+    line("#CHROM\n", "#CHROM");
+    line("#C", "#C");
+    assert_eq!(entered(), 2);
+    line("#x\n", "meta");
+    line("abc\n", "abc");
+    Lookahead::parse_LINE().parse_test("").assert_failure();
+    assert_eq!(entered(), 0);
+
+    Lookahead::parse_EITHER()
+        .parse_test("c")
+        .assert_success_is('-');
+    assert_eq!(entered(), 0, "the group was entered at `c`");
+    Lookahead::parse_EITHER()
+        .parse_test("ax")
+        .assert_success_is('x');
+    Lookahead::parse_EITHER()
+        .parse_test("b")
+        .assert_success_is('b');
+    assert_eq!(entered(), 2);
+}
