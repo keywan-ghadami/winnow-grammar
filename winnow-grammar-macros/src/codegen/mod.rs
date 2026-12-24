@@ -133,6 +133,8 @@ pub struct Codegen<'a> {
     /// (`analysis::consuming_rules`): a fold over one needs no zero-progress
     /// guard (`rt::fold_recording`'s `may_be_empty`).
     pub consuming_rules: std::collections::HashSet<String>,
+    /// Whether the grammar writes `recover(…)` ([`Codegen::cut`]).
+    pub recovers: bool,
     /// The bytes each alternative can begin with, where that is known - the
     /// fast pass's guard on a rule's alternatives (`rt::first_byte`).
     pub first_bytes: winnow_grammar_model::first_bytes::FirstBytes<'a>,
@@ -584,6 +586,7 @@ impl<'a> Codegen<'a> {
             current_boundary: RefCell::new(None),
             literal_rules: winnow_grammar_model::analysis::literal_rules(grammar),
             consuming_rules: winnow_grammar_model::analysis::consuming_rules(grammar),
+            recovers: winnow_grammar_model::frame::recovers(grammar),
             first_bytes: winnow_grammar_model::first_bytes::FirstBytes::new(grammar),
             cut_counter: std::cell::Cell::new(0),
         }

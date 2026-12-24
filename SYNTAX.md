@@ -911,6 +911,8 @@ rule T = "bool"
   of `rule` is tried, and the failure is recovered from like any other, its
   error the one behind the cut. Two failures end the parse here as anywhere: a
   byte that is not UTF-8, and an action that returns `ErrMode::Cut` itself.
+  So does the cut of a parser reached by path whose own grammar writes no
+  `recover`: it is not known there that somebody asks.
   Where `sync` is never found, `recover` fails as `rule` did.
 - **`par_fold(rule, init, step, merge)`**: `fold` plus a merge, over a `#[frame]`
   rule — see **Frames and parallel parsing** below.

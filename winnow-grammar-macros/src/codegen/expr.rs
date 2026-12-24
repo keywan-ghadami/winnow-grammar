@@ -552,7 +552,8 @@ impl<'a> Codegen<'a> {
 
         let parser_expr = self.generate_parser_expr(pattern, is_lexical, is_discarded);
         let parser_expr = if in_cut {
-            quote_spanned! {span=> ::winnow_grammar::rt::cut(#parser_expr) }
+            let cut = self.cut(span);
+            quote_spanned! {span=> #cut(#parser_expr) }
         } else {
             parser_expr
         };
@@ -635,6 +636,19 @@ impl<'a> Codegen<'a> {
         quote! { #rts::lit_byte(#byte, #d, ::core::option::Option::None) }
     }
 
+    /// What wraps an element behind a cut `=>`: winnow's `cut_err`, and in a
+    /// grammar that writes `recover(…)` the same with a note that the cut is
+    /// a `=>`'s (`rt::cut`). The note is made on the failing path alone and
+    /// still moved the code of the matching one, so only a grammar that reads
+    /// it has it.
+    fn cut(&self, span: proc_macro2::Span) -> TokenStream {
+        if self.recovers {
+            quote_spanned! {span=> ::winnow_grammar::rt::cut }
+        } else {
+            quote_spanned! {span=> ::winnow::combinator::cut_err }
+        }
+    }
+
     pub fn generate_delimited_step(
         &self,
         inner: &[ModelPattern],
@@ -650,7 +664,8 @@ impl<'a> Codegen<'a> {
 
         let open_parser = self.edge(self.delimiter(open), None);
         let open_stmt = if in_cut {
-            quote_spanned! {span=> let _ = ::winnow_grammar::rt::cut(#open_parser).parse_next(#input)?; }
+            let cut = self.cut(span);
+            quote_spanned! {span=> let _ = #cut(#open_parser).parse_next(#input)?; }
         } else {
             quote_spanned! {span=> let _ = #open_parser.parse_next(#input)?; }
         };
@@ -682,7 +697,8 @@ impl<'a> Codegen<'a> {
 
         let close_parser = self.edge(self.delimiter(close), None);
         let close_stmt = if final_cut {
-            quote_spanned! {span=> let _ = ::winnow_grammar::rt::cut(#close_parser).parse_next(#input)?; }
+            let cut = self.cut(span);
+            quote_spanned! {span=> let _ = #cut(#close_parser).parse_next(#input)?; }
         } else {
             quote_spanned! {span=> let _ = #close_parser.parse_next(#input)?; }
         };
@@ -2374,7 +2390,8 @@ impl<'a> Codegen<'a> {
                 }
                 let p_expr = self.generate_parser_expr(p, is_lexical, discard);
                 if in_cut {
-                    parsers.push(quote_spanned! {span=> ::winnow_grammar::rt::cut(#p_expr) });
+                    let cut = self.cut(span);
+                    parsers.push(quote_spanned! {span=> #cut(#p_expr) });
                 } else {
                     parsers.push(p_expr);
                 }
@@ -2400,7 +2417,8 @@ impl<'a> Codegen<'a> {
             let discard_p = discard && get_inner_binding(p).is_none();
             let p_expr = self.generate_parser_expr(p, is_lexical, discard_p);
             if in_cut {
-                parsers.push(quote_spanned! {span=> ::winnow_grammar::rt::cut(#p_expr) });
+                let cut = self.cut(span);
+                parsers.push(quote_spanned! {span=> #cut(#p_expr) });
             } else {
                 parsers.push(p_expr);
             }
@@ -2450,7 +2468,8 @@ impl<'a> Codegen<'a> {
             quote_spanned! {span=> preceded(|i: &mut #input_ty| ::winnow_grammar::rt::skip_trivia(#ws, i), #close_p) }
         };
         let close = if has_cut(inner) {
-            quote_spanned! {span=> ::winnow_grammar::rt::cut(#close) }
+            let cut = self.cut(span);
+            quote_spanned! {span=> #cut(#close) }
         } else {
             close
         };

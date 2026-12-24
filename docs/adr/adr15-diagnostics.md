@@ -67,9 +67,12 @@ decided it. A scope left by a `Cut` keeps them aside - the parse ends there,
 or a `recover` catches it (Nikaia #1216) and closes the scopes its body left
 open (`cut_end`). It catches the cut of a `=>` only: `rt::cut` notes on the
 context (`cut_failed`) that it made one, and a `Cut` from elsewhere (a byte
-that is not UTF-8, an action's own) passes.
+that is not UTF-8, an action's own) passes. Only a grammar that writes a
+`recover` is generated with `rt::cut`; any other keeps `cut_err`, since the
+note, though on the failing path, cost the matching one 1 to 10 instructions a
+statement.
 Nothing else leaves a scope after its cut: every element after it is
-`rt::cut`, winnow's `cut_err` with that note, and so is the trivia skipped between them (`rt::skip_trivia_cut`) -
+`rt::cut` or `cut_err`, and so is the trivia skipped between them (`rt::skip_trivia_cut`) -
 before, a `WS` that could fail let a backtrack out there, and an alternative
 after the committed one was tried.
 

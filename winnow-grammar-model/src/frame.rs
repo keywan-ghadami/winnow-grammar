@@ -263,23 +263,37 @@ pub fn check(grammar: &GrammarDefinition, builtins: &HashSet<String>) -> syn::Re
 /// Does the rule write `frame_end` anywhere (the built-in, not a rule of the
 /// grammar's own under that name)?
 fn uses_frame_end(rule: &Rule, user_rules: &HashSet<String>) -> bool {
-    if user_rules.contains(FRAME_END) {
-        return false;
-    }
-    fn walk(p: &ModelPattern) -> bool {
+    !user_rules.contains(FRAME_END)
+        && writes(rule, &|p| match p {
+            ModelPattern::RuleCall { rule_path, .. } => rule_path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == FRAME_END),
+            _ => false,
+        })
+}
+
+/// Does the grammar write `recover(…)` anywhere? Only then has a cut `=>` to
+/// say that it is one (`rt::cut`).
+pub fn recovers(grammar: &GrammarDefinition) -> bool {
+    grammar
+        .rules
+        .iter()
+        .any(|r| writes(r, &|p| matches!(p, ModelPattern::Recover { .. })))
+}
+
+/// Does the rule write a pattern `is` takes, at any depth?
+fn writes(rule: &Rule, is: &dyn Fn(&ModelPattern) -> bool) -> bool {
+    fn within(p: &ModelPattern, is: &dyn Fn(&ModelPattern) -> bool) -> bool {
+        let walk = |p: &ModelPattern| within(p, is);
+        if is(p) {
+            return true;
+        }
         match p {
-            ModelPattern::RuleCall {
-                rule_path, args, ..
-            } => {
-                rule_path
-                    .segments
-                    .last()
-                    .is_some_and(|s| s.ident == FRAME_END)
-                    || args.iter().any(|a| match a {
-                        Argument::Positional(p) | Argument::Named(_, p) => walk(p),
-                        Argument::Value(..) => false,
-                    })
-            }
+            ModelPattern::RuleCall { args, .. } => args.iter().any(|a| match a {
+                Argument::Positional(p) | Argument::Named(_, p) => walk(p),
+                Argument::Value(..) => false,
+            }),
             ModelPattern::Group { alts, .. } => alts.iter().any(|(seq, _, _)| seq.iter().any(walk)),
             ModelPattern::Bracketed(inner, _)
             | ModelPattern::Braced(inner, _)
@@ -305,7 +319,9 @@ fn uses_frame_end(rule: &Rule, user_rules: &HashSet<String>) -> bool {
             | ModelPattern::Lit { .. } => false,
         }
     }
-    rule.variants.iter().any(|v| v.pattern.iter().any(walk))
+    rule.variants
+        .iter()
+        .any(|v| v.pattern.iter().any(|p| within(p, is)))
 }
 
 // -----------------------------------------------------------------------------
