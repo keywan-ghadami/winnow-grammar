@@ -116,6 +116,12 @@ pub struct ParseContext<S = ()> {
     /// open cut, `None` where nothing had been recorded.
     #[doc(hidden)]
     pub cut_stash: Vec<Option<ParseError>>,
+    /// The cut failure under way is one a `=>` made of what failed behind it,
+    /// which a `recover(…)` around it catches. Any other cut (a byte that is
+    /// not UTF-8, an action's own `ErrMode::Cut`) ends the parse. Set by
+    /// [`crate::rt::cut`], read by [`crate::rt::recover_recording`].
+    #[doc(hidden)]
+    pub cut_failed: bool,
     /// The **live** rule stack: the rules currently running, outermost first.
     /// An error that is passed out collects its rules itself on the way back;
     /// an error that is *recorded* along the way never gets there - it
@@ -264,6 +270,7 @@ impl<S: Default> Default for ParseContext<S> {
             user_state: S::default(),
             furthest: None,
             cut_stash: Vec::new(),
+            cut_failed: false,
             rules: Vec::new(),
             diagnose: Diagnose::default(),
             positions: Positions::Lines,
@@ -311,6 +318,7 @@ impl<S> ParseContext<S> {
             user_state,
             furthest: None,
             cut_stash: Vec::new(),
+            cut_failed: false,
             rules: Vec::new(),
             diagnose: Diagnose::default(),
             positions: Positions::Lines,
@@ -366,6 +374,7 @@ impl<S> ParseContext<S> {
     pub fn begin_parse(&mut self) {
         self.furthest = None;
         self.cut_stash.clear();
+        self.cut_failed = false;
         self.rules.clear();
         self.fold = FoldProgress::default();
         self.recoveries = 0;
@@ -511,7 +520,10 @@ impl<S> ParseContext<S> {
         // An attempt that failed exactly where it started took nothing back
         // with it, which is the ordinary "another element could have gone
         // here" - see `ParseError::merge`.
-        e.optional = !self.began(start, e.offset);
+        //
+        // One whose pattern matched and was refused for what it says began
+        // too, though its error is at its start: a number too large.
+        e.optional = !e.matched && !self.began(start, e.offset);
         // Only a requirement is ranked by it, and only against another
         // requirement - see `ParseError::begun_at`.
         if !e.optional {

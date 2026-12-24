@@ -493,16 +493,21 @@ where
 {
     move |input| {
         let cp = input.checkpoint();
-        let matched = p.parse_next(input)?;
+        let (matched, before) = super::apart(&mut p, input)?;
         let text = match ascii_or_checked(matched.as_ref()) {
             Ok(t) => t,
             Err(at) => return Err(invalid_utf8(input, &cp, at)),
         };
         match text.parse::<T>() {
-            Ok(v) => Ok(v),
+            Ok(v) => {
+                super::rejoin(input, before);
+                Ok(v)
+            }
             Err(e) => {
                 input.reset(&cp);
-                Err(ErrMode::Backtrack(E::external(input, e)))
+                let e = E::external(input, e);
+                super::instead(input, before, &e);
+                Err(ErrMode::Backtrack(e))
             }
         }
     }

@@ -552,7 +552,7 @@ impl<'a> Codegen<'a> {
 
         let parser_expr = self.generate_parser_expr(pattern, is_lexical, is_discarded);
         let parser_expr = if in_cut {
-            quote_spanned! {span=> ::winnow::combinator::cut_err(#parser_expr) }
+            quote_spanned! {span=> ::winnow_grammar::rt::cut(#parser_expr) }
         } else {
             parser_expr
         };
@@ -650,7 +650,7 @@ impl<'a> Codegen<'a> {
 
         let open_parser = self.edge(self.delimiter(open), None);
         let open_stmt = if in_cut {
-            quote_spanned! {span=> let _ = ::winnow::combinator::cut_err(#open_parser).parse_next(#input)?; }
+            quote_spanned! {span=> let _ = ::winnow_grammar::rt::cut(#open_parser).parse_next(#input)?; }
         } else {
             quote_spanned! {span=> let _ = #open_parser.parse_next(#input)?; }
         };
@@ -682,7 +682,7 @@ impl<'a> Codegen<'a> {
 
         let close_parser = self.edge(self.delimiter(close), None);
         let close_stmt = if final_cut {
-            quote_spanned! {span=> let _ = ::winnow::combinator::cut_err(#close_parser).parse_next(#input)?; }
+            quote_spanned! {span=> let _ = ::winnow_grammar::rt::cut(#close_parser).parse_next(#input)?; }
         } else {
             quote_spanned! {span=> let _ = #close_parser.parse_next(#input)?; }
         };
@@ -2374,7 +2374,7 @@ impl<'a> Codegen<'a> {
                 }
                 let p_expr = self.generate_parser_expr(p, is_lexical, discard);
                 if in_cut {
-                    parsers.push(quote_spanned! {span=> ::winnow::combinator::cut_err(#p_expr) });
+                    parsers.push(quote_spanned! {span=> ::winnow_grammar::rt::cut(#p_expr) });
                 } else {
                     parsers.push(p_expr);
                 }
@@ -2400,7 +2400,7 @@ impl<'a> Codegen<'a> {
             let discard_p = discard && get_inner_binding(p).is_none();
             let p_expr = self.generate_parser_expr(p, is_lexical, discard_p);
             if in_cut {
-                parsers.push(quote_spanned! {span=> ::winnow::combinator::cut_err(#p_expr) });
+                parsers.push(quote_spanned! {span=> ::winnow_grammar::rt::cut(#p_expr) });
             } else {
                 parsers.push(p_expr);
             }
@@ -2450,7 +2450,7 @@ impl<'a> Codegen<'a> {
             quote_spanned! {span=> preceded(|i: &mut #input_ty| ::winnow_grammar::rt::skip_trivia(#ws, i), #close_p) }
         };
         let close = if has_cut(inner) {
-            quote_spanned! {span=> ::winnow::combinator::cut_err(#close) }
+            quote_spanned! {span=> ::winnow_grammar::rt::cut(#close) }
         } else {
             close
         };

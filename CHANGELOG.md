@@ -5,6 +5,29 @@
 
 ### Changed
 
+- **A cut inside `recover(rule, sync)` commits within `rule` (Nikaia
+  #1216).** `stmt = "let" => n:NUM ";"` under `recover(stmt, ";")*` ended the
+  whole parse at the first statement broken after its `let`; it is now
+  skipped and recorded like one broken before it, with the error behind the
+  cut. Past the cut no other alternative of `rule` is tried, as before. What
+  ends the parse still: a byte that is not UTF-8, and an action that returns
+  `ErrMode::Cut` itself. The generated code wraps what follows a cut in
+  `rt::cut` instead of winnow's `cut_err`, which notes on the failing path
+  that the cut is a `=>`'s (`ParseContext::cut_failed`); callgrind over
+  `scripts/profile-cut.sh`: 562 to 571 instructions a statement for a rule
+  with a cut, 648 to 646 for one in a group, 695 to 694 in a stream's
+  grammar, no change without a cut. In a grammar with a
+  stream rule, `until(t; keep: n)` in a rule that `recover` reaches is
+  refused also behind a cut, since the skip goes back over it.
+- **`recover` fails as its rule did where the synchronization point never
+  comes**, instead of with the end of the input its skip ran into.
+- **`dec<T>(p)` reports why its text is no `T` (Nikaia #1216).** The reason
+  (`number too large to fit in target type`) sits at the number's start and
+  lost to `expected a digit` one character behind the number, which the run
+  of digits had recorded on its way. That record no longer competes, and a
+  refused number at the start of a repetition's item counts as an item that
+  began, not as one that could have stood there.
+
 - **An emitted value is held in the parse loop.** `Emitting::emit` and
   `Sink::push` are inlined into the rule that emits (`#[inline(always)]`):
   on Nikaia's VCF bench grammar with `until(...; max:)` on REF/ALT, LLVM

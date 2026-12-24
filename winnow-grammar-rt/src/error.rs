@@ -61,6 +61,7 @@ static NOTHING: ErrorCore = ErrorCore {
     begun_at: None,
     invalid_utf8: None,
     excerpt: None,
+    matched: false,
 };
 
 impl std::ops::Deref for ParseError {
@@ -137,6 +138,13 @@ pub struct ErrorCore {
     /// is read: an error of `parse_<rule>_reader` (ADR 27). See
     /// [`ParseError::render_excerpt`].
     pub excerpt: Option<Excerpt>,
+    /// The pattern matched, and what it matched was refused: a `dec<T>(p)`
+    /// whose text is no `T`, an action that failed ([`Diagnostics::external`]).
+    /// Such an attempt began even where the error sits at its start, so
+    /// [`ParseContext::record`](crate::ParseContext::record) does not take it
+    /// for an element that could have stood there.
+    #[doc(hidden)]
+    pub matched: bool,
 }
 
 /// **What an error's position says** (Nikaia's `positions:`,
@@ -946,7 +954,9 @@ impl Diagnostics for ParseError {
     }
 
     fn external<I: Stream + Location + AsBStr, X: fmt::Display>(input: &I, e: X) -> Self {
-        Self::from_stream(input).with_message(e.to_string())
+        let mut e = Self::from_stream(input).with_message(e.to_string());
+        e.matched = true;
+        e
     }
 
     fn invalid_utf8<I: Stream + Location + AsBStr>(input: &I, byte: u8) -> Self {

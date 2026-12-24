@@ -741,9 +741,9 @@ stays where it is.
 ### Cut Operator (`=>`)
 The cut operator commits to the current alternative. If the pattern *before* the `=>` matches, the parser will **not** backtrack to other alternatives if the pattern *after* the `=>` fails.
 
-**How far it reaches: all the way up.** A cut that fires is fatal, not local -
-it is winnow's `cut_err`, and the failure propagates out of the rule that wrote
-the cut, so an alternative *in a calling rule* is not tried either:
+**How far it reaches: all the way up, or to the `recover(…)` around it.** A
+cut that fires is not local to its rule - it is winnow's `cut_err`, and the
+failure propagates out of the rule that wrote the cut, so an alternative *in a calling rule* is not tried either:
 
 ```rust,ignore
 rule keyed -> u32 = "k" => v:u32 -> { v }
@@ -907,8 +907,11 @@ rule T = "bool"
   }
   ```
 
-  A **cut** inside `rule` is not recovered from: a cut says the input is wrong
-  rather than merely unexpected here, and that is fatal by design.
+  A **cut** `=>` inside `rule` commits within `rule`: past it no alternative
+  of `rule` is tried, and the failure is recovered from like any other, its
+  error the one behind the cut. Two failures end the parse here as anywhere: a
+  byte that is not UTF-8, and an action that returns `ErrMode::Cut` itself.
+  Where `sync` is never found, `recover` fails as `rule` did.
 - **`par_fold(rule, init, step, merge)`**: `fold` plus a merge, over a `#[frame]`
   rule — see **Frames and parallel parsing** below.
 - **`fold(rule, init, step)`**: Repeats `rule` zero or more times (bounded by
@@ -1614,11 +1617,10 @@ sync point is part of the item, so it must fit `max_frame`; one that does not
 is the error that says so. For YAML's documents the sync point is the next
 marker: `recover(document, peek(("---" (" " | "\n"))))`.
 
-**A cut is not recovered from** (see `recover` above): an item grammar that
-commits with `=>` - for its better messages - ends the whole stream at the
-first record that breaks after the cut. Write the items that should be
-skipped without a cut, or put the cut inside a rule that `recover` does not
-wrap.
+An item may commit with `=>` for its better messages: a cut inside `recover`
+commits within its rule, and the record is skipped (see `recover` above). An
+`until(t; keep: n)` may not stand in there, since the skip starts where the
+item began and the stream may have dropped part of it (ADR 31).
 
 ### Errors of a stream
 

@@ -1185,6 +1185,27 @@ unsafe fn cut_end_pop(
     back
 }
 
+/// An element behind a cut `=>`: its backtrack is a cut failure, which no
+/// alternative around it catches - winnow's `cut_err`, plus a note that the
+/// cut is a `=>`'s, for the `recover(…)` it may stand in
+/// ([`recover_recording`]). A cut failure of `p` itself passes as it is.
+#[doc(hidden)]
+#[inline(always)]
+pub fn cut<B: Slice, Cx: crate::Ctx, O, E, P>(
+    mut p: P,
+) -> impl FnMut(&mut InputOf<B, Cx>) -> Result<O, ErrMode<E>>
+where
+    P: Parser<InputOf<B, Cx>, O, ErrMode<E>>,
+{
+    move |input| match p.parse_next(input) {
+        Err(ErrMode::Backtrack(e)) => {
+            input.state.cx_mut().cut_failed = true;
+            Err(ErrMode::Cut(e))
+        }
+        r => r,
+    }
+}
+
 /// `p` as one cut scope - [`cut_begin`] before it, [`cut_end`] after it when
 /// it succeeds.
 #[doc(hidden)]
@@ -1416,6 +1437,10 @@ where
 /// The reason is why this is not winnow's `parse_to`: that discards the
 /// `FromStr` error and reports a bare position, so "number too large to fit
 /// in target type" would be lost.
+///
+/// What `p` recorded on the way does not compete with that reason: every run
+/// of digits ends in a digit it did not find, one character further than the
+/// number that does not fit, and "expected a digit" there was the message.
 pub fn dec<'a, Cx, T, P, E>(
     mut p: P,
 ) -> impl FnMut(&mut ParseInputOf<'a, Cx>) -> Result<T, ErrMode<E>>
@@ -1428,16 +1453,74 @@ where
 {
     move |input| {
         let cp = input.checkpoint();
-        let text = p.parse_next(input)?;
+        let (text, before) = apart(&mut p, input)?;
         match text.parse::<T>() {
-            Ok(v) => Ok(v),
+            Ok(v) => {
+                rejoin(input, before);
+                Ok(v)
+            }
             Err(e) => {
                 // The number is the whole of what was matched, so the error
                 // belongs at its start, not after it.
                 input.reset(&cp);
-                Err(ErrMode::Backtrack(E::external(input, e)))
+                let e = E::external(input, e);
+                instead(input, before, &e);
+                Err(ErrMode::Backtrack(e))
             }
         }
+    }
+}
+
+/// Runs `p` with the records made before it set aside, and hands them out
+/// beside its value: the caller joins them with what `p` recorded
+/// ([`rejoin`]) or puts them back in its place ([`instead`]). Nothing under
+/// the fast pass, which records nothing.
+fn apart<'a, B: Slice, Cx, O, P, E>(
+    p: &mut P,
+    input: &mut InputOf<B, Cx>,
+) -> Result<(O, Option<ParseError>), ErrMode<E>>
+where
+    Cx: crate::Ctx,
+    P: Parser<InputOf<B, Cx>, O, ErrMode<E>>,
+    E: RtError<'a, Cx, B>,
+{
+    if !E::RECORDING {
+        return Ok((p.parse_next(input)?, None));
+    }
+    let before = input.state.cx_mut().furthest.take();
+    match p.parse_next(input) {
+        Ok(v) => Ok((v, before)),
+        Err(e) => {
+            // Behind a cut of `p`'s own they do not compete.
+            if matches!(e, ErrMode::Backtrack(_)) {
+                rejoin(input, before);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// The records [`apart`] set aside compete with the ones made since.
+#[inline]
+fn rejoin<B: Slice, Cx: crate::Ctx>(input: &mut InputOf<B, Cx>, before: Option<ParseError>) {
+    if let Some(b) = before {
+        let cx = input.state.cx_mut();
+        cx.furthest = Some(match cx.furthest.take() {
+            Some(f) => b.merge(f),
+            None => b,
+        });
+    }
+}
+
+/// The records [`apart`] set aside replace the ones made since.
+#[inline]
+fn instead<'a, B: Slice, Cx: crate::Ctx, E: RtError<'a, Cx, B>>(
+    input: &mut InputOf<B, Cx>,
+    before: Option<ParseError>,
+    _by: &E,
+) {
+    if E::RECORDING {
+        input.state.cx_mut().furthest = before;
     }
 }
 
@@ -1868,9 +1951,11 @@ where
 /// branches out keeps it: the count goes into the context in both passes, the
 /// error itself when the diagnosing engine is the one running.
 ///
-/// A **cut** inside the body is not recovered from. That is what a cut is for -
-/// the input is wrong rather than merely unexpected here - and it was already
-/// so, `alt` not catching `ErrMode::Cut` either.
+/// A **cut** `=>` inside the body commits within the body: past it no
+/// alternative of the body is tried, and the failure is what is recovered
+/// from. A cut that no `=>` made ends the parse here as anywhere: a byte that
+/// is not UTF-8, or an action that returns `ErrMode::Cut` itself, which
+/// refuses what was matched rather than fail to match it.
 pub fn recover_recording<'a, B: Slice, Cx, O, Skipped, Synced, Bo, K, Y, E>(
     mut body: Bo,
     mut skip: K,
@@ -1885,17 +1970,45 @@ where
 {
     move |input| {
         let cp = input.checkpoint();
-        match body.parse_next(input) {
-            Ok(v) => Ok(Some(v)),
-            Err(ErrMode::Backtrack(e)) => {
-                input.reset(&cp);
-                skip.parse_next(input)?;
-                sync.parse_next(input)?;
-                input.state.cx_mut().record_recovery(e.into_parse_error());
-                Ok(None)
+        let depth = cut_begin(input);
+        input.state.cx_mut().cut_failed = false;
+        let e = match body.parse_next(input) {
+            Ok(v) => return Ok(Some(v)),
+            Err(ErrMode::Backtrack(e)) => e,
+            Err(ErrMode::Cut(e)) if input.state.cx_mut().cut_failed => {
+                // What was recorded since the cut may have got further than
+                // the failure that came out, as at the end of a parse
+                // ([`finish`]); what the body's cuts set aside competes again
+                // outside it.
+                input.state.cx_mut().cut_failed = false;
+                let e = if E::RECORDING {
+                    let p = e
+                        .into_parse_error()
+                        .unwrap_or_else(|| ParseError::from_stream(input));
+                    E::from_parse_error(input.state.cx_mut().best_after_cut(p))
+                } else {
+                    e
+                };
+                cut_end(input, depth);
+                e
             }
-            Err(e) => Err(e),
+            Err(e) => return Err(e),
+        };
+        input.reset(&cp);
+        // No synchronization point: the body's failure is what went wrong,
+        // not the end of the input the skip ran into.
+        match skip.parse_next(input) {
+            Ok(_) => {}
+            Err(ErrMode::Backtrack(_)) => return Err(ErrMode::Backtrack(e)),
+            Err(e) => return Err(e),
         }
+        match sync.parse_next(input) {
+            Ok(_) => {}
+            Err(ErrMode::Backtrack(_)) => return Err(ErrMode::Backtrack(e)),
+            Err(e) => return Err(e),
+        }
+        input.state.cx_mut().record_recovery(e.into_parse_error());
+        Ok(None)
     }
 }
 
@@ -2206,7 +2319,10 @@ where
     F: FnMut(&mut InputOf<B, Cx>) -> Result<(), ErrMode<E>>,
 {
     match skip_trivia(ws, input) {
-        Err(ErrMode::Backtrack(e)) => Err(ErrMode::Cut(e)),
+        Err(ErrMode::Backtrack(e)) => {
+            input.state.cx_mut().cut_failed = true;
+            Err(ErrMode::Cut(e))
+        }
         r => r,
     }
 }

@@ -63,9 +63,13 @@ cut (`None` where nothing was recorded); `rt::finish` weighs a `Cut` against
 A sequence with a cut is a scope (`rt::cut_scope`, or `cut_begin`/`cut_end`
 around its statements): when it matches, its entries go back into `furthest`,
 because a failure after it backtracked past the commitment and nothing
-decided it. A scope left by a `Cut` keeps them aside - the parse ends there.
+decided it. A scope left by a `Cut` keeps them aside - the parse ends there,
+or a `recover` catches it (Nikaia #1216) and closes the scopes its body left
+open (`cut_end`). It catches the cut of a `=>` only: `rt::cut` notes on the
+context (`cut_failed`) that it made one, and a `Cut` from elsewhere (a byte
+that is not UTF-8, an action's own) passes.
 Nothing else leaves a scope after its cut: every element after it is
-`cut_err`, and so is the trivia skipped between them (`rt::skip_trivia_cut`) -
+`rt::cut`, winnow's `cut_err` with that note, and so is the trivia skipped between them (`rt::skip_trivia_cut`) -
 before, a `WS` that could fail let a backtrack out there, and an alternative
 after the committed one was tried.
 
