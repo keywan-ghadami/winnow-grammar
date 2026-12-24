@@ -732,6 +732,12 @@
 
 ### Fixed
 
+- **A cut failure in a stream's item is where it is.** Where one window held
+  several items, the diagnosing pass over the window (`Diagnose::Eager`, and
+  every `parse_<rule>_slice`) moved a cut failure by the start of its item on
+  top of its place in the window: `ab;ab;ab;ac;` was refused at offset 19, now
+  at 10, as in memory (`tests/cut_error_wins_test.rs`).
+
 - **A `b"…"` literal cut by the end of a stream's window reads on.** The
   stream's lookahead counted a byte-string literal as one byte, so where
   nothing longer looked ahead, a window that held `ab` of `b"abcdef"` took
