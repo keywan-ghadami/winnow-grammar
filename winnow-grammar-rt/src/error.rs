@@ -316,6 +316,17 @@ impl ParseError {
         self
     }
 
+    /// An error whose parse went on past it decided nothing: a refusal an
+    /// action returned as a backtrack ranks like any other error, or it would
+    /// hide every failure after it.
+    pub(crate) fn undecided(mut self) -> Self {
+        // Read first: writing would allocate for an error without a core.
+        if self.decided {
+            self.decided = false;
+        }
+        self
+    }
+
     /// Pushes a rule name onto the stack - on the return path, when an outer
     /// rule passes the error on. Immediate repetitions are swallowed.
     pub fn push_rule(&mut self, rule: &str) {
@@ -798,7 +809,8 @@ impl<I: Stream + Location + AsBStr> ParserError<I> for ParseError {
     /// `alt` passes the errors of its branches through here - this is the
     /// error selection for every alternative in the generated code.
     fn or(self, other: Self) -> Self {
-        self.merge(other)
+        // Two alternatives that backtracked.
+        self.undecided().merge(other.undecided())
     }
 
     fn into_inner(self) -> Result<Self::Inner, Self> {
@@ -882,6 +894,13 @@ pub trait Diagnostics: Sized {
     /// expectation of every branch not taken.
     fn record_if_begun<S>(&self, ctx: &mut crate::ParseContext<S>, start: usize);
 
+    /// This error with its positions counted from `at` instead of the start
+    /// of the input - see [`crate::rt::stream::diagnosed_item`].
+    #[doc(hidden)]
+    fn counted_from(self, _at: usize) -> Self {
+        self
+    }
+
     /// The error of a hand-written parser plugged into a grammar. Those
     /// return [`ParseError`] whatever the grammar's error type is.
     fn from_parse_error(e: ParseError) -> Self;
@@ -905,9 +924,9 @@ pub trait Diagnostics: Sized {
     /// recorded before it competes, however far it got (ADR 15, contract
     /// point 15).
     ///
-    /// Not for an `ErrMode::Backtrack`: there the next alternative is tried,
-    /// and what it finds must be able to win - use
-    /// [`external`](Self::external).
+    /// Returned as an `ErrMode::Backtrack` it ranks as
+    /// [`external`](Self::external) does: the next alternative is tried, and
+    /// what it finds must be able to win.
     fn refusal<I: Stream + Location + AsBStr, X: fmt::Display>(input: &I, e: X) -> Self {
         Self::external(input, e)
     }
@@ -971,6 +990,15 @@ impl Diagnostics for ParseError {
         if ctx.began(start, self.offset) {
             ctx.record(self, start);
         }
+    }
+
+    fn counted_from(mut self, at: usize) -> Self {
+        // Left alone where nothing was diagnosed: a write allocates.
+        if at > 0 && !self.is_undiagnosed() {
+            self.offset = self.offset.saturating_sub(at);
+            self.begun_at = self.begun_at.map(|b| b.saturating_sub(at));
+        }
+        self
     }
 
     fn from_parse_error(e: ParseError) -> Self {

@@ -160,3 +160,34 @@ fn a_refusal_wins_in_a_stream_as_in_memory() {
         }
     }
 }
+
+grammar! {
+    grammar Backtracks {
+        rule WS = "" -> { }
+
+        rule No -> () = c:any -> {
+            if c == 'a' {
+                return Err(::winnow_grammar::winnow::error::ErrMode::Backtrack(
+                    <__WgEr as Diagnostics>::refusal(input, "no `a`"),
+                ));
+            }
+        }
+        pub rule option -> () = No? "a" "b" "c" -> { () }
+        pub rule choice -> () = No -> { () } | "a" "b" "c" -> { () }
+    }
+}
+
+#[test]
+fn a_refusal_that_backtracks_hides_nothing_after_it() {
+    // The parse went on past the refusal, to the `c` that is missing.
+    for &mode in EVERY_MODE {
+        for e in [
+            Backtracks::parse_option().parse_next(&mut input("abx", mode)),
+            Backtracks::parse_choice().parse_next(&mut input("abx", mode)),
+        ] {
+            let e = e.unwrap_err();
+            assert_eq!(e.offset, 2, "{mode:?} {e:?}");
+            assert!(e.headline().contains('c'), "{e:?}");
+        }
+    }
+}

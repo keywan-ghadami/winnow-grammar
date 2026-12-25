@@ -249,3 +249,41 @@ fn a_lookahead_is_not_entered_at_a_byte_it_cannot_match() {
         .assert_success_is('b');
     assert_eq!(entered(), 2);
 }
+
+grammar! {
+    grammar LookaheadStream {
+        input bytes;
+        rule WS = "" -> { }
+        #[stream]
+        pub file -> usize = n:fold(LINE, || 0usize, |n: usize, k: usize| n * 10 + k) eof -> { n }
+        LINE -> usize =
+            peek(b"#C") until("\n") "\n" -> { 1 }
+          | b"##" until("\n") "\n" -> { 2 }
+          | until("\n") "\n" -> { 3 }
+    }
+}
+
+#[test]
+fn a_guarded_lookahead_reads_on_at_the_end_of_a_window() {
+    // The window may end before the byte the guard asks for, or between it
+    // and the next one, however the input arrives.
+    struct Trickle<'d>(&'d [u8], usize);
+    impl std::io::Read for Trickle<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.1.min(buf.len()).min(self.0.len());
+            buf[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+    let text = b"##meta\n#CHROM\nabc\n#x\n#C\n##\n";
+    for step in 1..=text.len() {
+        let n = LookaheadStream::parse_file_reader(
+            Trickle(text, step),
+            &mut winnow_grammar::ParseContext::<()>::default(),
+            winnow_grammar::rt::Reading::new(16, 256),
+        )
+        .unwrap();
+        assert_eq!(n, 213312, "step {step}");
+    }
+}

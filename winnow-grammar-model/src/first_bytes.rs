@@ -287,6 +287,11 @@ impl<'g> FirstBytes<'g> {
                     let b = c.value().encode_utf8(&mut buf).as_bytes()[0];
                     Start::consumes(ByteSet::of(&[(b, b)]))
                 }
+                syn::Lit::ByteStr(s) => match s.value().first() {
+                    Some(&b) => Start::consumes(ByteSet::of(&[(b, b)])),
+                    None => Start::TRANSPARENT,
+                },
+                syn::Lit::Byte(b) => Start::consumes(ByteSet::of(&[(b.value(), b.value())])),
                 _ => Start::UNKNOWN,
             },
             ModelPattern::RuleCall {
@@ -716,6 +721,19 @@ mod tests {
         assert_eq!(
             sets(&g, "Open"),
             vec![None, None, Some(vec![b'e']), None, Some(vec![b'a'])]
+        );
+    }
+
+    #[test]
+    fn a_byte_string_begins_with_its_first_byte() {
+        let g = grammar(quote! {
+            grammar test {
+                rule A = b"\xff\xfe" any | peek(b"\x1f\x8b") any | b"" "c" | b""
+            }
+        });
+        assert_eq!(
+            sets(&g, "A"),
+            vec![Some(vec![0xff]), Some(vec![0x1f]), Some(vec![b'c']), None]
         );
     }
 

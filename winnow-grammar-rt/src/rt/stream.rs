@@ -495,6 +495,26 @@ impl From<ErrMode<ParseError>> for Fail {
     }
 }
 
+/// An item parsed by the diagnosing pass. Its cut failure counts from where
+/// the item begins, not from the start of the window, which may hold several:
+/// the stream has moved on to the item when it takes the error
+/// ([`Stream::settle`]). A backtrack is recorded in the window and counts from
+/// there.
+///
+/// Called by the item function under the diagnosing engine alone, not by the
+/// stream's item loop: the fast pass shares that loop, and whatever was done
+/// about a failure there cost its rows an instruction or more.
+pub fn diagnosed_item<B: Slice, Cx: crate::Ctx, O, E: Diagnostics>(
+    input: &mut InputOf<B, Cx>,
+    item: impl FnOnce(&mut InputOf<B, Cx>) -> Result<O, ErrMode<E>>,
+) -> Result<O, ErrMode<E>> {
+    let at = input.current_token_start();
+    item(input).map_err(|e| match e {
+        ErrMode::Cut(e) => ErrMode::Cut(e.counted_from(at)),
+        e => e,
+    })
+}
+
 /// Whether an item just parsed is taken: it consumed something, and did not
 /// depend on the end of its input - unless that end is the stream's. The
 /// generated item step calls the fold's step only when this holds.
@@ -1345,7 +1365,7 @@ impl<
         }));
         self.pos += at;
         self.prune();
-        self.settle(stop, rules, n, f, &pass, mode, keep, reach, origin)
+        self.settle(stop, rules, n, f, &pass, mode, keep, reach)
     }
 
     /// Parses items from the window until one stops the step: the item
@@ -1469,7 +1489,6 @@ impl<
 
     /// Acts on how the step stopped: reads more, takes the error, or parses
     /// again with the diagnosing pass for what the fast one did not record.
-    /// `origin` is where the window the step parsed begins.
     #[allow(clippy::too_many_arguments)]
     fn settle<F, G>(
         &mut self,
@@ -1481,7 +1500,6 @@ impl<
         mode: Diagnose,
         keep: G,
         reach: Option<usize>,
-        origin: Origin<B::Hole>,
     ) -> Result<bool, ParseError>
     where
         F: for<'w> FnMut(&mut Held<'w, K, S>, &Pass, usize, B::Shelf<'w>) -> Result<bool, Fail>,
@@ -1534,9 +1552,7 @@ impl<
                     for r in rules.iter().rev() {
                         e.push_rule(r);
                     }
-                    // The error counts from the start of the window, which
-                    // `self.pos` has left for the item that failed.
-                    let e = shift(e, origin);
+                    let e = shift(e, self.origin_at(self.pos));
                     match &self.furthest {
                         Some(f) => f.clone().merge(e),
                         None => e,
