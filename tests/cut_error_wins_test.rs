@@ -349,3 +349,30 @@ fn a_step_parsed_again_gives_back_what_its_cut_set_aside() {
         CutEdges::parse_retry_slice,
     );
 }
+
+grammar! {
+    grammar ManyItems {
+        rule WS = "" -> { }
+        #[stream]
+        pub rule pairs -> usize = n:fold(pair, || 0usize, |n: usize, _p: ()| n + 1) eof -> { n }
+        rule pair -> () = "a" => "b" ";" -> { () }
+    }
+}
+
+#[test]
+fn a_cut_failure_counts_from_the_window_its_item_was_in() {
+    // Several items in one window, the last one failing after its cut: its
+    // offset was moved by where that item began as well as by where the
+    // window did.
+    for reading in [TINY, SMALL] {
+        for mem in stream_agrees(
+            "ab;ab;ab;ac;",
+            EVERY_MODE,
+            |i| ManyItems::parse_pairs().parse_next(i),
+            |r, c| ManyItems::parse_pairs_reader(r, c, reading),
+            ManyItems::parse_pairs_slice,
+        ) {
+            assert_eq!(mem.offset, 10, "{mem:?}");
+        }
+    }
+}

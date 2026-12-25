@@ -16,6 +16,14 @@
   `peek("#C") h:bytes(until(…))`: 42,108,895 to 41,429,054 instructions
   (12 a record), against 41,428,930 with `"#C"` consumed.
 
+- **An action's refusal is the error (Nikaia #2624).** An action that ends
+  the parse with `ErrMode::Cut` can build its error with the new
+  `Diagnostics::refusal(input, e)`, or mark one it placed itself with
+  `ParseError::decided()`: no failure recorded before it competes, however far
+  it got, in memory and in a stream. With `external`, a guard that read one
+  character past a matched list hid "the field `b` is missing". `external`,
+  and every parse, is as before. `ErrorCore` has a new field, `decided`.
+
 - **An emitted value is held in the parse loop.** `Emitting::emit` and
   `Sink::push` are inlined into the rule that emits (`#[inline(always)]`):
   on Nikaia's VCF bench grammar with `until(...; max:)` on REF/ALT, LLVM
@@ -742,6 +750,12 @@
   +0.48 % / +0.38 % on 200 000 spans (#43).
 
 ### Fixed
+
+- **A cut failure in a stream's item is where it is.** Where one window held
+  several items, the diagnosing pass over the window (`Diagnose::Eager`, and
+  every `parse_<rule>_slice`) moved a cut failure by the start of its item on
+  top of its place in the window: `ab;ab;ab;ac;` was refused at offset 19, now
+  at 10, as in memory (`tests/cut_error_wins_test.rs`).
 
 - **A `b"…"` literal cut by the end of a stream's window reads on.** The
   stream's lookahead counted a byte-string literal as one byte, so where

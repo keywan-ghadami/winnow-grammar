@@ -1345,7 +1345,7 @@ impl<
         }));
         self.pos += at;
         self.prune();
-        self.settle(stop, rules, n, f, &pass, mode, keep, reach)
+        self.settle(stop, rules, n, f, &pass, mode, keep, reach, origin)
     }
 
     /// Parses items from the window until one stops the step: the item
@@ -1469,6 +1469,7 @@ impl<
 
     /// Acts on how the step stopped: reads more, takes the error, or parses
     /// again with the diagnosing pass for what the fast one did not record.
+    /// `origin` is where the window the step parsed begins.
     #[allow(clippy::too_many_arguments)]
     fn settle<F, G>(
         &mut self,
@@ -1480,6 +1481,7 @@ impl<
         mode: Diagnose,
         keep: G,
         reach: Option<usize>,
+        origin: Origin<B::Hole>,
     ) -> Result<bool, ParseError>
     where
         F: for<'w> FnMut(&mut Held<'w, K, S>, &Pass, usize, B::Shelf<'w>) -> Result<bool, Fail>,
@@ -1532,7 +1534,9 @@ impl<
                     for r in rules.iter().rev() {
                         e.push_rule(r);
                     }
-                    let e = shift(e, self.origin_at(self.pos));
+                    // The error counts from the start of the window, which
+                    // `self.pos` has left for the item that failed.
+                    let e = shift(e, origin);
                     match &self.furthest {
                         Some(f) => f.clone().merge(e),
                         None => e,
