@@ -51,6 +51,9 @@ pub trait Slice:
     /// boundaries.
     #[doc(hidden)]
     fn piece(&self, range: std::ops::Range<usize>) -> Self;
+    /// Whether it is text, proved to be UTF-8.
+    #[doc(hidden)]
+    const TEXT: bool;
     /// Its length in bytes.
     #[doc(hidden)]
     fn len_bytes(&self) -> usize;
@@ -61,6 +64,7 @@ pub trait Slice:
 }
 
 impl Slice for &str {
+    const TEXT: bool = true;
     #[inline]
     fn piece(&self, range: std::ops::Range<usize>) -> Self {
         &self[range]
@@ -83,6 +87,7 @@ impl Slice for &str {
 }
 
 impl Slice for &[u8] {
+    const TEXT: bool = false;
     #[inline]
     fn piece(&self, range: std::ops::Range<usize>) -> Self {
         &self[range]
@@ -1185,6 +1190,41 @@ unsafe fn cut_end_pop(
     back
 }
 
+/// Whose a cut failure is, as far as it was noted
+/// ([`ParseContext::cut_by`](crate::ParseContext::cut_by)).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CutBy {
+    /// Nobody said.
+    #[default]
+    Unnoted,
+    /// A `=>`'s, made of what failed behind it ([`cut`]).
+    Arrow,
+    /// A byte that is not UTF-8 ([`bytes::invalid_utf8`]).
+    Utf8,
+}
+
+/// An element behind a cut `=>`: its backtrack is a cut failure, which no
+/// alternative around it catches - winnow's `cut_err`, plus a note that the
+/// cut is a `=>`'s, for the `recover(…)` it may stand in
+/// ([`recover_noted`]). A cut failure of `p` itself passes as it is.
+#[doc(hidden)]
+#[inline(always)]
+pub fn cut<B: Slice, Cx: crate::Ctx, O, E, P>(
+    mut p: P,
+) -> impl FnMut(&mut InputOf<B, Cx>) -> Result<O, ErrMode<E>>
+where
+    P: Parser<InputOf<B, Cx>, O, ErrMode<E>>,
+{
+    move |input| match p.parse_next(input) {
+        Err(ErrMode::Backtrack(e)) => {
+            input.state.cx_mut().cut_by = CutBy::Arrow;
+            Err(ErrMode::Cut(e))
+        }
+        r => r,
+    }
+}
+
 /// `p` as one cut scope - [`cut_begin`] before it, [`cut_end`] after it when
 /// it succeeds.
 #[doc(hidden)]
@@ -1198,6 +1238,62 @@ where
         let depth = cut_begin(input);
         let v = p.parse_next(input)?;
         cut_end(input, depth);
+        Ok(v)
+    }
+}
+
+/// [`commit`] in a grammar without a `#[stream]` rule. The fast pass records
+/// nothing, so there is nothing to set aside, and nobody asks whether a cut
+/// is open: that is the question of a stream whose step ends. So only the
+/// diagnosing pass keeps these books, here, in [`recorded_cut_begin`],
+/// [`recorded_cut_end`] and [`recorded_cut_scope`].
+#[doc(hidden)]
+#[inline(always)]
+pub fn recorded_commit<B: Slice, Cx: crate::Ctx, E: Diagnostics>(
+    input: &mut InputOf<B, Cx>,
+) -> Result<(), ErrMode<E>> {
+    if E::RECORDING {
+        return commit(input);
+    }
+    Ok(())
+}
+
+/// See [`recorded_commit`].
+#[doc(hidden)]
+#[inline(always)]
+pub fn recorded_cut_begin<B: Slice, Cx: crate::Ctx, E: Diagnostics>(
+    input: &mut InputOf<B, Cx>,
+) -> usize {
+    if E::RECORDING {
+        return cut_begin(input);
+    }
+    0
+}
+
+/// See [`recorded_commit`].
+#[doc(hidden)]
+#[inline(always)]
+pub fn recorded_cut_end<B: Slice, Cx: crate::Ctx, E: Diagnostics>(
+    input: &mut InputOf<B, Cx>,
+    depth: usize,
+) {
+    if E::RECORDING {
+        cut_end(input, depth);
+    }
+}
+
+/// [`cut_scope`] - see [`recorded_commit`].
+#[doc(hidden)]
+pub fn recorded_cut_scope<B: Slice, Cx: crate::Ctx, O, E: Diagnostics, P>(
+    mut p: P,
+) -> impl FnMut(&mut InputOf<B, Cx>) -> Result<O, ErrMode<E>>
+where
+    P: Parser<InputOf<B, Cx>, O, ErrMode<E>>,
+{
+    move |input| {
+        let depth = recorded_cut_begin::<_, _, E>(input);
+        let v = p.parse_next(input)?;
+        recorded_cut_end::<_, _, E>(input, depth);
         Ok(v)
     }
 }
@@ -1217,7 +1313,7 @@ where
         match p.parse_next(input) {
             Ok(v) => Ok(Some(v)),
             Err(ErrMode::Backtrack(e)) => {
-                e.record(input.state.cx_mut(), start);
+                e.keep(input.state.cx_mut(), start);
                 input.reset(&cp);
                 Ok(None)
             }
@@ -1324,7 +1420,7 @@ where
                     if items.len() < min {
                         return Err(ErrMode::Backtrack(e));
                     }
-                    e.record(input.state.cx_mut(), start);
+                    e.keep(input.state.cx_mut(), start);
                     input.reset(&cp);
                     break;
                 }
@@ -1394,7 +1490,7 @@ where
                     if seen < min {
                         return Err(ErrMode::Backtrack(e));
                     }
-                    e.record(input.state.cx_mut(), start);
+                    e.keep(input.state.cx_mut(), start);
                     input.reset(&cp);
                     break;
                 }
@@ -1416,7 +1512,58 @@ where
 /// The reason is why this is not winnow's `parse_to`: that discards the
 /// `FromStr` error and reports a bare position, so "number too large to fit
 /// in target type" would be lost.
+///
+/// What `p` recorded on the way does not compete with that reason: every run
+/// of digits ends in a digit it did not find, one character further than the
+/// number that does not fit, and "expected a digit" there was the message.
 pub fn dec<'a, Cx, T, P, E>(
+    mut p: P,
+) -> impl FnMut(&mut ParseInputOf<'a, Cx>) -> Result<T, ErrMode<E>>
+where
+    Cx: crate::Ctx,
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+    P: Parser<ParseInputOf<'a, Cx>, &'a str, ErrMode<E>>,
+    E: RtError<'a, Cx>,
+{
+    // Each step asks for itself whether the pass records: a function that
+    // the fast pass shares cost it 1 to 12 instructions a number.
+    move |input| {
+        let cp = input.checkpoint();
+        let before = if E::RECORDING { set_aside(input) } else { None };
+        let text = match p.parse_next(input) {
+            Ok(text) => text,
+            Err(e) => {
+                // Behind a cut of `p`'s own they do not compete.
+                if E::RECORDING && matches!(e, ErrMode::Backtrack(_)) {
+                    rejoin(input, before);
+                }
+                return Err(e);
+            }
+        };
+        match text.parse::<T>() {
+            Ok(v) => {
+                if E::RECORDING {
+                    rejoin(input, before);
+                }
+                Ok(v)
+            }
+            Err(e) => {
+                // The number is the whole of what was matched, so the error
+                // belongs at its start, not after it.
+                input.reset(&cp);
+                if E::RECORDING {
+                    input.state.cx_mut().furthest = before;
+                }
+                Err(ErrMode::Backtrack(E::external(input, e)))
+            }
+        }
+    }
+}
+
+/// [`dec`] over a run of one ASCII class, which records nothing that could
+/// compete with the reason.
+pub fn dec_run<'a, Cx, T, P, E>(
     mut p: P,
 ) -> impl FnMut(&mut ParseInputOf<'a, Cx>) -> Result<T, ErrMode<E>>
 where
@@ -1432,12 +1579,29 @@ where
         match text.parse::<T>() {
             Ok(v) => Ok(v),
             Err(e) => {
-                // The number is the whole of what was matched, so the error
-                // belongs at its start, not after it.
                 input.reset(&cp);
                 Err(ErrMode::Backtrack(E::external(input, e)))
             }
         }
+    }
+}
+
+/// The records made so far, set aside: they are joined with what is recorded
+/// next ([`rejoin`]) or put back in its place.
+#[inline]
+fn set_aside<B: Slice, Cx: crate::Ctx>(input: &mut InputOf<B, Cx>) -> Option<ParseError> {
+    input.state.cx_mut().furthest.take()
+}
+
+/// The records [`set_aside`] took compete with the ones made since.
+#[inline]
+fn rejoin<B: Slice, Cx: crate::Ctx>(input: &mut InputOf<B, Cx>, before: Option<ParseError>) {
+    if let Some(b) = before {
+        let cx = input.state.cx_mut();
+        cx.furthest = Some(match cx.furthest.take() {
+            Some(f) => b.merge(f),
+            None => b,
+        });
     }
 }
 
@@ -1619,7 +1783,7 @@ macro_rules! fold_loop {
                     if $seen < $min {
                         return Err(ErrMode::Backtrack(e));
                     }
-                    e.record($input.state.cx_mut(), start);
+                    e.keep($input.state.cx_mut(), start);
                     $input.reset(&cp);
                     break;
                 }
@@ -1868,9 +2032,17 @@ where
 /// branches out keeps it: the count goes into the context in both passes, the
 /// error itself when the diagnosing engine is the one running.
 ///
-/// A **cut** inside the body is not recovered from. That is what a cut is for -
-/// the input is wrong rather than merely unexpected here - and it was already
-/// so, `alt` not catching `ErrMode::Cut` either.
+/// A **cut** `=>` inside the body commits within the body: past it no
+/// alternative of the body is tried, and the failure is what is recovered
+/// from. A byte that is not UTF-8 ends the parse here as anywhere.
+///
+/// So does an action that returns `ErrMode::Cut` itself, which refuses what
+/// was matched rather than fail to match it.
+///
+/// Three functions, for what the body reaches
+/// (`winnow_grammar_model::recover`): this one where there is no `=>` in it,
+/// so that no cut failure is one to recover from; [`recover_cut`]; and
+/// [`recover_noted`].
 pub fn recover_recording<'a, B: Slice, Cx, O, Skipped, Synced, Bo, K, Y, E>(
     mut body: Bo,
     mut skip: K,
@@ -1889,14 +2061,161 @@ where
             Ok(v) => Ok(Some(v)),
             Err(ErrMode::Backtrack(e)) => {
                 input.reset(&cp);
-                skip.parse_next(input)?;
-                sync.parse_next(input)?;
-                input.state.cx_mut().record_recovery(e.into_parse_error());
-                Ok(None)
+                resynchronize(&mut skip, &mut sync, input, e)
             }
             Err(e) => Err(e),
         }
     }
+}
+
+/// [`recover_recording`] over a body with a cut `=>`, where no action may end
+/// the parse with a cut of its own: every cut failure is recovered from but
+/// that of a byte that is not UTF-8. `books`: the grammar has a `#[stream]`
+/// rule, and its fast pass keeps the cut stash too ([`recorded_commit`]).
+pub fn recover_cut<'a, B: Slice, Cx, O, Skipped, Synced, Bo, K, Y, E>(
+    mut body: Bo,
+    mut skip: K,
+    mut sync: Y,
+    books: bool,
+) -> impl FnMut(&mut InputOf<B, Cx>) -> Result<Option<O>, ErrMode<E>>
+where
+    Cx: crate::Ctx,
+    Bo: Parser<InputOf<B, Cx>, O, ErrMode<E>>,
+    K: Parser<InputOf<B, Cx>, Skipped, ErrMode<E>>,
+    Y: Parser<InputOf<B, Cx>, Synced, ErrMode<E>>,
+    E: RtError<'a, Cx, B>,
+{
+    move |input| {
+        recover::<false, _, _, _, _, _, _, _, _, _>(&mut body, &mut skip, &mut sync, input, books)
+    }
+}
+
+/// [`recover_cut`] where an action in the body may: only a cut that says it is
+/// a `=>`'s ([`cut`]) is recovered from.
+pub fn recover_noted<'a, B: Slice, Cx, O, Skipped, Synced, Bo, K, Y, E>(
+    mut body: Bo,
+    mut skip: K,
+    mut sync: Y,
+    books: bool,
+) -> impl FnMut(&mut InputOf<B, Cx>) -> Result<Option<O>, ErrMode<E>>
+where
+    Cx: crate::Ctx,
+    Bo: Parser<InputOf<B, Cx>, O, ErrMode<E>>,
+    K: Parser<InputOf<B, Cx>, Skipped, ErrMode<E>>,
+    Y: Parser<InputOf<B, Cx>, Synced, ErrMode<E>>,
+    E: RtError<'a, Cx, B>,
+{
+    move |input| {
+        recover::<true, _, _, _, _, _, _, _, _, _>(&mut body, &mut skip, &mut sync, input, books)
+    }
+}
+
+#[inline(always)]
+fn recover<'a, const NOTED: bool, B: Slice, Cx, O, Skipped, Synced, Bo, K, Y, E>(
+    body: &mut Bo,
+    skip: &mut K,
+    sync: &mut Y,
+    input: &mut InputOf<B, Cx>,
+    books: bool,
+) -> Result<Option<O>, ErrMode<E>>
+where
+    Cx: crate::Ctx,
+    Bo: Parser<InputOf<B, Cx>, O, ErrMode<E>>,
+    K: Parser<InputOf<B, Cx>, Skipped, ErrMode<E>>,
+    Y: Parser<InputOf<B, Cx>, Synced, ErrMode<E>>,
+    E: RtError<'a, Cx, B>,
+{
+    let cp = input.checkpoint();
+    // Whether this pass keeps the cut stash ([`recorded_commit`]).
+    let books = books || E::RECORDING;
+    let depth = if books { cut_begin(input) } else { 0 };
+    // Text cannot fail by a byte that is not UTF-8.
+    if NOTED || !B::TEXT {
+        input.state.cx_mut().cut_by = CutBy::Unnoted;
+    }
+    if !E::RECORDING && !NOTED {
+        // A cut or not, the failure carries nothing: skip.
+        match body.parse_next(input) {
+            Ok(v) => return Ok(Some(v)),
+            Err(e) if !B::TEXT && input.state.cx().cut_by == CutBy::Utf8 => return Err(e),
+            Err(_) => {}
+        }
+        input.reset(&cp);
+        if books {
+            input.state.cx_mut().cut_stash.truncate(depth);
+        }
+        let e = E::from_input(input);
+        return resynchronize(skip, sync, input, e);
+    }
+    let e = match body.parse_next(input) {
+        Ok(v) => return Ok(Some(v)),
+        Err(ErrMode::Backtrack(e)) => e,
+        Err(ErrMode::Cut(e))
+            if match input.state.cx().cut_by {
+                CutBy::Arrow => true,
+                CutBy::Unnoted => !NOTED,
+                CutBy::Utf8 => B::TEXT,
+            } =>
+        {
+            // What was recorded since the cut may have got further than
+            // the failure that came out, as at the end of a parse
+            // ([`finish`]); what the body's cuts set aside competes again
+            // outside it.
+            input.state.cx_mut().cut_by = CutBy::Unnoted;
+            let e = if E::RECORDING {
+                let p = e
+                    .into_parse_error()
+                    .unwrap_or_else(|| ParseError::from_stream(input));
+                E::from_parse_error(input.state.cx_mut().best_after_cut(p))
+            } else {
+                e
+            };
+            if books {
+                cut_end(input, depth);
+            }
+            e
+        }
+        Err(e) => return Err(e),
+    };
+    input.reset(&cp);
+    resynchronize(skip, sync, input, e)
+}
+
+/// The skip to the synchronization point and the point itself, after the body
+/// failed with `e`, which is what went wrong where there is no such point -
+/// not the end of the input the skip ran into.
+#[inline(always)]
+fn resynchronize<'a, B: Slice, Cx, O, Skipped, Synced, K, Y, E>(
+    skip: &mut K,
+    sync: &mut Y,
+    input: &mut InputOf<B, Cx>,
+    e: E,
+) -> Result<Option<O>, ErrMode<E>>
+where
+    Cx: crate::Ctx,
+    K: Parser<InputOf<B, Cx>, Skipped, ErrMode<E>>,
+    Y: Parser<InputOf<B, Cx>, Synced, ErrMode<E>>,
+    E: RtError<'a, Cx, B>,
+{
+    if !E::RECORDING {
+        // One error is as good as another.
+        skip.parse_next(input)?;
+        sync.parse_next(input)?;
+        input.state.cx_mut().record_recovery(None);
+        return Ok(None);
+    }
+    match skip.parse_next(input).map(|_| ()) {
+        Ok(()) => {}
+        Err(ErrMode::Backtrack(_)) => return Err(ErrMode::Backtrack(e)),
+        Err(e) => return Err(e),
+    }
+    match sync.parse_next(input).map(|_| ()) {
+        Ok(()) => {}
+        Err(ErrMode::Backtrack(_)) => return Err(ErrMode::Backtrack(e)),
+        Err(e) => return Err(e),
+    }
+    input.state.cx_mut().record_recovery(e.into_parse_error());
+    Ok(None)
 }
 
 /// `intern(p)` - run `p` and intern what it yields, in the interner the
@@ -2206,7 +2525,10 @@ where
     F: FnMut(&mut InputOf<B, Cx>) -> Result<(), ErrMode<E>>,
 {
     match skip_trivia(ws, input) {
-        Err(ErrMode::Backtrack(e)) => Err(ErrMode::Cut(e)),
+        Err(ErrMode::Backtrack(e)) => {
+            input.state.cx_mut().cut_by = CutBy::Arrow;
+            Err(ErrMode::Cut(e))
+        }
         r => r,
     }
 }

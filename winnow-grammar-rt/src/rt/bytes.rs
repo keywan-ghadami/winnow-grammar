@@ -102,6 +102,8 @@ pub fn invalid_utf8<'a, Cx: crate::Ctx, E: Diagnostics>(
     input.reset(start);
     input.next_slice(at);
     let byte = input.as_bstr().first().copied().unwrap_or(0);
+    // No `recover(…)` goes on past it.
+    input.state.cx_mut().cut_by = super::CutBy::Utf8;
     ErrMode::Cut(E::invalid_utf8(input, byte))
 }
 
@@ -481,6 +483,59 @@ fn offset_in(whole: &[u8], part: &[u8]) -> usize {
 /// `is_ascii`. What is not text is the cut of D5, what does not read as a
 /// `T` the error of [`super::dec`].
 pub fn dec<'a, Cx, T, P, O, E>(
+    mut p: P,
+) -> impl FnMut(&mut ParseBytesOf<'a, Cx>) -> Result<T, ErrMode<E>>
+where
+    Cx: crate::Ctx,
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+    O: AsRef<[u8]>,
+    P: Parser<ParseBytesOf<'a, Cx>, O, ErrMode<E>>,
+    E: RtError<'a, Cx, &'a [u8]>,
+{
+    // Each step asks for itself whether the pass records: a function that
+    // the fast pass shares cost it 1 to 12 instructions a number.
+    move |input| {
+        let cp = input.checkpoint();
+        let before = if E::RECORDING {
+            super::set_aside(input)
+        } else {
+            None
+        };
+        let matched = match p.parse_next(input) {
+            Ok(matched) => matched,
+            Err(e) => {
+                if E::RECORDING && matches!(e, ErrMode::Backtrack(_)) {
+                    super::rejoin(input, before);
+                }
+                return Err(e);
+            }
+        };
+        let text = match ascii_or_checked(matched.as_ref()) {
+            Ok(t) => t,
+            Err(at) => return Err(invalid_utf8(input, &cp, at)),
+        };
+        match text.parse::<T>() {
+            Ok(v) => {
+                if E::RECORDING {
+                    super::rejoin(input, before);
+                }
+                Ok(v)
+            }
+            Err(e) => {
+                input.reset(&cp);
+                if E::RECORDING {
+                    input.state.cx_mut().furthest = before;
+                }
+                Err(ErrMode::Backtrack(E::external(input, e)))
+            }
+        }
+    }
+}
+
+/// [`dec`] over a run of one ASCII class, which records nothing that could
+/// compete with the reason.
+pub fn dec_run<'a, Cx, T, P, O, E>(
     mut p: P,
 ) -> impl FnMut(&mut ParseBytesOf<'a, Cx>) -> Result<T, ErrMode<E>>
 where

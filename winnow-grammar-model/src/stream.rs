@@ -188,7 +188,8 @@ pub fn check(grammar: &GrammarDefinition, frames: &crate::frame::Frames) -> syn:
 /// back.
 ///
 /// A failure is a cut error or a backtrack. A cut error is caught by
-/// nothing (not by `recover` either); it ends the parse. A backtrack goes
+/// `recover` alone, which skips from where its body began: no `keep:` stands
+/// in one, nor in a rule one reaches. Elsewhere it ends the parse. A backtrack goes
 /// out through sequences, groups of one alternative and rules of one
 /// variant - out of a rule to its calls - until a combinator catches it and
 /// parses on from where it began: an alternative with one after it, `?`,
@@ -242,9 +243,21 @@ fn keeps_are_cut(grammar: &GrammarDefinition) -> syn::Result<bool> {
             }
         }
     }
+    // The rules the body of a `recover` reaches: a cut failure in one of them
+    // goes back too.
+    let mut recovered: HashSet<&str> = HashSet::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for c in walk.calls.iter().filter(|c| defined.contains(&c.callee)) {
+            if c.recovers || recovered.contains(c.caller.as_str()) {
+                changed |= recovered.insert(&c.callee);
+            }
+        }
+    }
     let mut errors: Option<syn::Error> = None;
     for k in &walk.keeps {
-        let e = if k.after.has(Goes::BACK) {
+        let e = if k.after.has(Goes::BACK) || k.recovers || recovered.contains(k.rule.as_str()) {
             syn::Error::new(k.span, KEEP_NOT_CUT)
         } else if let Some(call) = k.after.back(&k.rule, k.span, &after, &fail) {
             let mut e = syn::Error::new(
@@ -339,6 +352,8 @@ impl Goes {
 struct KeepWalk {
     /// The rule walked.
     rule: String,
+    /// Within the body of a `recover`.
+    recovers: bool,
     keeps: Vec<Keep>,
     calls: Vec<Call>,
 }
@@ -347,6 +362,7 @@ struct KeepWalk {
 struct Keep {
     rule: String,
     after: Goes,
+    recovers: bool,
     span: Span,
 }
 
@@ -356,6 +372,7 @@ struct Call {
     callee: String,
     after: Goes,
     fail: Goes,
+    recovers: bool,
     span: Span,
 }
 
@@ -404,6 +421,7 @@ impl KeepWalk {
                         self.keeps.push(Keep {
                             rule: self.rule.clone(),
                             after,
+                            recovers: self.recovers,
                             span: l.name.span(),
                         });
                     }
@@ -467,7 +485,9 @@ impl KeepWalk {
             // A lookahead goes back when it matches, too.
             ModelPattern::Peek(q, _, _) | ModelPattern::Not(q, _) => self.one(q, BACK, BACK),
             ModelPattern::Recover { body, sync, .. } => {
+                let outer = std::mem::replace(&mut self.recovers, true);
                 self.one(body, after, BACK);
+                self.recovers = outer;
                 // The sync is looked for at each position.
                 self.one(sync, BACK, BACK);
             }
@@ -495,6 +515,7 @@ impl KeepWalk {
                         callee: name.to_string(),
                         after,
                         fail,
+                        recovers: self.recovers,
                         span: rule_path.span(),
                     });
                 }

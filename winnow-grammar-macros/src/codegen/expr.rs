@@ -452,8 +452,16 @@ impl<'a> Codegen<'a> {
         self.cut_counter.set(n + 1);
         let depth = quote::format_ident!("__wg_cut_{}", n, span = span);
         (
-            quote_spanned! {span=> let #depth = ::winnow_grammar::rt::cut_begin(#input); },
-            quote_spanned! {span=> ::winnow_grammar::rt::cut_end(#input, #depth); },
+            if self.generic_ctx {
+                quote_spanned! {span=> let #depth = ::winnow_grammar::rt::cut_begin(#input); }
+            } else {
+                quote_spanned! {span=> let #depth = ::winnow_grammar::rt::recorded_cut_begin::<_, _, __WgEr>(#input); }
+            },
+            if self.generic_ctx {
+                quote_spanned! {span=> ::winnow_grammar::rt::cut_end(#input, #depth); }
+            } else {
+                quote_spanned! {span=> ::winnow_grammar::rt::recorded_cut_end::<_, _, __WgEr>(#input, #depth); }
+            },
         )
     }
 
@@ -552,7 +560,8 @@ impl<'a> Codegen<'a> {
 
         let parser_expr = self.generate_parser_expr(pattern, is_lexical, is_discarded);
         let parser_expr = if in_cut {
-            quote_spanned! {span=> ::winnow::combinator::cut_err(#parser_expr) }
+            let cut = self.cut(span);
+            quote_spanned! {span=> #cut(#parser_expr) }
         } else {
             parser_expr
         };
@@ -635,6 +644,19 @@ impl<'a> Codegen<'a> {
         quote! { #rts::lit_byte(#byte, #d, ::core::option::Option::None) }
     }
 
+    /// What wraps an element behind a cut `=>`: winnow's `cut_err`, and where
+    /// a `recover(…)` has to tell such a cut from an action's own, the same
+    /// with a note that it is a `=>`'s (`rt::cut`;
+    /// `winnow_grammar_model::recover`). The note is made on the failing path
+    /// alone and still slowed the matching one.
+    fn cut(&self, span: proc_macro2::Span) -> TokenStream {
+        if self.noted_rules.contains(&*self.current_rule.borrow()) {
+            quote_spanned! {span=> ::winnow_grammar::rt::cut }
+        } else {
+            quote_spanned! {span=> ::winnow::combinator::cut_err }
+        }
+    }
+
     pub fn generate_delimited_step(
         &self,
         inner: &[ModelPattern],
@@ -650,7 +672,8 @@ impl<'a> Codegen<'a> {
 
         let open_parser = self.edge(self.delimiter(open), None);
         let open_stmt = if in_cut {
-            quote_spanned! {span=> let _ = ::winnow::combinator::cut_err(#open_parser).parse_next(#input)?; }
+            let cut = self.cut(span);
+            quote_spanned! {span=> let _ = #cut(#open_parser).parse_next(#input)?; }
         } else {
             quote_spanned! {span=> let _ = #open_parser.parse_next(#input)?; }
         };
@@ -682,7 +705,8 @@ impl<'a> Codegen<'a> {
 
         let close_parser = self.edge(self.delimiter(close), None);
         let close_stmt = if final_cut {
-            quote_spanned! {span=> let _ = ::winnow::combinator::cut_err(#close_parser).parse_next(#input)?; }
+            let cut = self.cut(span);
+            quote_spanned! {span=> let _ = #cut(#close_parser).parse_next(#input)?; }
         } else {
             quote_spanned! {span=> let _ = #close_parser.parse_next(#input)?; }
         };
@@ -1541,15 +1565,22 @@ impl<'a> Codegen<'a> {
             let inner = self.generate_sequence_parser(&seq, is_lexical, true);
             quote_spanned! {span=> ::winnow::Parser::take(#inner) }
         });
+        // A run of one class records nothing on the way, so there is nothing
+        // to keep from competing with the number's own error.
+        let dec = match &seq[..] {
+            [only] if self.is_class_run(only, is_lexical) => "dec_run",
+            _ => "dec",
+        };
+        let dec = quote::format_ident!("{}", dec, span = span);
         match call_generics.first() {
             // The byte driver's `dec` also names what `p` yields.
             Some(ty) if self.is_bytes() => quote_spanned! {span=>
-                #rts::dec::<_, #ty, _, _, _>(#taken)
+                #rts::#dec::<_, #ty, _, _, _>(#taken)
             },
             Some(ty) => quote_spanned! {span=>
-                #rts::dec::<_, #ty, _, _>(#taken)
+                #rts::#dec::<_, #ty, _, _>(#taken)
             },
-            None => quote_spanned! {span=> #rts::dec(#taken) },
+            None => quote_spanned! {span=> #rts::#dec(#taken) },
         }
     }
 
@@ -1748,6 +1779,26 @@ impl<'a> Codegen<'a> {
             return None;
         }
         Some((char_run_class(&name)?, builtin_expectation(&name)?))
+    }
+
+    /// Whether `p` is one scan over an ASCII class: `digit1`, or `digit+`
+    /// where no trivia is skipped between the digits.
+    fn is_class_run(&self, p: &ModelPattern, is_lexical: bool) -> bool {
+        match p {
+            ModelPattern::RuleCall {
+                rule_path,
+                args,
+                binding: None,
+                ..
+            } => rule_path.get_ident().is_some_and(|name| {
+                let name = name.to_string();
+                args.is_empty() && !self.user_rules.contains(&name) && ascii_class(&name).is_some()
+            }),
+            ModelPattern::Plus(inner, _) | ModelPattern::Repeat(inner, _) => {
+                is_lexical && self.class_run_of(inner).is_some()
+            }
+            _ => false,
+        }
     }
 
     /// The built-in `any`, as opposed to a class of ASCII characters.
@@ -1997,7 +2048,11 @@ impl<'a> Codegen<'a> {
             }
             ModelPattern::Cut(_) => {
                 let input_ty = self.input_ty();
-                quote_spanned! {span=> (|i: &mut #input_ty| ::winnow_grammar::rt::commit(i)) }
+                if self.generic_ctx {
+                    quote_spanned! {span=> (|i: &mut #input_ty| ::winnow_grammar::rt::commit(i)) }
+                } else {
+                    quote_spanned! {span=> (|i: &mut #input_ty| ::winnow_grammar::rt::recorded_commit(i)) }
+                }
             }
             ModelPattern::Recover { body, sync, .. } => {
                 self.with_covering(false, || self.recover_parser(body, sync, is_lexical))
@@ -2101,11 +2156,25 @@ impl<'a> Codegen<'a> {
         // recovery: it is what runs over the broken region, and it is
         // reached exactly when a file has many errors.
         let skip = self.edge(self.generate_skip_to(sync, is_lexical), None);
+        use winnow_grammar_model::recover::{cuts, tells_apart};
+        let recover = if !cuts(self.grammar, body) {
+            "recover_recording"
+        } else if !tells_apart(self.grammar, body) {
+            "recover_cut"
+        } else {
+            "recover_noted"
+        };
+        // Whether the fast pass keeps the cut stash (`rt::recorded_commit`).
+        let books = self.generic_ctx.then(|| quote! { true });
+        let books = books.unwrap_or_else(|| quote! { false });
+        let books = (recover != "recover_recording").then(|| quote! { #books, });
+        let recover = quote::format_ident!("{}", recover, span = span);
         quote_spanned! {span=>
-            ::winnow_grammar::rt::recover_recording(
+            ::winnow_grammar::rt::#recover(
                 #body_parser,
                 #skip,
                 #sync_parser,
+                #books
             )
         }
     }
@@ -2374,7 +2443,8 @@ impl<'a> Codegen<'a> {
                 }
                 let p_expr = self.generate_parser_expr(p, is_lexical, discard);
                 if in_cut {
-                    parsers.push(quote_spanned! {span=> ::winnow::combinator::cut_err(#p_expr) });
+                    let cut = self.cut(span);
+                    parsers.push(quote_spanned! {span=> #cut(#p_expr) });
                 } else {
                     parsers.push(p_expr);
                 }
@@ -2400,7 +2470,8 @@ impl<'a> Codegen<'a> {
             let discard_p = discard && get_inner_binding(p).is_none();
             let p_expr = self.generate_parser_expr(p, is_lexical, discard_p);
             if in_cut {
-                parsers.push(quote_spanned! {span=> ::winnow::combinator::cut_err(#p_expr) });
+                let cut = self.cut(span);
+                parsers.push(quote_spanned! {span=> #cut(#p_expr) });
             } else {
                 parsers.push(p_expr);
             }
@@ -2420,7 +2491,11 @@ impl<'a> Codegen<'a> {
             seq_of(parsers, &input_ty)
         };
         if has_cut(seq) {
-            quote_spanned! {span=> ::winnow_grammar::rt::cut_scope(#parser) }
+            if self.generic_ctx {
+                quote_spanned! {span=> ::winnow_grammar::rt::cut_scope(#parser) }
+            } else {
+                quote_spanned! {span=> ::winnow_grammar::rt::recorded_cut_scope(#parser) }
+            }
         } else {
             parser
         }
@@ -2450,7 +2525,8 @@ impl<'a> Codegen<'a> {
             quote_spanned! {span=> preceded(|i: &mut #input_ty| ::winnow_grammar::rt::skip_trivia(#ws, i), #close_p) }
         };
         let close = if has_cut(inner) {
-            quote_spanned! {span=> ::winnow::combinator::cut_err(#close) }
+            let cut = self.cut(span);
+            quote_spanned! {span=> #cut(#close) }
         } else {
             close
         };

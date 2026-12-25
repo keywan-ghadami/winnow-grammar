@@ -32,6 +32,7 @@ pub mod first_bytes;
 pub mod frame;
 pub mod model;
 pub mod parser;
+pub mod recover;
 pub mod stream;
 pub mod validator;
 

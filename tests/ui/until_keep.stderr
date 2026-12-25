@@ -28,8 +28,14 @@ error: in a grammar with a `#[stream]` rule, `until(t; keep: n)` needs a cut `=>
 44 |         LINE -> () = "#" => peek(until("\n"; keep: 4)) until("\n") "\n" -> { () }
    |                                              ^^^^
 
-error: `keep: 0` keeps nothing: drop a field with `until(t; keep: 1)` and ignore its head (ADR 31)
-  --> tests/ui/until_keep.rs:51:52
+error: in a grammar with a `#[stream]` rule, `until(t; keep: n)` needs a cut `=>` before it in its sequence or right after it, outside any `?`, `*`, `+` or alternative it could fail back to, and not in `peek`, `not` or `recover`: the stream drops the rest of a long field as it reads it, and a parse that backtracked to before the `until` would read the field without those bytes (ADR 31)
+  --> tests/ui/until_keep.rs:55:40
    |
-51 |         pub A -> &'a str = h:text(until(";"; keep: 0)) ";" -> { h }
+55 |         LINE -> () = "#" => until("!"; keep: 4) "!" "\n" -> { () }
+   |                                        ^^^^
+
+error: `keep: 0` keeps nothing: drop a field with `until(t; keep: 1)` and ignore its head (ADR 31)
+  --> tests/ui/until_keep.rs:62:52
+   |
+62 |         pub A -> &'a str = h:text(until(";"; keep: 0)) ";" -> { h }
    |                                                    ^
