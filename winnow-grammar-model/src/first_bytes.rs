@@ -10,7 +10,7 @@
 //! test.
 //!
 //! **Sound or nothing.** A set is given only where every match of the
-//! alternative consumes at least one byte and that byte is in the set; where
+//! alternative begins at a byte, and that byte is in the set; where
 //! that cannot be shown - something that can match nothing, a builtin whose
 //! first byte is anything, a hand-written parser, a template, a cycle - there
 //! is no set and the alternative is tried as before. A cut before
@@ -34,15 +34,21 @@
 //!
 //! **What matches nothing says nothing.** `empty`, and a rule all of whose
 //! alternatives consume nothing (Nikaia's `here`, `empty @ at`), are passed
-//! over like a lookahead: the element after them decides.
+//! over: the element after them decides.
+//!
+//! **`peek(p)` demands its byte (Nikaia #4572).** It consumes nothing, but it
+//! matches only where `p` does, so the byte there is one `p` begins with,
+//! whatever follows: `peek("#C") until("\n")` begins at `#`, though `until`
+//! says nothing, and a cut after the `peek` comes too late to matter. Where
+//! what follows is known, the byte is in both sets. `not(p)` says nothing:
+//! `not("ab")` matches at an `a` too.
 //!
 //! Only the fast pass consults the sets (see `rt::first_byte`): an
 //! alternative that was not tried contributes nothing to `expected one of: …`,
 //! so the diagnosing pass tries them all, as it always has.
 
 use crate::model::{GrammarDefinition, ModelPattern, Rule};
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// A set of bytes, one bit each.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -65,6 +71,12 @@ impl ByteSet {
         }
     }
 
+    pub fn intersect(&mut self, other: &ByteSet) {
+        for (a, b) in self.0.iter_mut().zip(other.0) {
+            *a &= b;
+        }
+    }
+
     pub fn contains(&self, b: u8) -> bool {
         self.0[(b >> 6) as usize] & (1 << (b & 63)) != 0
     }
@@ -83,39 +95,155 @@ impl ByteSet {
     }
 }
 
-/// What one element of a sequence says about the sequence's first byte.
-#[derive(Clone, Copy)]
-enum Start {
-    /// Every match consumes a byte, and it is one of these.
-    Consumes(ByteSet),
-    /// It may match nothing; if it consumes, the first byte is one of these.
-    Maybe(ByteSet),
-    /// It consumes nothing - a lookahead - and says nothing either.
-    Transparent,
+/// What may stand at a position: one of these bytes, or the end of the input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Next {
+    bytes: ByteSet,
+    end: bool,
+}
+
+impl Next {
+    const NOTHING: Next = Next {
+        bytes: ByteSet([0; 4]),
+        end: false,
+    };
+    const ANYTHING: Next = Next {
+        bytes: ByteSet([u64::MAX; 4]),
+        end: true,
+    };
+
+    fn or(self, other: Next) -> Next {
+        let mut bytes = self.bytes;
+        bytes.union(&other.bytes);
+        Next {
+            bytes,
+            end: self.end || other.end,
+        }
+    }
+
+    fn and(self, other: Next) -> Next {
+        let mut bytes = self.bytes;
+        bytes.intersect(&other.bytes);
+        Next {
+            bytes,
+            end: self.end && other.end,
+        }
+    }
+}
+
+/// What stands where an element, or a sequence, begins to match.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Start {
+    /// Where it matches and consumes something.
+    consuming: Next,
+    /// Where it matches and consumes nothing: what comes after it begins at
+    /// the same position. `NOTHING` if it always consumes.
+    empty: Next,
+}
+
+impl Start {
     /// Nothing can be said.
-    Unknown,
+    const UNKNOWN: Start = Start {
+        consuming: Next::ANYTHING,
+        empty: Next::ANYTHING,
+    };
+    /// It consumes nothing and says nothing.
+    const TRANSPARENT: Start = Start {
+        consuming: Next::NOTHING,
+        empty: Next::ANYTHING,
+    };
+    /// It never matches: what the alternatives of a choice are joined to.
+    const NEVER: Start = Start {
+        consuming: Next::NOTHING,
+        empty: Next::NOTHING,
+    };
+
+    /// Every match consumes a byte, and it is one of these.
+    fn consumes(bytes: ByteSet) -> Start {
+        Start {
+            consuming: Next { bytes, end: false },
+            empty: Next::NOTHING,
+        }
+    }
+
+    /// Where it matches at all.
+    fn any(self) -> Next {
+        self.consuming.or(self.empty)
+    }
+
+    /// This, then `next`: `next` begins at the same position only where this
+    /// consumed nothing, and there both must allow the byte.
+    fn then(self, next: Start) -> Start {
+        Start {
+            consuming: self.consuming.or(self.empty.and(next.consuming)),
+            empty: self.empty.and(next.empty),
+        }
+    }
+
+    /// This or `other`, as the alternatives of a choice.
+    fn or(self, other: Start) -> Start {
+        Start {
+            consuming: self.consuming.or(other.consuming),
+            empty: self.empty.or(other.empty),
+        }
+    }
+
+    /// This, or nothing at all.
+    fn optional(self) -> Start {
+        self.or(Start::TRANSPARENT)
+    }
+
+    /// `peek(this)`: it matches where this does, and consumes nothing.
+    fn peeked(self) -> Start {
+        Start {
+            consuming: Next::NOTHING,
+            empty: self.any(),
+        }
+    }
 }
 
 /// The first-byte sets of a grammar's alternatives.
 pub struct FirstBytes<'g> {
     rules: HashMap<String, &'g Rule>,
-    /// A rule's set, by name and by whether it is called where trivia has
-    /// already been skipped. `None` while it is being computed, which is how a
-    /// cycle comes out unknown.
-    memo: RefCell<HashMap<(String, bool), Start>>,
-    visiting: RefCell<HashSet<(String, bool)>>,
+    /// What each rule says, called where trivia has not been skipped yet and
+    /// where it has.
+    starts: HashMap<String, [Start; 2]>,
 }
 
 impl<'g> FirstBytes<'g> {
+    /// Works out every rule. Each begins as unknown, and what a round finds
+    /// is put in for the next one until nothing changes: every round's answer
+    /// is sound, since it follows from sound ones. A rule that begins with
+    /// itself stays unknown, unless a `peek` before the cycle says more; and
+    /// the answer does not depend on the order of the rules.
     pub fn new(grammar: &'g GrammarDefinition) -> Self {
-        FirstBytes {
-            rules: grammar
-                .rules
-                .iter()
-                .map(|r| (r.name.to_string(), r))
-                .collect(),
-            memo: RefCell::new(HashMap::new()),
-            visiting: RefCell::new(HashSet::new()),
+        let rules: HashMap<String, &'g Rule> = grammar
+            .rules
+            .iter()
+            .map(|r| (r.name.to_string(), r))
+            .collect();
+        let starts = rules
+            .keys()
+            .map(|name| (name.clone(), [Start::UNKNOWN; 2]))
+            .collect();
+        let mut first = FirstBytes { rules, starts };
+        loop {
+            let mut changed = false;
+            for r in &grammar.rules {
+                let name = r.name.to_string();
+                for trivia_skipped in [false, true] {
+                    let found = first.rule(&name, trivia_skipped);
+                    let known = first.starts.get_mut(&name).expect("every rule has a start");
+                    let known = &mut known[usize::from(trivia_skipped)];
+                    if *known != found {
+                        *known = found;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                return first;
+            }
         }
     }
 
@@ -127,49 +255,39 @@ impl<'g> FirstBytes<'g> {
     /// them. Only there does a syntactic rule called first begin at its own
     /// first token: anywhere else its skip may consume whitespace first.
     pub fn alternative(&self, pattern: &[ModelPattern], trivia_skipped: bool) -> Option<ByteSet> {
-        match self.sequence(pattern, trivia_skipped) {
-            Start::Consumes(set) if !set.is_full() => Some(set),
-            _ => None,
-        }
+        let begins = self.sequence(pattern, trivia_skipped).any();
+        (!begins.end && !begins.bytes.is_full()).then_some(begins.bytes)
     }
 
-    fn sequence(&self, pattern: &[ModelPattern], trivia_skipped: bool) -> Start {
-        self.sequence_in(pattern.iter(), trivia_skipped)
-    }
-
-    fn sequence_in<'p>(
+    fn sequence<'p>(
         &self,
-        pattern: impl Iterator<Item = &'p ModelPattern>,
+        pattern: impl IntoIterator<Item = &'p ModelPattern>,
         trivia_skipped: bool,
     ) -> Start {
-        let mut maybe = ByteSet::default();
+        let mut all = Start::TRANSPARENT;
         for p in pattern {
-            match self.element(p, trivia_skipped) {
-                Start::Consumes(set) => {
-                    maybe.union(&set);
-                    return Start::Consumes(maybe);
-                }
-                Start::Maybe(set) => maybe.union(&set),
-                Start::Transparent => {}
-                Start::Unknown => return Start::Unknown,
+            // Nothing after an element that always consumes begins here.
+            if all.empty == Next::NOTHING {
+                break;
             }
+            all = all.then(self.element(p, trivia_skipped));
         }
-        Start::Maybe(maybe)
+        all
     }
 
     fn element(&self, p: &ModelPattern, trivia_skipped: bool) -> Start {
         match p {
             ModelPattern::Lit { lit, .. } => match lit {
                 syn::Lit::Str(s) => match s.value().as_bytes().first() {
-                    Some(&b) => Start::Consumes(ByteSet::of(&[(b, b)])),
-                    None => Start::Transparent,
+                    Some(&b) => Start::consumes(ByteSet::of(&[(b, b)])),
+                    None => Start::TRANSPARENT,
                 },
                 syn::Lit::Char(c) => {
                     let mut buf = [0u8; 4];
                     let b = c.value().encode_utf8(&mut buf).as_bytes()[0];
-                    Start::Consumes(ByteSet::of(&[(b, b)]))
+                    Start::consumes(ByteSet::of(&[(b, b)]))
                 }
-                _ => Start::Unknown,
+                _ => Start::UNKNOWN,
             },
             ModelPattern::RuleCall {
                 rule_path,
@@ -178,7 +296,7 @@ impl<'g> FirstBytes<'g> {
                 ..
             } => {
                 let Some(name) = rule_path.get_ident().map(|i| i.to_string()) else {
-                    return Start::Unknown;
+                    return Start::UNKNOWN;
                 };
                 // The grammar's own rule under a builtin's name is that rule.
                 if let Some(rule) = self.rules.get(&name) {
@@ -187,9 +305,9 @@ impl<'g> FirstBytes<'g> {
                     // are the call's arguments, and type arguments are left
                     // alone.
                     if !generics.is_empty() || is_template(rule) {
-                        return Start::Unknown;
+                        return Start::UNKNOWN;
                     }
-                    return self.rule(&name, trivia_skipped);
+                    return self.known(&name, trivia_skipped);
                 }
                 // `text(p)`, `bytes(p)`, `intern(p)` and `dec<T>(p)` consume
                 // exactly what `p` consumes, from where `p` began (Nikaia
@@ -204,62 +322,54 @@ impl<'g> FirstBytes<'g> {
                 };
                 if captures {
                     if args.iter().any(|a| a.pattern().is_none()) {
-                        return Start::Unknown;
+                        return Start::UNKNOWN;
                     }
                     let seq = args.iter().filter_map(|a| a.pattern());
-                    return self.sequence_in(seq, trivia_skipped);
+                    return self.sequence(seq, trivia_skipped);
                 }
                 if !generics.is_empty() || !args.is_empty() {
-                    return Start::Unknown;
+                    return Start::UNKNOWN;
                 }
                 builtin(&name)
             }
             ModelPattern::Group { alts, .. } => {
-                let mut all = ByteSet::default();
-                let mut nullable = false;
-                for (seq, _, _) in alts {
-                    match self.sequence(seq, trivia_skipped) {
-                        Start::Consumes(set) => all.union(&set),
-                        Start::Maybe(set) => {
-                            all.union(&set);
-                            nullable = true;
-                        }
-                        Start::Transparent => nullable = true,
-                        Start::Unknown => return Start::Unknown,
-                    }
-                }
-                if nullable {
-                    Start::Maybe(all)
-                } else {
-                    Start::Consumes(all)
-                }
+                alts.iter().fold(Start::NEVER, |all, (seq, _, _)| {
+                    all.or(self.sequence(seq, trivia_skipped))
+                })
             }
-            ModelPattern::Parenthesized(..) => Start::Consumes(ByteSet::of(&[(b'(', b'(')])),
-            ModelPattern::Bracketed(..) => Start::Consumes(ByteSet::of(&[(b'[', b'[')])),
-            ModelPattern::Braced(..) => Start::Consumes(ByteSet::of(&[(b'{', b'{')])),
+            ModelPattern::Parenthesized(..) => Start::consumes(ByteSet::of(&[(b'(', b'(')])),
+            ModelPattern::Bracketed(..) => Start::consumes(ByteSet::of(&[(b'[', b'[')])),
+            ModelPattern::Braced(..) => Start::consumes(ByteSet::of(&[(b'{', b'{')])),
             ModelPattern::Optional(inner, _) | ModelPattern::Repeat(inner, _) => {
-                optional(self.element(inner, trivia_skipped))
+                self.element(inner, trivia_skipped).optional()
             }
             ModelPattern::Bounded { pattern, min, .. } if *min == 0 => {
-                optional(self.element(pattern, trivia_skipped))
+                self.element(pattern, trivia_skipped).optional()
             }
             ModelPattern::Plus(inner, _) | ModelPattern::Bounded { pattern: inner, .. } => {
                 self.element(inner, trivia_skipped)
             }
             ModelPattern::SpanBinding(inner, _, _) => self.element(inner, trivia_skipped),
-            // A lookahead consumes nothing; what it demands of the byte is a
-            // further condition, and leaving it out only makes the set larger.
-            ModelPattern::Peek(..) | ModelPattern::Not(..) => Start::Transparent,
+            ModelPattern::Peek(inner, _, _) => self.element(inner, trivia_skipped).peeked(),
+            // What `not` refuses is more than a byte (see the module's head);
+            // leaving it out only makes the set larger.
+            ModelPattern::Not(..) => Start::TRANSPARENT,
             // A guard consumes nothing either, and can only fail more.
-            ModelPattern::Guard { .. } => Start::Transparent,
+            ModelPattern::Guard { .. } => Start::TRANSPARENT,
             // A cut before anything is consumed makes the alternative's failure
             // a commitment; `until`, `recover`, the scopes and the folds are
             // left alone.
-            _ => Start::Unknown,
+            _ => Start::UNKNOWN,
         }
     }
 
-    /// What a call of the grammar's rule `name` says about the first byte.
+    /// What is known so far of a call of the grammar's rule `name`.
+    fn known(&self, name: &str, trivia_skipped: bool) -> Start {
+        self.starts[name][usize::from(trivia_skipped)]
+    }
+
+    /// What a call of the grammar's rule `name` says about the first byte, by
+    /// what is known of the rules it calls.
     fn rule(&self, name: &str, trivia_skipped: bool) -> Start {
         let rule = self.rules[name];
         // A syntactic rule skips whitespace first; only where that has already
@@ -268,65 +378,19 @@ impl<'g> FirstBytes<'g> {
         // and then the rule at its first token.
         if !rule.is_lexical && !trivia_skipped {
             if !self.rules.contains_key("WS") {
-                return Start::Unknown;
+                return Start::UNKNOWN;
             }
-            let ws = optional(self.rule("WS", false));
-            return self.sequence_of(&[ws, self.rule(name, true)]);
-        }
-        let key = (name.to_string(), trivia_skipped);
-        if let Some(known) = self.memo.borrow().get(&key) {
-            return *known;
-        }
-        if !self.visiting.borrow_mut().insert(key.clone()) {
-            return Start::Unknown;
+            let ws = self.known("WS", false).optional();
+            return ws.then(self.known(name, true));
         }
         // Each alternative of a syntactic rule begins after its skip, whether
-        // that is hoisted or made inside a single alternative.
+        // that is hoisted or made inside a single alternative. One that
+        // consumes nothing, or may: the rule may too, and the element after
+        // the call decides as well.
         let inner = trivia_skipped || !rule.is_lexical;
-        let mut all = ByteSet::default();
-        let mut nullable = false;
-        let mut result = None;
-        for v in &rule.variants {
-            match self.sequence(&v.pattern, inner) {
-                Start::Consumes(set) => all.union(&set),
-                // An alternative that consumes nothing, or may: the rule may
-                // too, and the element after the call decides as well.
-                Start::Maybe(set) => {
-                    all.union(&set);
-                    nullable = true;
-                }
-                Start::Transparent => nullable = true,
-                Start::Unknown => {
-                    result = Some(Start::Unknown);
-                    break;
-                }
-            }
-        }
-        self.visiting.borrow_mut().remove(&key);
-        let result = result.unwrap_or(if nullable {
-            Start::Maybe(all)
-        } else {
-            Start::Consumes(all)
-        });
-        self.memo.borrow_mut().insert(key, result);
-        result
-    }
-
-    /// What a sequence of elements, each already judged, says.
-    fn sequence_of(&self, starts: &[Start]) -> Start {
-        let mut maybe = ByteSet::default();
-        for start in starts {
-            match *start {
-                Start::Consumes(set) => {
-                    maybe.union(&set);
-                    return Start::Consumes(maybe);
-                }
-                Start::Maybe(set) => maybe.union(&set),
-                Start::Transparent => {}
-                Start::Unknown => return Start::Unknown,
-            }
-        }
-        Start::Maybe(maybe)
+        rule.variants.iter().fold(Start::NEVER, |all, v| {
+            all.or(self.sequence(&v.pattern, inner))
+        })
     }
 }
 
@@ -337,13 +401,6 @@ fn is_template(rule: &Rule) -> bool {
         None => true,
         Some(ty) => crate::parser::is_rule_type(ty),
     })
-}
-
-fn optional(inner: Start) -> Start {
-    match inner {
-        Start::Consumes(set) | Start::Maybe(set) => Start::Maybe(set),
-        other => other,
-    }
 }
 
 /// The builtins whose first byte is known, and `empty`, which consumes
@@ -369,10 +426,10 @@ fn builtin(name: &str) -> Start {
         "multispace1" => ByteSet::of(&[(b'\t', b'\r'), (b' ', b' ')]),
         "string" => ByteSet::of(&[(b'"', b'"')]),
         "char" => ByteSet::of(&[(b'\'', b'\'')]),
-        "empty" => return Start::Transparent,
-        _ => return Start::Unknown,
+        "empty" => return Start::TRANSPARENT,
+        _ => return Start::UNKNOWN,
     };
-    Start::Consumes(set)
+    Start::consumes(set)
 }
 
 #[cfg(test)]
@@ -598,5 +655,97 @@ mod tests {
             sets(&g, "LEX"),
             vec![Some(vec![b'\n', b' ', b'f']), Some(vec![b'>'])]
         );
+    }
+
+    #[test]
+    fn a_lookahead_demands_its_byte() {
+        // The probe of Nikaia #4572: `until` says nothing, the `peek` does.
+        let g = grammar(quote! {
+            grammar test {
+                rule B = peek("#C") h:bytes(until("\n")) => "\n" | "#" "x" | until("\n")
+                rule Both = peek(ident) "if" | peek(("a" | "b")) C | peek("(") "x"? | "z"
+                rule C = "b" | "c"
+                rule Alone = peek(";") | "q"
+                rule Cut = peek("a") => any | n:peek(digit) any | "z"
+            }
+        });
+        assert_eq!(
+            sets(&g, "B"),
+            vec![Some(vec![b'#']), Some(vec![b'#']), None]
+        );
+        assert_eq!(
+            sets(&g, "Both"),
+            vec![
+                Some(vec![b'i']),
+                Some(vec![b'b']),
+                Some(vec![b'(']),
+                Some(vec![b'z'])
+            ]
+        );
+        assert_eq!(sets(&g, "Alone"), vec![Some(vec![b';']), Some(vec![b'q'])]);
+        assert_eq!(
+            sets(&g, "Cut"),
+            vec![
+                Some(vec![b'a']),
+                Some((b'0'..=b'9').collect()),
+                Some(vec![b'z'])
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lookahead_that_was_not_reached_demands_nothing() {
+        // Only where what stands before it consumed nothing does the
+        // `peek` look at the first byte; and one that says nothing of its
+        // byte, or a `not`, leaves the choice to what follows.
+        let g = grammar(quote! {
+            grammar test {
+                rule A = ("a" | peek("b")) any | "x"? peek("y") any | any peek("y") | (peek("c") | empty) "d"
+                rule Open = peek(any) any | peek("a"?) any | peek(until(";")) "e" | not("a") any | not("a") "a"
+            }
+        });
+        assert_eq!(
+            sets(&g, "A"),
+            vec![
+                Some(vec![b'a', b'b']),
+                Some(vec![b'x', b'y']),
+                None,
+                Some(vec![b'd'])
+            ]
+        );
+        assert_eq!(
+            sets(&g, "Open"),
+            vec![None, None, Some(vec![b'e']), None, Some(vec![b'a'])]
+        );
+    }
+
+    #[test]
+    fn a_lookahead_before_a_cycle_says_the_same_in_every_order() {
+        // `A` begins with `B` and `B` with `A`, at the same position.
+        let one = grammar(quote! {
+            grammar test {
+                rule A = peek(("a" | "b")) B | "q"
+                rule B = A | "x"
+                rule L = L "b" | "c"
+            }
+        });
+        let other = grammar(quote! {
+            grammar test {
+                rule L = L "b" | "c"
+                rule B = A | "x"
+                rule A = peek(("a" | "b")) B | "q"
+            }
+        });
+        for g in [one, other] {
+            assert_eq!(
+                sets(&g, "A"),
+                vec![Some(vec![b'a', b'b']), Some(vec![b'q'])]
+            );
+            assert_eq!(
+                sets(&g, "B"),
+                vec![Some(vec![b'a', b'b', b'q']), Some(vec![b'x'])]
+            );
+            assert_eq!(sets(&g, "L"), vec![None, Some(vec![b'c'])]);
+        }
     }
 }
