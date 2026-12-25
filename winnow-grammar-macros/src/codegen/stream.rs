@@ -997,6 +997,12 @@ impl Codegen<'_> {
         } else {
             quote! { for<'a> FnMut(A, #item_ret) -> A }
         };
+        let item_body = quote_spanned! {span=>
+            #sep_parse
+            #skip
+            let mut __p = #item_parser;
+            ::winnow::Parser::parse_next(&mut __p, #input)
+        };
         helpers.extend(quote_spanned! {span=>
             #[allow(dead_code, non_snake_case, unused_variables, unused_mut)]
             fn #item_fn<'a, __WgC: ::winnow_grammar::Ctx<State: ::std::fmt::Debug + Clone #state_bound> #emits_bound, __WgEr: #rt_error>(
@@ -1005,10 +1011,11 @@ impl Codegen<'_> {
                 #(#a_names: #a_types),*
             ) -> ::winnow::Result<#item_ret, ::winnow::error::ErrMode<__WgEr>> {
                 use ::winnow::Parser;
-                #sep_parse
-                #skip
-                let mut __p = #item_parser;
-                ::winnow::Parser::parse_next(&mut __p, #input)
+                // A constant: the fast pass is compiled without it.
+                if <__WgEr as ::winnow_grammar::Diagnostics>::RECORDING {
+                    return ::winnow_grammar::rt::stream::diagnosed_item(#input, |#input: &mut #input_ty| { #item_body });
+                }
+                #item_body
             }
 
             /// Makes the step take an item of any input's lifetime: the

@@ -1018,7 +1018,7 @@ impl ByteSet {
 
 /// An alternative that the **fast pass** does not try where the next byte is
 /// not one it can begin with. The code generator puts it only where every
-/// match of the alternative consumes a byte from `set` (see
+/// match of the alternative begins at a byte from `set` (see
 /// `winnow_grammar_model::first_bytes`), so not trying it changes nothing but
 /// the cost of finding out. The diagnosing pass tries it regardless: an
 /// alternative that was not tried would be missing from `expected one of: …`.

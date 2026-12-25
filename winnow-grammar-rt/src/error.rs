@@ -61,6 +61,7 @@ static NOTHING: ErrorCore = ErrorCore {
     begun_at: None,
     invalid_utf8: None,
     excerpt: None,
+    decided: false,
 };
 
 impl std::ops::Deref for ParseError {
@@ -137,6 +138,11 @@ pub struct ErrorCore {
     /// is read: an error of `parse_<rule>_reader` (ADR 27). See
     /// [`ParseError::render_excerpt`].
     pub excerpt: Option<Excerpt>,
+    /// An action refused what its alternative had matched and ended the parse
+    /// with that ([`Diagnostics::refusal`]). Nothing recorded on the way there
+    /// competes with it, however far it got: it was discarded by parts that
+    /// matched. See [`ParseError::merge`].
+    pub decided: bool,
 }
 
 /// **What an error's position says** (Nikaia's `positions:`,
@@ -299,6 +305,28 @@ impl ParseError {
         self
     }
 
+    /// Marks this error as an action's refusal, for one that places it itself
+    /// (at an earlier offset, say) and returns it as a cut. Where the input's
+    /// current position is right, [`Diagnostics::refusal`] is all it takes.
+    pub fn decided(mut self) -> Self {
+        if self.0.is_none() {
+            return self;
+        }
+        self.decided = true;
+        self
+    }
+
+    /// An error whose parse went on past it decided nothing: a refusal an
+    /// action returned as a backtrack ranks like any other error, or it would
+    /// hide every failure after it.
+    pub(crate) fn undecided(mut self) -> Self {
+        // Read first: writing would allocate for an error without a core.
+        if self.decided {
+            self.decided = false;
+        }
+        self
+    }
+
     /// Pushes a rule name onto the stack - on the return path, when an outer
     /// rule passes the error on. Immediate repetitions are swallowed.
     pub fn push_rule(&mut self, rule: &str) {
@@ -309,6 +337,8 @@ impl ParseError {
 
     /// Chooses the more informative of two competing errors.
     ///
+    /// 0. **A refusal** ([`decided`](ErrorCore::decided)): an action that ended
+    ///    the parse is the error, wherever the other one got to.
     /// 1. **Progress**: whoever got further in the input wins - even against a
     ///    `fail(..)` that came earlier.
     /// 2. **Priority** at the same position: `fail` > aggregation > label >
@@ -317,6 +347,11 @@ impl ParseError {
     ///    same position become `expected one of: …`.
     pub fn merge(mut self, other: Self) -> Self {
         use std::cmp::Ordering::*;
+        match (self.decided, other.decided) {
+            (true, false) => return self,
+            (false, true) => return other,
+            _ => {}
+        }
         match self.offset.cmp(&other.offset) {
             Greater => return self,
             Less => return other,
@@ -774,7 +809,8 @@ impl<I: Stream + Location + AsBStr> ParserError<I> for ParseError {
     /// `alt` passes the errors of its branches through here - this is the
     /// error selection for every alternative in the generated code.
     fn or(self, other: Self) -> Self {
-        self.merge(other)
+        // Two alternatives that backtracked.
+        self.undecided().merge(other.undecided())
     }
 
     fn into_inner(self) -> Result<Self::Inner, Self> {
@@ -858,6 +894,13 @@ pub trait Diagnostics: Sized {
     /// expectation of every branch not taken.
     fn record_if_begun<S>(&self, ctx: &mut crate::ParseContext<S>, start: usize);
 
+    /// This error with its positions counted from `at` instead of the start
+    /// of the input - see [`crate::rt::stream::diagnosed_item`].
+    #[doc(hidden)]
+    fn counted_from(self, _at: usize) -> Self {
+        self
+    }
+
     /// The error of a hand-written parser plugged into a grammar. Those
     /// return [`ParseError`] whatever the grammar's error type is.
     fn from_parse_error(e: ParseError) -> Self;
@@ -875,6 +918,18 @@ pub trait Diagnostics: Sized {
     /// without naming every foreign error type in the bound, so the hook
     /// lives on this trait instead.
     fn external<I: Stream + Location + AsBStr, X: fmt::Display>(input: &I, e: X) -> Self;
+
+    /// An action's refusal of what its alternative matched, for the action to
+    /// return as an `ErrMode::Cut`: the parse ends with it, and no failure
+    /// recorded before it competes, however far it got (ADR 15, contract
+    /// point 15).
+    ///
+    /// Returned as an `ErrMode::Backtrack` it ranks as
+    /// [`external`](Self::external) does: the next alternative is tried, and
+    /// what it finds must be able to win.
+    fn refusal<I: Stream + Location + AsBStr, X: fmt::Display>(input: &I, e: X) -> Self {
+        Self::external(input, e)
+    }
 
     /// `byte`, at the current position, is not UTF-8 where a byte grammar
     /// makes text (ADR 25 D5). Returned as a cut; it outranks everything at
@@ -937,6 +992,15 @@ impl Diagnostics for ParseError {
         }
     }
 
+    fn counted_from(mut self, at: usize) -> Self {
+        // Left alone where nothing was diagnosed: a write allocates.
+        if at > 0 && !self.is_undiagnosed() {
+            self.offset = self.offset.saturating_sub(at);
+            self.begun_at = self.begun_at.map(|b| b.saturating_sub(at));
+        }
+        self
+    }
+
     fn from_parse_error(e: ParseError) -> Self {
         e
     }
@@ -947,6 +1011,10 @@ impl Diagnostics for ParseError {
 
     fn external<I: Stream + Location + AsBStr, X: fmt::Display>(input: &I, e: X) -> Self {
         Self::from_stream(input).with_message(e.to_string())
+    }
+
+    fn refusal<I: Stream + Location + AsBStr, X: fmt::Display>(input: &I, e: X) -> Self {
+        Self::external(input, e).decided()
     }
 
     fn invalid_utf8<I: Stream + Location + AsBStr>(input: &I, byte: u8) -> Self {
