@@ -102,6 +102,8 @@ pub fn invalid_utf8<'a, Cx: crate::Ctx, E: Diagnostics>(
     input.reset(start);
     input.next_slice(at);
     let byte = input.as_bstr().first().copied().unwrap_or(0);
+    // No `recover(…)` goes on past it.
+    input.state.cx_mut().cut_by = super::CutBy::Utf8;
     ErrMode::Cut(E::invalid_utf8(input, byte))
 }
 
@@ -491,19 +493,61 @@ where
     P: Parser<ParseBytesOf<'a, Cx>, O, ErrMode<E>>,
     E: RtError<'a, Cx, &'a [u8]>,
 {
-    move |input| {
-        let cp = input.checkpoint();
-        let matched = p.parse_next(input)?;
-        let text = match ascii_or_checked(matched.as_ref()) {
-            Ok(t) => t,
-            Err(at) => return Err(invalid_utf8(input, &cp, at)),
-        };
-        match text.parse::<T>() {
-            Ok(v) => Ok(v),
-            Err(e) => {
-                input.reset(&cp);
-                Err(ErrMode::Backtrack(E::external(input, e)))
+    move |input| dec_impl::<true, _, _, _, _, _>(&mut p, input)
+}
+
+/// [`dec`] over a run of one ASCII class, which records nothing that could
+/// compete with the reason.
+pub fn dec_run<'a, Cx, T, P, O, E>(
+    mut p: P,
+) -> impl FnMut(&mut ParseBytesOf<'a, Cx>) -> Result<T, ErrMode<E>>
+where
+    Cx: crate::Ctx,
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+    O: AsRef<[u8]>,
+    P: Parser<ParseBytesOf<'a, Cx>, O, ErrMode<E>>,
+    E: RtError<'a, Cx, &'a [u8]>,
+{
+    move |input| dec_impl::<false, _, _, _, _, _>(&mut p, input)
+}
+
+/// `APART`: `p` may record on the way ([`super::apart`]).
+#[inline(always)]
+fn dec_impl<'a, const APART: bool, Cx, T, P, O, E>(
+    p: &mut P,
+    input: &mut ParseBytesOf<'a, Cx>,
+) -> Result<T, ErrMode<E>>
+where
+    Cx: crate::Ctx,
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+    O: AsRef<[u8]>,
+    P: Parser<ParseBytesOf<'a, Cx>, O, ErrMode<E>>,
+    E: RtError<'a, Cx, &'a [u8]>,
+{
+    let cp = input.checkpoint();
+    let (matched, before) = if APART {
+        super::apart(p, input)?
+    } else {
+        (p.parse_next(input)?, None)
+    };
+    let text = match ascii_or_checked(matched.as_ref()) {
+        Ok(t) => t,
+        Err(at) => return Err(invalid_utf8(input, &cp, at)),
+    };
+    match text.parse::<T>() {
+        Ok(v) => {
+            super::rejoin(input, before);
+            Ok(v)
+        }
+        Err(e) => {
+            input.reset(&cp);
+            let e = E::external(input, e);
+            if APART {
+                super::instead(input, before, &e);
             }
+            Err(ErrMode::Backtrack(e))
         }
     }
 }

@@ -63,9 +63,20 @@ cut (`None` where nothing was recorded); `rt::finish` weighs a `Cut` against
 A sequence with a cut is a scope (`rt::cut_scope`, or `cut_begin`/`cut_end`
 around its statements): when it matches, its entries go back into `furthest`,
 because a failure after it backtracked past the commitment and nothing
-decided it. A scope left by a `Cut` keeps them aside - the parse ends there.
+decided it. A scope left by a `Cut` keeps them aside - the parse ends there,
+or a `recover` catches it (Nikaia #1216) and closes the scopes its body left
+open (`cut_end`). It catches the cut of a `=>` only; a byte that is not UTF-8
+and an action's own `Cut` pass. The first notes on the context that it is one
+(`ParseContext::cut_by`), where it is found. For the second the generator
+looks whether an action the `recover` reaches may leave its rule early - a
+`return`, a `?`, a macro that may hide one (`winnow_grammar_model::recover`).
+If none does, every other cut is a `=>`'s, and the elements stay `cut_err`
+(`rt::recover_cut`). Only if one does are the rules the `recover` reaches
+generated with `rt::cut`, which notes that it made the cut
+(`rt::recover_noted`): the note is on the failing path, and cost the matching
+one 9 to 15 instructions a statement all the same.
 Nothing else leaves a scope after its cut: every element after it is
-`cut_err`, and so is the trivia skipped between them (`rt::skip_trivia_cut`) -
+`rt::cut` or `cut_err`, and so is the trivia skipped between them (`rt::skip_trivia_cut`) -
 before, a `WS` that could fail let a backtrack out there, and an alternative
 after the committed one was tried.
 
@@ -104,6 +115,13 @@ or not - the stash's handling in the loop over the items (ADR 27, *Cuts
 across steps*). Wall time (`benches/cut.rs`) moved within the noise of the
 shared 4-core machine it was taken on, ±10 % between runs of the same build.
 The stream keeps the same books across its steps (ADR 27, *Errors*).
+
+That table is of a grammar with a `#[stream]` rule. One without keeps the
+books in the diagnosing pass alone (`rt::recorded_commit`): the fast pass
+records nothing, so there is nothing to set aside, and that a cut is open is
+the question of a stream whose step ends. It took 20 to 26 instructions a
+statement off `recover(stmt, ";")*` over a statement with a cut
+(`examples/recover_profile.rs`).
 
 The error is boxed (`ParseError(Box<ErrorCore>)`, fields reachable through `Deref`):
 every closure level of a generated parser holds a `Result<_, ErrMode<ParseError>>`

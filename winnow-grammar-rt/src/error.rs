@@ -62,6 +62,7 @@ static NOTHING: ErrorCore = ErrorCore {
     invalid_utf8: None,
     excerpt: None,
     decided: false,
+    matched: false,
 };
 
 impl std::ops::Deref for ParseError {
@@ -143,6 +144,13 @@ pub struct ErrorCore {
     /// competes with it, however far it got: it was discarded by parts that
     /// matched. See [`ParseError::merge`].
     pub decided: bool,
+    /// The pattern matched, and what it matched was refused: a `dec<T>(p)`
+    /// whose text is no `T`, an action that failed ([`Diagnostics::external`]).
+    /// Such an attempt began even where the error sits at its start, so
+    /// [`ParseContext::record`](crate::ParseContext::record) does not take it
+    /// for an element that could have stood there.
+    #[doc(hidden)]
+    pub matched: bool,
 }
 
 /// **What an error's position says** (Nikaia's `positions:`,
@@ -894,6 +902,14 @@ pub trait Diagnostics: Sized {
     /// expectation of every branch not taken.
     fn record_if_begun<S>(&self, ctx: &mut crate::ParseContext<S>, start: usize);
 
+    /// [`record`](Self::record) of an error nobody needs afterwards, so it is
+    /// not copied.
+    #[doc(hidden)]
+    #[inline]
+    fn keep<S>(self, ctx: &mut crate::ParseContext<S>, start: usize) {
+        self.record(ctx, start);
+    }
+
     /// This error with its positions counted from `at` instead of the start
     /// of the input - see [`crate::rt::stream::diagnosed_item`].
     #[doc(hidden)]
@@ -986,6 +1002,10 @@ impl Diagnostics for ParseError {
         ctx.record(self, start);
     }
 
+    fn keep<S>(self, ctx: &mut crate::ParseContext<S>, start: usize) {
+        ctx.keep(self, start);
+    }
+
     fn record_if_begun<S>(&self, ctx: &mut crate::ParseContext<S>, start: usize) {
         if ctx.began(start, self.offset) {
             ctx.record(self, start);
@@ -1010,7 +1030,9 @@ impl Diagnostics for ParseError {
     }
 
     fn external<I: Stream + Location + AsBStr, X: fmt::Display>(input: &I, e: X) -> Self {
-        Self::from_stream(input).with_message(e.to_string())
+        let mut e = Self::from_stream(input).with_message(e.to_string());
+        e.matched = true;
+        e
     }
 
     fn refusal<I: Stream + Location + AsBStr, X: fmt::Display>(input: &I, e: X) -> Self {

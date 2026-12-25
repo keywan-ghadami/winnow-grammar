@@ -27,6 +27,33 @@
   finds after it. `external`,
   and every parse, is as before. `ErrorCore` has a new field, `decided`.
 
+- **A cut inside `recover(rule, sync)` commits within `rule` (Nikaia
+  #1216).** `stmt = "let" => n:NUM ";"` under `recover(stmt, ";")*` ended the
+  whole parse at the first statement broken after its `let`; it is now
+  skipped and recorded like one broken before it, with the error behind the
+  cut. Past the cut no other alternative of `rule` is tried, as before. What
+  ends the parse still: a byte that is not UTF-8, and an action that returns
+  `ErrMode::Cut` itself. Only where a `recover` reaches both a cut and an
+  action that may do that (it holds a `return`, a `?` or a macro that may hide
+  one) does the generated code note which of the two it was (`rt::cut`
+  instead of winnow's `cut_err`). In a grammar with a
+  stream rule, `until(t; keep: n)` in a rule that `recover` reaches is
+  refused also behind a cut, since the skip goes back over it.
+- **`recover` fails as its rule did where the synchronization point never
+  comes**, instead of with the end of the input its skip ran into.
+- **`dec<T>(p)` reports why its text is no `T` (Nikaia #1216).** The reason
+  (`number too large to fit in target type`) sits at the number's start and
+  lost to `expected a digit` one character behind the number, which the run
+  of digits had recorded on its way. That record no longer competes, and a
+  refused number at the start of a repetition's item counts as an item that
+  began, not as one that could have stood there.
+- **A cut costs a grammar without a `#[stream]` rule nothing in the fast
+  pass.** The books it keeps of the records a cut ruled out are empty there
+  and nobody asks for them, so they are left to the diagnosing pass:
+  `recover(stmt, ";")*` over statements with a cut takes 20 to 26
+  instructions a statement less than before. In the diagnosing pass, an error
+  that is only recorded is no longer copied.
+
 - **An emitted value is held in the parse loop.** `Emitting::emit` and
   `Sink::push` are inlined into the rule that emits (`#[inline(always)]`):
   on Nikaia's VCF bench grammar with `until(...; max:)` on REF/ALT, LLVM

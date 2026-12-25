@@ -45,6 +45,17 @@ grammar! {
     }
 }
 
+// A cut inside `recover` commits within the recovered rule: the skip to the
+// synchronization point starts where the rule did, before the `until`.
+grammar! {
+    grammar Skip {
+        #[stream]
+        pub file -> usize = n:fold(ITEM, || 0usize, |n: usize, _l: ()| n + 1) -> { n }
+        ITEM -> () = recover(LINE, "\n") -> { () }
+        LINE -> () = "#" => until("!"; keep: 4) "!" "\n" -> { () }
+    }
+}
+
 // `keep: 0` keeps nothing.
 grammar! {
     grammar Zero {

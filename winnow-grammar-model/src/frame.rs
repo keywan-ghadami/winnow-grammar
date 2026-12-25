@@ -263,49 +263,55 @@ pub fn check(grammar: &GrammarDefinition, builtins: &HashSet<String>) -> syn::Re
 /// Does the rule write `frame_end` anywhere (the built-in, not a rule of the
 /// grammar's own under that name)?
 fn uses_frame_end(rule: &Rule, user_rules: &HashSet<String>) -> bool {
-    if user_rules.contains(FRAME_END) {
-        return false;
+    !user_rules.contains(FRAME_END)
+        && writes(rule, &|p| match p {
+            ModelPattern::RuleCall { rule_path, .. } => rule_path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == FRAME_END),
+            _ => false,
+        })
+}
+
+/// Does the rule write a pattern `is` takes, at any depth?
+fn writes(rule: &Rule, is: &dyn Fn(&ModelPattern) -> bool) -> bool {
+    rule.variants
+        .iter()
+        .any(|v| v.pattern.iter().any(|p| holds(p, is)))
+}
+
+/// Is `p`, or a pattern within it at any depth, one that `is` takes?
+pub(crate) fn holds(p: &ModelPattern, is: &dyn Fn(&ModelPattern) -> bool) -> bool {
+    let walk = |p: &ModelPattern| holds(p, is);
+    if is(p) {
+        return true;
     }
-    fn walk(p: &ModelPattern) -> bool {
-        match p {
-            ModelPattern::RuleCall {
-                rule_path, args, ..
-            } => {
-                rule_path
-                    .segments
-                    .last()
-                    .is_some_and(|s| s.ident == FRAME_END)
-                    || args.iter().any(|a| match a {
-                        Argument::Positional(p) | Argument::Named(_, p) => walk(p),
-                        Argument::Value(..) => false,
-                    })
-            }
-            ModelPattern::Group { alts, .. } => alts.iter().any(|(seq, _, _)| seq.iter().any(walk)),
-            ModelPattern::Bracketed(inner, _)
-            | ModelPattern::Braced(inner, _)
-            | ModelPattern::Parenthesized(inner, _) => inner.iter().any(walk),
-            ModelPattern::Optional(inner, _)
-            | ModelPattern::Repeat(inner, _)
-            | ModelPattern::Plus(inner, _)
-            | ModelPattern::SpanBinding(inner, _, _)
-            | ModelPattern::Peek(inner, _, _)
-            | ModelPattern::Not(inner, _)
-            | ModelPattern::LexicalScope(inner, _)
-            | ModelPattern::SpacedScope(inner, _) => walk(inner),
-            ModelPattern::Until { pattern, .. }
-            | ModelPattern::Count { pattern, .. }
-            | ModelPattern::Bounded { pattern, .. } => walk(pattern),
-            ModelPattern::Fold { pattern, sep, .. } => {
-                walk(pattern) || sep.as_deref().is_some_and(walk)
-            }
-            ModelPattern::Recover { body, sync, .. } => walk(body) || walk(sync),
-            ModelPattern::Cut(_)
-            | ModelPattern::Fail { .. }
-            | ModelPattern::Guard { .. }
-            | ModelPattern::Lit { .. } => false,
+    match p {
+        ModelPattern::RuleCall { args, .. } => args.iter().filter_map(Argument::pattern).any(walk),
+        ModelPattern::Group { alts, .. } => alts.iter().any(|(seq, _, _)| seq.iter().any(walk)),
+        ModelPattern::Bracketed(inner, _)
+        | ModelPattern::Braced(inner, _)
+        | ModelPattern::Parenthesized(inner, _) => inner.iter().any(walk),
+        ModelPattern::Optional(inner, _)
+        | ModelPattern::Repeat(inner, _)
+        | ModelPattern::Plus(inner, _)
+        | ModelPattern::SpanBinding(inner, _, _)
+        | ModelPattern::Peek(inner, _, _)
+        | ModelPattern::Not(inner, _)
+        | ModelPattern::LexicalScope(inner, _)
+        | ModelPattern::SpacedScope(inner, _) => walk(inner),
+        ModelPattern::Until { pattern, .. }
+        | ModelPattern::Count { pattern, .. }
+        | ModelPattern::Bounded { pattern, .. } => walk(pattern),
+        ModelPattern::Fold { pattern, sep, .. } => {
+            walk(pattern) || sep.as_deref().is_some_and(walk)
         }
+        ModelPattern::Recover { body, sync, .. } => walk(body) || walk(sync),
+        ModelPattern::Cut(_)
+        | ModelPattern::Fail { .. }
+        | ModelPattern::Guard { .. }
+        | ModelPattern::Lit { .. } => false,
     }
-    rule.variants.iter().any(|v| v.pattern.iter().any(walk))
 }
 
 // -----------------------------------------------------------------------------
@@ -928,7 +934,11 @@ fn collect_calls(seq: &[ModelPattern], user_rules: &HashSet<String>, out: &mut V
     }
 }
 
-fn collect_calls_in(p: &ModelPattern, user_rules: &HashSet<String>, out: &mut Vec<String>) {
+pub(crate) fn collect_calls_in(
+    p: &ModelPattern,
+    user_rules: &HashSet<String>,
+    out: &mut Vec<String>,
+) {
     match p {
         ModelPattern::Cut(_)
         | ModelPattern::Fail { .. }
