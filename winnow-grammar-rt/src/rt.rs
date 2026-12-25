@@ -1526,7 +1526,39 @@ where
     P: Parser<ParseInputOf<'a, Cx>, &'a str, ErrMode<E>>,
     E: RtError<'a, Cx>,
 {
-    move |input| dec_impl::<true, _, _, _, _>(&mut p, input)
+    // Each step asks for itself whether the pass records: a function that
+    // the fast pass shares cost it 1 to 12 instructions a number.
+    move |input| {
+        let cp = input.checkpoint();
+        let before = if E::RECORDING { set_aside(input) } else { None };
+        let text = match p.parse_next(input) {
+            Ok(text) => text,
+            Err(e) => {
+                // Behind a cut of `p`'s own they do not compete.
+                if E::RECORDING && matches!(e, ErrMode::Backtrack(_)) {
+                    rejoin(input, before);
+                }
+                return Err(e);
+            }
+        };
+        match text.parse::<T>() {
+            Ok(v) => {
+                if E::RECORDING {
+                    rejoin(input, before);
+                }
+                Ok(v)
+            }
+            Err(e) => {
+                // The number is the whole of what was matched, so the error
+                // belongs at its start, not after it.
+                input.reset(&cp);
+                if E::RECORDING {
+                    input.state.cx_mut().furthest = before;
+                }
+                Err(ErrMode::Backtrack(E::external(input, e)))
+            }
+        }
+    }
 }
 
 /// [`dec`] over a run of one ASCII class, which records nothing that could
@@ -1541,76 +1573,27 @@ where
     P: Parser<ParseInputOf<'a, Cx>, &'a str, ErrMode<E>>,
     E: RtError<'a, Cx>,
 {
-    move |input| dec_impl::<false, _, _, _, _>(&mut p, input)
-}
-
-/// `APART`: `p` may record on the way ([`apart`]).
-#[inline(always)]
-fn dec_impl<'a, const APART: bool, Cx, T, P, E>(
-    p: &mut P,
-    input: &mut ParseInputOf<'a, Cx>,
-) -> Result<T, ErrMode<E>>
-where
-    Cx: crate::Ctx,
-    T: std::str::FromStr,
-    T::Err: std::fmt::Display,
-    P: Parser<ParseInputOf<'a, Cx>, &'a str, ErrMode<E>>,
-    E: RtError<'a, Cx>,
-{
-    let cp = input.checkpoint();
-    let (text, before) = if APART {
-        apart(p, input)?
-    } else {
-        (p.parse_next(input)?, None)
-    };
-    match text.parse::<T>() {
-        Ok(v) => {
-            rejoin(input, before);
-            Ok(v)
-        }
-        Err(e) => {
-            // The number is the whole of what was matched, so the error
-            // belongs at its start, not after it.
-            input.reset(&cp);
-            let e = E::external(input, e);
-            if APART {
-                instead(input, before, &e);
+    move |input| {
+        let cp = input.checkpoint();
+        let text = p.parse_next(input)?;
+        match text.parse::<T>() {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                input.reset(&cp);
+                Err(ErrMode::Backtrack(E::external(input, e)))
             }
-            Err(ErrMode::Backtrack(e))
         }
     }
 }
 
-/// Runs `p` with the records made before it set aside, and hands them out
-/// beside its value: the caller joins them with what `p` recorded
-/// ([`rejoin`]) or puts them back in its place ([`instead`]). Nothing under
-/// the fast pass, which records nothing.
-fn apart<'a, B: Slice, Cx, O, P, E>(
-    p: &mut P,
-    input: &mut InputOf<B, Cx>,
-) -> Result<(O, Option<ParseError>), ErrMode<E>>
-where
-    Cx: crate::Ctx,
-    P: Parser<InputOf<B, Cx>, O, ErrMode<E>>,
-    E: RtError<'a, Cx, B>,
-{
-    if !E::RECORDING {
-        return Ok((p.parse_next(input)?, None));
-    }
-    let before = input.state.cx_mut().furthest.take();
-    match p.parse_next(input) {
-        Ok(v) => Ok((v, before)),
-        Err(e) => {
-            // Behind a cut of `p`'s own they do not compete.
-            if matches!(e, ErrMode::Backtrack(_)) {
-                rejoin(input, before);
-            }
-            Err(e)
-        }
-    }
+/// The records made so far, set aside: they are joined with what is recorded
+/// next ([`rejoin`]) or put back in its place.
+#[inline]
+fn set_aside<B: Slice, Cx: crate::Ctx>(input: &mut InputOf<B, Cx>) -> Option<ParseError> {
+    input.state.cx_mut().furthest.take()
 }
 
-/// The records [`apart`] set aside compete with the ones made since.
+/// The records [`set_aside`] took compete with the ones made since.
 #[inline]
 fn rejoin<B: Slice, Cx: crate::Ctx>(input: &mut InputOf<B, Cx>, before: Option<ParseError>) {
     if let Some(b) = before {
@@ -1619,18 +1602,6 @@ fn rejoin<B: Slice, Cx: crate::Ctx>(input: &mut InputOf<B, Cx>, before: Option<P
             Some(f) => b.merge(f),
             None => b,
         });
-    }
-}
-
-/// The records [`apart`] set aside replace the ones made since.
-#[inline]
-fn instead<'a, B: Slice, Cx: crate::Ctx, E: RtError<'a, Cx, B>>(
-    input: &mut InputOf<B, Cx>,
-    before: Option<ParseError>,
-    _by: &E,
-) {
-    if E::RECORDING {
-        input.state.cx_mut().furthest = before;
     }
 }
 

@@ -493,7 +493,44 @@ where
     P: Parser<ParseBytesOf<'a, Cx>, O, ErrMode<E>>,
     E: RtError<'a, Cx, &'a [u8]>,
 {
-    move |input| dec_impl::<true, _, _, _, _, _>(&mut p, input)
+    // Each step asks for itself whether the pass records: a function that
+    // the fast pass shares cost it 1 to 12 instructions a number.
+    move |input| {
+        let cp = input.checkpoint();
+        let before = if E::RECORDING {
+            super::set_aside(input)
+        } else {
+            None
+        };
+        let matched = match p.parse_next(input) {
+            Ok(matched) => matched,
+            Err(e) => {
+                if E::RECORDING && matches!(e, ErrMode::Backtrack(_)) {
+                    super::rejoin(input, before);
+                }
+                return Err(e);
+            }
+        };
+        let text = match ascii_or_checked(matched.as_ref()) {
+            Ok(t) => t,
+            Err(at) => return Err(invalid_utf8(input, &cp, at)),
+        };
+        match text.parse::<T>() {
+            Ok(v) => {
+                if E::RECORDING {
+                    super::rejoin(input, before);
+                }
+                Ok(v)
+            }
+            Err(e) => {
+                input.reset(&cp);
+                if E::RECORDING {
+                    input.state.cx_mut().furthest = before;
+                }
+                Err(ErrMode::Backtrack(E::external(input, e)))
+            }
+        }
+    }
 }
 
 /// [`dec`] over a run of one ASCII class, which records nothing that could
@@ -509,45 +546,19 @@ where
     P: Parser<ParseBytesOf<'a, Cx>, O, ErrMode<E>>,
     E: RtError<'a, Cx, &'a [u8]>,
 {
-    move |input| dec_impl::<false, _, _, _, _, _>(&mut p, input)
-}
-
-/// `APART`: `p` may record on the way ([`super::apart`]).
-#[inline(always)]
-fn dec_impl<'a, const APART: bool, Cx, T, P, O, E>(
-    p: &mut P,
-    input: &mut ParseBytesOf<'a, Cx>,
-) -> Result<T, ErrMode<E>>
-where
-    Cx: crate::Ctx,
-    T: std::str::FromStr,
-    T::Err: std::fmt::Display,
-    O: AsRef<[u8]>,
-    P: Parser<ParseBytesOf<'a, Cx>, O, ErrMode<E>>,
-    E: RtError<'a, Cx, &'a [u8]>,
-{
-    let cp = input.checkpoint();
-    let (matched, before) = if APART {
-        super::apart(p, input)?
-    } else {
-        (p.parse_next(input)?, None)
-    };
-    let text = match ascii_or_checked(matched.as_ref()) {
-        Ok(t) => t,
-        Err(at) => return Err(invalid_utf8(input, &cp, at)),
-    };
-    match text.parse::<T>() {
-        Ok(v) => {
-            super::rejoin(input, before);
-            Ok(v)
-        }
-        Err(e) => {
-            input.reset(&cp);
-            let e = E::external(input, e);
-            if APART {
-                super::instead(input, before, &e);
+    move |input| {
+        let cp = input.checkpoint();
+        let matched = p.parse_next(input)?;
+        let text = match ascii_or_checked(matched.as_ref()) {
+            Ok(t) => t,
+            Err(at) => return Err(invalid_utf8(input, &cp, at)),
+        };
+        match text.parse::<T>() {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                input.reset(&cp);
+                Err(ErrMode::Backtrack(E::external(input, e)))
             }
-            Err(ErrMode::Backtrack(e))
         }
     }
 }
