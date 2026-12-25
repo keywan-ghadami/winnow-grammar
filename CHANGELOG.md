@@ -27,6 +27,11 @@
   finds after it. `external`,
   and every parse, is as before. `ErrorCore` has a new field, `decided`.
 
+- **A character the end of a read cuts off is waited for.** A stream of a byte
+  grammar (`input bytes;`) answered `invalid UTF-8` for text that is UTF-8
+  where the bytes read so far ended inside a character, some way into a
+  `text(until(…))` or a `raw_ident`. The step is now made again with more
+  input. A character the whole input cuts off is still the error.
 - **A cut inside `recover(rule, sync)` commits within `rule` (Nikaia
   #1216).** `stmt = "let" => n:NUM ";"` under `recover(stmt, ";")*` ended the
   whole parse at the first statement broken after its `let`; it is now

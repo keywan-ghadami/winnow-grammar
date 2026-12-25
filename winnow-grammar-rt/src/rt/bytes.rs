@@ -101,7 +101,14 @@ pub fn invalid_utf8<'a, Cx: crate::Ctx, E: Diagnostics>(
 ) -> ErrMode<E> {
     input.reset(start);
     input.next_slice(at);
-    let byte = input.as_bstr().first().copied().unwrap_or(0);
+    let rest = rest(input);
+    let byte = rest.first().copied().unwrap_or(0);
+    // A character the end of the input cuts off: in a stream, the bytes read
+    // so far end there and the next read brings the rest of it, so the step
+    // is made again with more. At the end of the stream it is what it is.
+    if std::str::from_utf8(rest).is_err_and(|e| e.valid_up_to() == 0 && e.error_len().is_none()) {
+        input.state.cx_mut().touched = true;
+    }
     // No `recover(…)` goes on past it.
     input.state.cx_mut().cut_by = super::CutBy::Utf8;
     ErrMode::Cut(E::invalid_utf8(input, byte))
