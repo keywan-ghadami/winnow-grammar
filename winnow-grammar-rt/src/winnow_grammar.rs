@@ -507,7 +507,7 @@ impl<S> ParseContext<S> {
         if self.in_lookahead || e.lookahead {
             return;
         }
-        let mut e = e.clone();
+        let mut e = e.clone().undecided();
         // Optional, but only where the attempt failed at `start` - the
         // position it would have begun at. The callers are `opt_recording` and
         // a repetition that has met its minimum, so the *attempt* was

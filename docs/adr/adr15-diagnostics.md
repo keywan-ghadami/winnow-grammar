@@ -76,6 +76,17 @@ Nothing else leaves a scope after its cut: every element after it is
 before, a `WS` that could fail let a backtrack out there, and an alternative
 after the committed one was tried.
 
+**An action's refusal decides, progress does not** (Nikaia #2624). An action
+that returns `ErrMode::Cut` ends the parse over what its alternative matched: a
+list of members without a required one, say. The parts that matched may have
+recorded a failure farther on - a repetition's last try, a guard that read one
+character past the end - and it is no reason the parse failed. The action
+builds its error with `Diagnostics::refusal` (or `ParseError::decided`, when it
+sets the offset itself); `merge` prefers a `decided` error before it looks at
+progress, so the parse in memory and the stream, whose earlier steps' records
+sit outside the context, answer alike. An error made with `external` ranks as
+before.
+
 **What a cut costs.** Callgrind, instructions per statement `let vN = N;`
 over 200 000 of them, the input's construction subtracted
 (`scripts/profile-cut.sh`, `examples/cut_profile.rs`). The grammar has a
@@ -124,6 +135,7 @@ nested 500 deep overflowed the stack in a debug build.
 | 12 | The error is a value with fields | `e.expected`, `e.found`, `e.rule_stack`, `e.offset` |
 | 13 | `render(source)` prints the line under the message, with a caret under what was found | `   3 \|     temp: f64,` / `           ^^^^` |
 | 14 | After a cut, its failure is the error; what was recorded before the cut does not compete with it | `a declared handle`, not the farther ``expected `x` `` |
+| 15 | An action's `refusal`, returned as a cut, is the error; nothing recorded before it competes | ``the field `b` is missing``, not the farther ``expected `x` `` |
 
 Built-ins get an expectation (`identifier`, `integer literal`, …) because
 winnow's primitives only report the position.
