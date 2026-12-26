@@ -186,4 +186,13 @@ grammar! {
     }
 }
 
+// With a closure for the value of what failed it is the same skip.
+grammar! {
+    grammar RecoverValueInside {
+        ITEM -> i32 = v:i32 -> { v }
+        #[frame]
+        RECORD -> i32 = v:recover(ITEM, ";", |_, _| 0) ";" "\n" -> { v }
+    }
+}
+
 fn main() {}

@@ -1242,6 +1242,29 @@ fn same_until(p1: &ModelPattern, p2: &ModelPattern) -> bool {
     same_limit && pattern_structure_eq(t1, t2)
 }
 
+/// Two `recover(…)` alike: a closure is the same only when written the same.
+fn same_recover(p1: &ModelPattern, p2: &ModelPattern) -> bool {
+    let (
+        ModelPattern::Recover {
+            body: b1,
+            sync: s1,
+            make: m1,
+            ..
+        },
+        ModelPattern::Recover {
+            body: b2,
+            sync: s2,
+            make: m2,
+            ..
+        },
+    ) = (p1, p2)
+    else {
+        return false;
+    };
+    let written = |m: &Option<Box<syn::Expr>>| m.as_ref().map(|m| quote::quote!(#m).to_string());
+    written(m1) == written(m2) && pattern_structure_eq(b1, b2) && pattern_structure_eq(s1, s2)
+}
+
 fn pattern_structure_eq(p1: &ModelPattern, p2: &ModelPattern) -> bool {
     let p1 = peel(p1);
     let p2 = peel(p2);
@@ -1318,14 +1341,7 @@ fn pattern_structure_eq(p1: &ModelPattern, p2: &ModelPattern) -> bool {
                 && written(d1) == written(d2)
                 && pattern_structure_eq(p1, p2)
         }
-        (
-            ModelPattern::Recover {
-                body: b1, sync: s1, ..
-            },
-            ModelPattern::Recover {
-                body: b2, sync: s2, ..
-            },
-        ) => pattern_structure_eq(b1, b2) && pattern_structure_eq(s1, s2),
+        (ModelPattern::Recover { .. }, ModelPattern::Recover { .. }) => same_recover(p1, p2),
         (ModelPattern::Until { .. }, ModelPattern::Until { .. }) => same_until(p1, p2),
         (ModelPattern::LexicalScope(p1, _), ModelPattern::LexicalScope(p2, _)) => {
             pattern_structure_eq(p1, p2)

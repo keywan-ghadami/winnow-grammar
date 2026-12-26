@@ -894,7 +894,7 @@ pub fn idents_of_tokens(ts: &TokenStream, out: &mut HashSet<String>) {
 }
 
 /// Every identifier a pattern's expressions mention: arguments, guards,
-/// computed bounds, a fold's init and step.
+/// computed bounds, a fold's init and step, the closure of a `recover`.
 pub fn idents_of_pattern(p: &ModelPattern, out: &mut HashSet<String>) {
     match p {
         ModelPattern::RuleCall { args, .. } => {
@@ -962,9 +962,14 @@ pub fn idents_of_pattern(p: &ModelPattern, out: &mut HashSet<String>) {
         ModelPattern::Until { pattern, .. } | ModelPattern::Count { pattern, .. } => {
             idents_of_pattern(pattern, out)
         }
-        ModelPattern::Recover { body, sync, .. } => {
+        ModelPattern::Recover {
+            body, sync, make, ..
+        } => {
             idents_of_pattern(body, out);
             idents_of_pattern(sync, out);
+            if let Some(make) = make {
+                idents_of_tokens(&make.to_token_stream(), out);
+            }
         }
         ModelPattern::Cut(_) | ModelPattern::Lit { .. } | ModelPattern::Fail { .. } => {}
     }

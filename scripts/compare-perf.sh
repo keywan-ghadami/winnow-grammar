@@ -46,6 +46,7 @@ profiles=(
     "find_profile none short mid long"
     "emit_profile none item one two"
     "recover_profile none plain cut refuses stream broken dec dec_eager"
+    "recover_value_profile none plain value stream broken"
 )
 
 base_sha=$(git rev-parse --verify "$base_rev^{commit}")
