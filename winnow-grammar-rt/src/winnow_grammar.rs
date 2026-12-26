@@ -225,17 +225,18 @@ pub struct ParseContext<S = ()> {
     #[doc(hidden)]
     pub emitting: bool,
     /// What a step of a grammar that may drop bytes (`until(t; keep: n)`,
-    /// ADR 31) needs: set by the stream driver of such a grammar only, so
-    /// that every other context stays as small as it was - it is moved per
-    /// parse.
+    /// ADR 31) needs, and what an error made for the closure of a
+    /// `recover(…)` does: set by the stream driver of such a grammar, and
+    /// where the first such error is made, so that every other context stays
+    /// as small as it was - it is moved per parse.
     #[doc(hidden)]
     pub drops: Option<Box<StepDrops>>,
 }
 
-/// What a step of a grammar that may drop bytes needs (ADR 31):
-/// [`ParseContext::drops`].
+/// What a step of a grammar that may drop bytes needs (ADR 31), and one that
+/// makes errors of its own: [`ParseContext::drops`].
 #[doc(hidden)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct StepDrops {
     /// Whether an `until(t; keep: n)` may ask the stream to drop the rest of
     /// a long field unread: set by the stream driver for a step over a
@@ -248,6 +249,13 @@ pub struct StepDrops {
     /// (counted from the step's start) lie `hole.1` bytes further on in the
     /// whole input. `(usize::MAX, 0)` without one.
     pub hole: (usize, usize),
+    /// This is a stream, and says where a step's window lies (`place`)
+    /// before an error is made in it (`rt::recover_with`).
+    pub places: bool,
+    /// Where the window of this step lies among the lines of the input.
+    pub place: Option<rt::Place>,
+    /// A step failed for want of `place`: it is parsed again with it.
+    pub place_wanted: bool,
 }
 
 impl Default for StepDrops {
@@ -256,6 +264,9 @@ impl Default for StepDrops {
             can_skip: false,
             skip: None,
             hole: (usize::MAX, 0),
+            places: false,
+            place: None,
+            place_wanted: false,
         }
     }
 }

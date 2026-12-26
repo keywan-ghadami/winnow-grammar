@@ -25,6 +25,7 @@ pub mod bytes;
 mod find;
 mod pool;
 pub(crate) mod reader;
+mod recover_with;
 pub mod stream;
 mod sync;
 
@@ -35,6 +36,8 @@ pub use pool::{Pool, Texts};
 pub use reader::{fold_reader, fold_reader_as, text_block, Reading};
 #[doc(hidden)]
 pub use reader::{Buf, Buffer, Drops, Holes, NoDrops, Shelved};
+#[doc(hidden)]
+pub use recover_with::{forget_place, made_by, recover_with, Place, Recovers};
 pub use stream::{
     edge, edge_exact, edge_quoted, edge_reach, edge_reach_exact, span_at, span_past, touch,
     AsyncRefill,
@@ -2042,7 +2045,8 @@ where
 /// Three functions, for what the body reaches
 /// (`winnow_grammar_model::recover`): this one where there is no `=>` in it,
 /// so that no cut failure is one to recover from; [`recover_cut`]; and
-/// [`recover_noted`].
+/// [`recover_noted`]. With a closure for the value of a failed body, it is
+/// [`recover_with`].
 pub fn recover_recording<'a, B: Slice, Cx, O, Skipped, Synced, Bo, K, Y, E>(
     mut body: Bo,
     mut skip: K,

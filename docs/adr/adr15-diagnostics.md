@@ -80,6 +80,24 @@ Nothing else leaves a scope after its cut: every element after it is
 before, a `WS` that could fail let a backtrack out there, and an alternative
 after the committed one was tried.
 
+**An item a `recover` skipped can say why** (Nikaia #5074). The fast pass has
+no error, and a parse that recovers succeeds, so no replay follows. With a
+third argument `recover` diagnoses the item on its own
+(`rt::recover_with`): once `sync` is found, the body runs again from its start
+over `ParseError`, and `best` picks among what came out and what was recorded
+on the way. The records and the rule stack of the parse around it are set
+aside meanwhile, in the diagnosing pass too: the fast pass could not know
+them, and the closure gets the same error in every mode. That is why the error
+names no rule outside the one that writes the `recover`. The second run comes
+only for an item that failed, so nothing is snapshot for it: a user state is
+as the first run left it.
+
+The error carries its excerpt. In memory the lines are counted from the last
+failed item on; a stream's step does not see what lies before its window, so
+the stream hands it a `Place` (the lines before it, and the beginning of its
+first line). It works that out only when an item asks: the item is given up,
+and parsed again in the next window over the same bytes.
+
 **An action's refusal decides, progress does not** (Nikaia #2624). An action
 that returns `ErrMode::Cut` ends the parse over what its alternative matched: a
 list of members without a required one, say. The parts that matched may have
@@ -161,6 +179,5 @@ winnow's primitives only report the position.
   `AddContext<StrContext>`, so winnow combinators keep working unchanged.
 * `ParseContext` has two new fields (`furthest`, `rules`). Code that builds it
   through `Default` is unaffected.
-* Still missing compared to syn-grammar: `recover(..)` does not report the
-  error it skipped over (it is discarded, not remembered), and `until` has no
-  expectation. Both are additions, not rebuilds.
+* Still missing compared to syn-grammar: `until` has no expectation. That is
+  an addition, not a rebuild.

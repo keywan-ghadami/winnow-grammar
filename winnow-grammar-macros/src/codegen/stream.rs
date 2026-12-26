@@ -260,6 +260,7 @@ impl Codegen<'_> {
         (params, names): (&[TokenStream], &[&syn::Ident]),
     ) -> TokenStream {
         let span = Span::mixed_site();
+        let plain_whole = self.plain_whole();
         let state_bound = self.state_bound();
         let vis = &rule.vis;
         let ret = &rule.return_type;
@@ -286,7 +287,7 @@ impl Codegen<'_> {
                 let mut __run = |context: &mut ::winnow_grammar::ParseContext<__WgS>, #(#params),*|
                     -> ::core::result::Result<#ret, ::winnow_grammar::ParseError>
                 {
-                    let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, _, __WgS, #reach, true>::whole(
+                    let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, _, __WgS, #reach, true #plain_whole>::whole(
                         input, checked, context, #k,
                     );
                     let __value = #slice_body;
@@ -496,14 +497,35 @@ impl Codegen<'_> {
     fn each_buffer(&self, path: &StreamPath) -> (TokenStream, TokenStream) {
         let shelving = self.shelves(&path.levels[0].rule);
         self.shelf_body.set(shelving);
-        let holes = self.holes();
+        let (holes, places) = (self.holes(), self.places());
         if shelving {
             (
-                quote! { , false, ::winnow_grammar::rt::Shelved #holes },
-                quote! { , ::winnow_grammar::rt::Shelved },
+                quote! { , false, ::winnow_grammar::rt::Shelved #holes #places },
+                quote! { , ::winnow_grammar::rt::Shelved #places },
             )
         } else {
-            (self.plain_buffer(), quote! {})
+            (self.plain_buffer(), self.plain_whole())
+        }
+    }
+
+    /// The buffer type of an entry over an input all in memory that does not
+    /// shelve, as [`Codegen::plain_buffer`]: nothing is dropped there.
+    fn plain_whole(&self) -> TokenStream {
+        let places = self.places();
+        if places.is_empty() {
+            return places;
+        }
+        quote! { , ::winnow_grammar::rt::Buf #places }
+    }
+
+    /// The last type argument of a `Stream` whose steps make errors of their
+    /// own, and need to know where they lie: that of a grammar in which a
+    /// `recover(…)` makes a value of what failed. No other pays for it.
+    fn places(&self) -> TokenStream {
+        if winnow_grammar_model::recover::makes_values(self.grammar) {
+            quote! { , true }
+        } else {
+            quote! {}
         }
     }
 
@@ -512,11 +534,11 @@ impl Codegen<'_> {
     /// may drop (`until(t; keep: n)`, ADR 31) - only then does the buffer
     /// keep a hole, and only then do its steps pay for it.
     fn plain_buffer(&self) -> TokenStream {
-        if self.streams.drops {
-            quote! { , false, ::winnow_grammar::rt::Buf<::winnow_grammar::rt::Drops> }
-        } else {
-            quote! {}
+        let (holes, places) = (self.holes(), self.places());
+        if holes.is_empty() && places.is_empty() {
+            return quote! {};
         }
+        quote! { , false, ::winnow_grammar::rt::Buf #holes #places }
     }
 
     /// The type argument of a buffer that may keep a hole, where the
@@ -541,6 +563,7 @@ impl Codegen<'_> {
         params: &[TokenStream],
     ) -> TokenStream {
         let span = Span::mixed_site();
+        let places = self.places();
         let state_bound = self.state_bound();
         let vis = &rule.vis;
         let ret = &rule.return_type;
@@ -580,7 +603,7 @@ impl Codegen<'_> {
             ) -> ::core::result::Result<::core::ops::ControlFlow<__WgB, #ret>, ::winnow_grammar::ParseError> {
                 let mut __broken: ::core::option::Option<__WgB> = ::core::option::Option::None;
                 let mut __wg_spare = #spare_held;
-                let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, _, __WgS, #reach, false, ::winnow_grammar::rt::Pool>::new(
+                let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, _, __WgS, #reach, false, ::winnow_grammar::rt::Pool #places>::new(
                     reader, context, reading, #k,
                 );
                 __stream.context().emitting = true;

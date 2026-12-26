@@ -334,8 +334,16 @@ impl<'a> Codegen<'a> {
             quote_spanned! {span=> ::winnow_grammar::rt::entry }
         };
 
+        // The lines an error made in the parse is placed by are this input's.
+        let forget = if winnow_grammar_model::recover::makes_values(self.grammar) {
+            quote! { ::winnow_grammar::rt::forget_place(input); }
+        } else {
+            quote! {}
+        };
+
         quote! {
             move |input: &mut #input_ty| -> ::winnow::Result<#ret_type, #err_type> {
+                #forget
                 #entry(input, #fast, #slow)
             }
         }

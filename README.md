@@ -57,7 +57,8 @@ in arg
 
 A parse that succeeds pays nothing for this: the diagnosis is made only when
 it fails. `recover(rule, sync)` keeps going after an error and collects every
-one of them, as an editor or a compiler wants.
+one of them, as an editor or a compiler wants; with a third argument,
+`recover(rule, sync, |error, range| …)`, each stands in the tree at its place.
 
 **Mistakes in the grammar are compile errors, at the line that has them** -
 not a stack overflow at runtime, not a branch that silently never matches:

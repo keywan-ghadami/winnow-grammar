@@ -1051,6 +1051,7 @@ pub struct Stream<
     const TRACK: bool = false,
     const WHOLE: bool = false,
     B: reader::Buffer = reader::Buf,
+    const PLACES: bool = false,
 > {
     reader: R,
     block: usize,
@@ -1114,7 +1115,8 @@ impl<
         const TRACK: bool,
         const WHOLE: bool,
         B: reader::Buffer,
-    > Stream<'c, K, R, S, TRACK, WHOLE, B>
+        const PLACES: bool,
+    > Stream<'c, K, R, S, TRACK, WHOLE, B, PLACES>
 {
     /// A stream over `reader`, parsing on `context`: user state, recoveries
     /// and all are there as the parse leaves them - no copy is made. `k` is
@@ -1128,6 +1130,12 @@ impl<
         k: usize,
     ) -> Self {
         context.begin_parse();
+        if PLACES {
+            let d = context.drops.get_or_insert_with(Box::default);
+            d.places = true;
+            d.place = None;
+            d.place_wanted = false;
+        }
         Stream {
             reader,
             block: reading.block.max(1),
@@ -1148,6 +1156,34 @@ impl<
             furthest: None,
             cut_stash: Vec::new(),
             _kind: PhantomData,
+        }
+    }
+
+    /// Where the window that begins at `start` lies among the stream's lines.
+    #[cold]
+    fn place(&self, start: usize) -> super::Place {
+        if WHOLE {
+            let lines = reader::Lines {
+                bytes: self.src,
+                dropped: 0,
+                lines: 0,
+                line_start: 0,
+            };
+            return super::Place::at(lines, start, None);
+        }
+        self.buf.place(start)
+    }
+
+    /// Tells an attempt whose window begins at `start` where that lies, if it
+    /// may make an error (`PLACES`).
+    #[inline]
+    fn place_attempt(&mut self, start: usize) {
+        if PLACES {
+            let place = self.place(start);
+            if let Some(d) = &mut self.context().drops {
+                d.place = Some(place);
+                d.place_wanted = false;
+            }
         }
     }
 
@@ -1320,6 +1356,12 @@ impl<
             d.can_skip = !R::DEFER && !WHOLE && !pass.last && self.buf.hole().0 == usize::MAX;
             d.hole = origin.hole.get();
         }
+        if let Some(d) = ctx.drops.as_mut().filter(|_| PLACES) {
+            // The fast pass asks for it, where an item can be parsed again.
+            let now = d.place_wanted || !lazy || last || pass.diagnose;
+            d.place = now.then(|| self.place(self.pos));
+            d.place_wanted = false;
+        }
         ctx.trivia_memo = TRIVIA_UNSEEN;
         ctx.last_trivia = (usize::MAX, usize::MAX);
         ctx.furthest = None;
@@ -1432,9 +1474,15 @@ impl<
                     input.state.furthest = recorded.take();
                 }
                 // A drop asked for stays in the context: the refill makes
-                // it ([`Stream::settle`]).
-                let skip = B::SKIPS && input.state.drops.as_ref().is_some_and(|d| d.skip.is_some());
-                break if skip {
+                // it ([`Stream::settle`]). So does the place an error asked
+                // for: the next window has it.
+                let asked = (B::SKIPS || PLACES)
+                    && input
+                        .state
+                        .drops
+                        .as_ref()
+                        .is_some_and(|d| d.skip.is_some() || d.place_wanted);
+                break if asked {
                     Stop::Refill
                 } else if window - at >= lookahead {
                     Stop::TooFar
@@ -1513,6 +1561,14 @@ impl<
         };
         match stop {
             Stop::Refill => {
+                // An error asked where the window lies: the next one, over
+                // the same bytes, says it.
+                if PLACES {
+                    let drops = &self.context().drops;
+                    if drops.as_ref().is_some_and(|d| d.place_wanted) {
+                        return Ok(true);
+                    }
+                }
                 // An `until(t; keep: n)` asked to drop: only a buffer that
                 // drops is asked to, so the check is not in any other
                 // stream (ADR 31).
@@ -2152,6 +2208,7 @@ impl<
             Option<&mut Probe<'_>>,
         ) -> Result<T, Fail>,
     {
+        self.place_attempt(start);
         let origin = self.origin_at(start);
         let visible = self.visible;
         let ctx = self
@@ -2233,6 +2290,7 @@ impl<
     where
         F: for<'w> FnMut(&mut Held<'w, K, S>, &Pass, usize, B::Shelf<'w>) -> Result<T, Fail>,
     {
+        self.place_attempt(start);
         let origin = self.origin_at(start);
         let ctx = self.ctx.take().expect("the context is back between steps");
         let recovered = begin_attempt(ctx, origin, rules, &pass);
@@ -2632,8 +2690,14 @@ impl<
     }
 }
 
-impl<'c, K: Kind, S: Clone + std::fmt::Debug, const TRACK: bool, B: reader::Buffer>
-    Stream<'c, K, std::io::Empty, S, TRACK, true, B>
+impl<
+        'c,
+        K: Kind,
+        S: Clone + std::fmt::Debug,
+        const TRACK: bool,
+        B: reader::Buffer,
+        const PLACES: bool,
+    > Stream<'c, K, std::io::Empty, S, TRACK, true, B, PLACES>
 {
     /// A stream over an input that is all in memory: the steps read it
     /// where it is, nothing is copied, and every step knows it has the rest
@@ -2681,7 +2745,8 @@ impl<
         const TRACK: bool,
         const WHOLE: bool,
         B: reader::Buffer,
-    > Drop for Stream<'_, K, R, S, TRACK, WHOLE, B>
+        const PLACES: bool,
+    > Drop for Stream<'_, K, R, S, TRACK, WHOLE, B, PLACES>
 {
     fn drop(&mut self) {
         if let Some(ctx) = self.ctx.take() {

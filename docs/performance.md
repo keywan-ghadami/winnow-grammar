@@ -163,6 +163,7 @@ only those counts are the ones CI checks.
 | `find_profile` | a scan for one of two bytes, `until(";" \| "\n")`, over names of 9, 24 and 40 bytes: the field ends in the inline 16-byte head, in the next 16 bytes, or in the AVX2 search (`winnow-grammar-rt/src/rt/find.rs`) |
 | `emit_profile` | `_state.emit` from a row's action under `_reader_each` (ADR 28): no emit, one value a row, two - the second goes to the sink's cold path |
 | `recover_profile` | `recover(stmt, ";")*` over statements that all match, without and with a cut `=>` in the statement, with an action that may refuse it, from a stream, and with every second one broken; and `dec<T>(p)`, in the fast and in the diagnosing pass |
+| `recover_value_profile` | `recover(stmt, ";", \|e, at\| …)*` (Nikaia #5074): every statement matching, in memory and from a stream, next to a plain `recover`; and every tenth one broken, which is diagnosed on its own |
 
 `scripts/profile-cut.sh` and `scripts/profile-stream.sh` turn the counts of
 one revision into instructions per item, the tables of the ADRs. A new

@@ -1102,17 +1102,31 @@ impl Buffer for Pool {
 
     fn excerpt(&self, offset: usize) -> Option<crate::error::Excerpt> {
         // An error's way out: the kept bytes are put together once.
+        self.lines_of(&self.kept()).excerpt(offset)
+    }
+
+    fn place(&self, start: usize) -> super::Place {
+        super::Place::at(self.lines_of(&self.kept()), start, None)
+    }
+}
+
+impl Pool {
+    /// The kept bytes, in one piece.
+    fn kept(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
         for (seg, end) in self.parts() {
             bytes.extend_from_slice(&seg.bytes()[..end - seg.start]);
         }
+        bytes
+    }
+
+    fn lines_of<'b>(&self, bytes: &'b [u8]) -> Lines<'b> {
         Lines {
-            bytes: &bytes,
+            bytes,
             dropped: self.dropped,
             lines: self.lines,
             line_start: self.line_start,
         }
-        .excerpt(offset)
     }
 }
 
