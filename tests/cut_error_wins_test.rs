@@ -373,6 +373,8 @@ fn a_cut_failure_counts_from_the_window_its_item_was_in() {
             ManyItems::parse_pairs_slice,
         ) {
             assert_eq!(mem.offset, 10, "{mem:?}");
+            // The item is numbered though it failed after its cut.
+            assert_eq!(mem.rule_stack, ["pair", "item 4", "pairs"], "{mem:?}");
         }
     }
 }

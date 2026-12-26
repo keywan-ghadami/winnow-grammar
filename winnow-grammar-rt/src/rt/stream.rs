@@ -1476,6 +1476,12 @@ impl<
                     if let Some(s) = snapshot {
                         input.state.user_state = s;
                     }
+                    // A cut leaving the item is numbered as a backtrack
+                    // leaving it is: `in item 3` either way.
+                    let fail = match fail {
+                        Fail::Cut(e) => Fail::Cut(e.map(|e| e.item(*n + 1))),
+                        fail => fail,
+                    };
                     break Stop::Failed(fail);
                 }
             }
@@ -2757,6 +2763,11 @@ fn attempt_result<T, S>(
         Err(fail) => {
             let cut = matches!(fail, Fail::Cut(_));
             let e = fail.error().map(|mut e| {
+                // A cut leaving an item is numbered as a backtrack leaving
+                // it is.
+                if let (true, Some(k)) = (cut, item) {
+                    e = e.item(k);
+                }
                 for r in rules.iter().rev() {
                     e.push_rule(r);
                 }
