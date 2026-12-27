@@ -128,6 +128,9 @@ pub enum ModelPattern {
         binding: Option<Ident>,
         body: Box<ModelPattern>,
         sync: Box<ModelPattern>,
+        /// What a failed `body`'s value is, `|e, at| …`; without it the
+        /// construct yields an `Option`.
+        make: Option<Box<syn::Expr>>,
         span: proc_macro2::Span,
     },
     /// `peek(p)`, and `name:peek(p)`, which binds what `p` matched without
@@ -448,11 +451,13 @@ impl ModelPattern {
                 binding,
                 body,
                 sync,
+                make,
                 kw_token,
             } => ModelPattern::Recover {
                 binding,
                 body: Box::new((*body).into()),
                 sync: Box::new((*sync).into()),
+                make,
                 span: kw_token.span(), // Custom Keyword has .span()
             },
             parser::Pattern::Peek(p, binding, token) => {

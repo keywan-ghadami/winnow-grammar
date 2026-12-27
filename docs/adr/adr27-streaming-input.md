@@ -501,10 +501,9 @@ and a bounded channel over `_each` give an iterator today (SYNTAX.md).
 value, `recoveries`, and `recovered` under `Eager` - and a skip longer than
 `max_frame` is the too-far error. A cut `=>` inside the recovered rule
 commits within it and is recovered from, there as anywhere (Nikaia #1216;
-ADR 15). Whether a stream should diagnose a recovered item by itself
-under `Replay` - cheap here, impossible in memory, and so a divergence from
-the parse in memory that would have to be asked for - is left to the first
-real item grammar that needs it (TODO §8).
+ADR 15). A plain `recover` keeps no error under `Replay`, in a stream as in
+memory; one with a closure diagnoses the item it skips in both (Nikaia #5074;
+ADR 15, *An item a `recover` skipped can say why*).
 
 `tests/stream_each_test.rs`: every item once and in order under every
 `Diagnose` mode, read a byte at a time and whole, with a user state of size 0

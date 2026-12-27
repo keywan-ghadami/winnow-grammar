@@ -80,6 +80,17 @@ fn names(grammar: &GrammarDefinition) -> HashSet<String> {
     grammar.rules.iter().map(|r| r.name.to_string()).collect()
 }
 
+/// Whether a `recover(…)` of the grammar makes a value of what failed: its
+/// third argument (Nikaia #5074).
+pub fn makes_values(grammar: &GrammarDefinition) -> bool {
+    let makes = |p: &ModelPattern| matches!(p, ModelPattern::Recover { make: Some(_), .. });
+    grammar
+        .rules
+        .iter()
+        .flat_map(|r| &r.variants)
+        .any(|v| v.pattern.iter().any(|p| holds(p, &makes)))
+}
+
 /// Whether there is a cut `=>` in what `body`, the body of a `recover(…)`,
 /// reaches.
 pub fn cuts(grammar: &GrammarDefinition, body: &ModelPattern) -> bool {
@@ -140,6 +151,7 @@ fn leaves_early(p: &ModelPattern) -> bool {
                     .any(may)
         }
         ModelPattern::Guard { cond, .. } => may(cond),
+        ModelPattern::Recover { make, .. } => make.as_deref().is_some_and(may),
         _ => false,
     }
 }
@@ -204,6 +216,26 @@ mod tests {
             }
         })
         .is_empty());
+    }
+
+    #[test]
+    fn a_closure_of_a_recover_that_may_leave_counts() {
+        // As an action does: the inner closure for the outer `recover`, not
+        // for its own, whose body it is not in.
+        let rules = |make: TokenStream| {
+            noted(quote! {
+                grammar test {
+                    rule file = recover(block, "}")*
+                    rule block = "{" => recover(stmt, ";", #make)* "}"
+                    rule stmt -> u32 = "let" => n:u32 -> { n }
+                }
+            })
+        };
+        assert!(rules(quote! { |e, _| e.offset as u32 }).is_empty());
+        assert_eq!(
+            rules(quote! { |e, _| { if e.offset > 3 { return 0; } 1 } }),
+            ["block", "file", "stmt"]
+        );
     }
 
     #[test]

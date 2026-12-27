@@ -918,6 +918,8 @@ pub enum Pattern {
         binding: Option<Ident>,
         body: Box<Pattern>,
         sync: Box<Pattern>,
+        /// `recover(body, sync, |e, at| …)`: what a failed `body`'s value is.
+        make: Option<Box<syn::Expr>>,
         kw_token: kw::recover,
     },
     /// `peek(p)`; the binding is the one of `name:peek(p)`.
@@ -1337,20 +1339,7 @@ impl ToTokens for Pattern {
                 token::At::default().to_tokens(tokens);
                 id.to_tokens(tokens);
             }
-            Pattern::Recover {
-                binding,
-                body,
-                sync,
-                ..
-            } => {
-                binding_to_tokens(binding.as_ref(), tokens);
-                kw::recover::default().to_tokens(tokens);
-                token::Paren::default().surround(tokens, |t| {
-                    body.to_tokens(t);
-                    token::Comma::default().to_tokens(t);
-                    sync.to_tokens(t);
-                });
-            }
+            Pattern::Recover { .. } => self.recover_to_tokens(tokens),
             Pattern::Peek(p, binding, _) => {
                 binding_to_tokens(binding.as_ref(), tokens);
                 keyword_call(&kw::peek::default(), p, tokens);
@@ -1429,6 +1418,31 @@ impl Pattern {
             }
             _ => unreachable!("called only on a delimited group"),
         }
+    }
+
+    /// `recover(body, sync)`, with the closure where there is one.
+    fn recover_to_tokens(&self, tokens: &mut TokenStream) {
+        let Pattern::Recover {
+            binding,
+            body,
+            sync,
+            make,
+            ..
+        } = self
+        else {
+            unreachable!("only a `recover` gets here");
+        };
+        binding_to_tokens(binding.as_ref(), tokens);
+        kw::recover::default().to_tokens(tokens);
+        token::Paren::default().surround(tokens, |t| {
+            body.to_tokens(t);
+            token::Comma::default().to_tokens(t);
+            sync.to_tokens(t);
+            if let Some(make) = make {
+                token::Comma::default().to_tokens(t);
+                make.to_tokens(t);
+            }
+        });
     }
 
     /// `p{n}`, `p{n,}`, `p{n,m}`, with literal or computed bounds.
@@ -1783,7 +1797,7 @@ fn parse_delimited(input: ParseStream, binding: Option<Ident>) -> Result<Pattern
     }
 }
 
-/// `recover(body, sync)`.
+/// `recover(body, sync)` or `recover(body, sync, |e, at| …)`.
 fn parse_recover(input: ParseStream, binding: Option<Ident>) -> Result<Pattern> {
     let kw_token = input.parse::<kw::recover>()?;
     let content;
@@ -1791,10 +1805,22 @@ fn parse_recover(input: ParseStream, binding: Option<Ident>) -> Result<Pattern> 
     let body = content.parse()?;
     let _ = content.parse::<Token![,]>()?;
     let sync = content.parse()?;
+    let make = if content.peek(Token![,]) {
+        let _ = content.parse::<Token![,]>()?;
+        Some(Box::new(content.parse::<syn::Expr>()?))
+    } else {
+        None
+    };
+    if !content.is_empty() {
+        return Err(content.error(
+            "expected `recover(rule, sync)` or `recover(rule, sync, |error, range| value)`",
+        ));
+    }
     Ok(Pattern::Recover {
         binding,
         body: Box::new(body),
         sync: Box::new(sync),
+        make,
         kw_token,
     })
 }

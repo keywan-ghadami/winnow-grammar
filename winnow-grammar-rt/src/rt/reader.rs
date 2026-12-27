@@ -349,9 +349,14 @@ impl<H: Holes> Buf<H> {
         if at < h {
             return lines.excerpt(offset);
         }
-        // Past the hole: the bytes after it, with the lines before it and
-        // in it counted, and the line beginning in the hole or before it -
-        // shown from the hole on, as a line whose start is gone.
+        let after = self.after_hole(h, d);
+        after.excerpt(offset.max(after.dropped))
+    }
+
+    /// Past the hole `(h, d)`: the bytes after it, with the lines before it
+    /// and in it counted, and the line beginning in the hole or before it -
+    /// shown from the hole on, as a line whose start is gone.
+    fn after_hole(&self, h: usize, d: usize) -> Lines<'_> {
         let before = &self.data[..h];
         let (hole_lines, after_hole_line) = self.hole.newlines();
         let line_start = if after_hole_line != usize::MAX {
@@ -362,13 +367,12 @@ impl<H: Holes> Buf<H> {
                 None => self.line_start,
             }
         };
-        let after = Lines {
+        Lines {
             bytes: &self.data[h..self.filled],
             dropped: self.dropped + h + d,
             lines: self.lines + count_lines(before) + hole_lines,
             line_start,
-        };
-        after.excerpt(offset.max(after.dropped))
+        }
     }
 
     /// The hole ([`Buf::skip_through`]): its index and length, or
@@ -540,6 +544,10 @@ pub trait Buffer {
     fn extend_read(&mut self, got: usize, asked: usize);
     /// The line the stream position `offset` is on, if it is still kept.
     fn excerpt(&self, offset: usize) -> Option<crate::error::Excerpt>;
+    /// Where the byte at `start` lies among the lines of the stream, for the
+    /// errors a step whose window begins there makes itself
+    /// ([`recover_with`](super::recover_with())).
+    fn place(&self, start: usize) -> super::Place;
     /// Whether [`Buffer::skip_through`] drops: a buffer whose kept items
     /// may view what it holds does not.
     const SKIPS: bool = false;
@@ -636,6 +644,24 @@ impl<H: Holes> Buffer for Buf<H> {
 
     fn excerpt(&self, offset: usize) -> Option<crate::error::Excerpt> {
         Buf::excerpt(self, offset)
+    }
+
+    fn place(&self, start: usize) -> super::Place {
+        let (h, d) = self.hole();
+        if start >= h {
+            return super::Place::at(self.after_hole(h, d), start - h, None);
+        }
+        let lines = Lines {
+            bytes: self.bytes(),
+            dropped: self.dropped,
+            lines: self.lines,
+            line_start: self.line_start,
+        };
+        super::Place::at(
+            lines,
+            start,
+            (h != usize::MAX).then(|| self.hole.newlines()),
+        )
     }
 
     const SKIPS: bool = H::SKIPS;
@@ -757,6 +783,10 @@ impl<H: Holes> Buffer for Shelved<H> {
 
     fn excerpt(&self, offset: usize) -> Option<crate::error::Excerpt> {
         Buffer::excerpt(&self.buf, offset)
+    }
+
+    fn place(&self, start: usize) -> super::Place {
+        Buffer::place(&self.buf, start)
     }
 
     const SKIPS: bool = H::SKIPS;
