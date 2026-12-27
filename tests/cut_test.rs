@@ -6,8 +6,10 @@
 //! delimiters, repetitions, and between the alternatives of a rule. These
 //! tests answer it by behaviour.
 
-use winnow_grammar::grammar;
+use winnow::prelude::*;
+use winnow::stream::LocatingSlice;
 use winnow_grammar::testing::WinnowTestExt;
+use winnow_grammar::{grammar, ParseContext, ParseError, ParseInput};
 
 grammar! {
     grammar Cut {
@@ -152,4 +154,54 @@ fn a_cut_right_after_a_rule_call_parses() {
     Cut::parse_sep_cut()
         .parse_test("--c")
         .assert_failure_contains("b");
+}
+
+// -----------------------------------------------------------------------------
+// A cut leaving the element of a repetition is numbered as a backtrack leaving
+// it is: the `item N` frame says which element failed either way.
+// -----------------------------------------------------------------------------
+
+grammar! {
+    grammar Numbered {
+        pub list -> () = "[" entry ("," entry)* "]" -> { () }
+        rule entry -> () = "{" => digit+ "}" -> { () }
+
+        // Bound, counted and folded: the three loops there are.
+        pub pairs -> usize = xs:("a" => "b")* "c" -> { xs.len() }
+        pub counted -> usize = n:count(("a" => "b")*) "c" -> { n }
+        pub folded -> usize =
+            n:fold(pair, || 0usize, |acc: usize, _x| acc + 1) "c" -> { n }
+        rule pair -> () = "a" => "b" -> { () }
+    }
+}
+
+macro_rules! rule_stack {
+    ($parser:expr, $src:expr) => {{
+        let mut input = ParseInput::<()> {
+            state: ParseContext::default(),
+            input: LocatingSlice::new($src),
+        };
+        let e: ParseError = $parser.parse_next(&mut input).unwrap_err();
+        e.rule_stack.clone()
+    }};
+}
+
+#[test]
+fn a_cut_leaving_a_repetition_element_keeps_its_number() {
+    // The third `entry` is the second element of `("," entry)*`.
+    let stack = rule_stack!(Numbered::parse_list(), "[{1},{2},{x}]");
+    let at = stack.iter().position(|r| r == "entry").unwrap();
+    assert_eq!(stack[at + 1], "item 2", "{stack:?}");
+
+    // The first `entry` stands outside the repetition: no frame from it
+    // between `entry` and `list` (the `item 1` below `entry` is `digit+`'s).
+    let stack = rule_stack!(Numbered::parse_list(), "[{x}]");
+    assert_eq!(stack, vec!["item 1", "entry", "list"]);
+
+    let stack = rule_stack!(Numbered::parse_pairs(), "ababac");
+    assert!(stack.iter().any(|r| r == "item 3"), "{stack:?}");
+    let stack = rule_stack!(Numbered::parse_counted(), "ababac");
+    assert!(stack.iter().any(|r| r == "item 3"), "{stack:?}");
+    let stack = rule_stack!(Numbered::parse_folded(), "ababac");
+    assert!(stack.iter().any(|r| r == "item 3"), "{stack:?}");
 }
