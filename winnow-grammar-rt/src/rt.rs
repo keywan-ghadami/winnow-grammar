@@ -2053,7 +2053,7 @@ where
 /// (`winnow_grammar_model::recover`): this one where there is no `=>` in it,
 /// so that no cut failure is one to recover from; [`recover_cut`]; and
 /// [`recover_noted`]. With a closure for the value of a failed body, it is
-/// [`recover_with`].
+/// `recover_with`.
 pub fn recover_recording<'a, B: Slice, Cx, O, Skipped, Synced, Bo, K, Y, E>(
     mut body: Bo,
     mut skip: K,
