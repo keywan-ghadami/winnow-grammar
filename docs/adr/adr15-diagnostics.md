@@ -159,7 +159,7 @@ nested 500 deep overflowed the stack in a debug build.
 | 7 | … but only without progress; otherwise its own message stays | ``expected `"` `` |
 | 8 | `fail("…")` wins at the same position | `custom failure here` |
 | 9 | Progress beats `fail` | ``expected `b` `` instead of the `fail` text |
-| 10 | List items carry their index | `in item 2` |
+| 10 | List items carry their index - also where a cut inside the item failed, one frame per repetition it leaves | `in item 2` |
 | 11 | `Display` without position, `render(source)` with it | winnow's `Parser::parse` prints the position itself |
 | 12 | The error is a value with fields | `e.expected`, `e.found`, `e.rule_stack`, `e.offset` |
 | 13 | `render(source)` prints the line under the message, with a caret under what was found | `   3 \|     temp: f64,` / `           ^^^^` |

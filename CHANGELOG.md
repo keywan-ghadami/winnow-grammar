@@ -40,6 +40,13 @@
   finds after it. `external`,
   and every parse, is as before. `ErrorCore` has a new field, `decided`.
 
+- **A cut leaving the element of a repetition keeps its `item N` frame
+  (Nikaia #2495).** Every repetition, in memory and in a stream, numbered an
+  element's error with `item N` only when it backtracked; a cut inside the
+  element (`"{" => digit+ "}"`) left the loop unnumbered, so the error could
+  not say which element failed. It is numbered with the same index now and
+  stays a cut. Only the failure path changes.
+
 - **A character the end of a read cuts off is waited for.** A stream of a byte
   grammar (`input bytes;`) answered `invalid UTF-8` for text that is UTF-8
   where the bytes read so far ended inside a character, some way into a

@@ -100,6 +100,10 @@ interned into 4-byte symbols.
 - [docs/adr/](docs/adr/) - why things are as they are, and what was measured.
 - [CHANGELOG.md](CHANGELOG.md) - what changed.
 
+The macro's reader, checks and generator also exist in Nikaia, as the package
+[parser-generator](https://github.com/Nikaia-Foundation/Nikaia/tree/develop/packages/parser-generator)
+of the Nikaia repository.
+
 ## Features
 
 - **Inline Grammars**: Define your grammar directly in your Rust code using the `grammar!` macro.

@@ -1427,6 +1427,7 @@ where
                     input.reset(&cp);
                     break;
                 }
+                Err(ErrMode::Cut(e)) => return Err(ErrMode::Cut(e.item(items.len() + 1))),
                 Err(e) => return Err(e),
             }
         }
@@ -1497,6 +1498,7 @@ where
                     input.reset(&cp);
                     break;
                 }
+                Err(ErrMode::Cut(e)) => return Err(ErrMode::Cut(e.item(seen + 1))),
                 Err(e) => return Err(e),
             }
         }
@@ -1793,7 +1795,12 @@ macro_rules! fold_loop {
                 Err(e) => {
                     let start = if $guard { start } else { fold_start!($input, cp) };
                     stopped($input, $seen, start);
-                    return Err(e);
+                    // A cut leaving the item is numbered as a backtrack
+                    // leaving it is.
+                    return Err(match e {
+                        ErrMode::Cut(e) => ErrMode::Cut(e.item(base + $seen + 1)),
+                        e => e,
+                    });
                 }
             }
         }

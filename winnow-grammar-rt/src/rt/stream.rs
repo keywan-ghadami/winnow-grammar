@@ -1524,6 +1524,7 @@ impl<
                     if let Some(s) = snapshot {
                         input.state.user_state = s;
                     }
+                    // A cut: [`Stream::failed`] numbers it, off this loop.
                     break Stop::Failed(fail);
                 }
             }
@@ -1553,12 +1554,6 @@ impl<
         F: for<'w> FnMut(&mut Held<'w, K, S>, &Pass, usize, B::Shelf<'w>) -> Result<bool, Fail>,
         G: FnOnce() -> R::Replayer<'c, K, S>,
     {
-        let last = pass.last;
-        let diagnose = Pass {
-            diagnose: true,
-            last,
-            replay: false,
-        };
         match stop {
             Stop::Refill => {
                 // An error asked where the window lies: the next one, over
@@ -1603,34 +1598,67 @@ impl<
                 }
                 Ok(false)
             }
-            Stop::Failed(fail) if pass.diagnose => {
-                let e = fail.error().map(|mut e| {
-                    for r in rules.iter().rev() {
-                        e.push_rule(r);
-                    }
-                    let e = shift(e, self.origin_at(self.pos));
-                    match &self.furthest {
-                        Some(f) => f.clone().merge(e),
-                        None => e,
-                    }
-                });
-                Err(e.unwrap_or_else(ParseError::undiagnosed))
-            }
-            Stop::Failed(_) if mode == Diagnose::Off => Err(ParseError::undiagnosed()),
-            Stop::Failed(_) => {
-                self.flush();
-                let keep = self.context().user_state.clone();
-                self.replay_prev(rules, f, Some(*n + 1), last);
-                self.context().user_state = keep;
-                match self
-                    .attempt_held(self.pos, rules, f, diagnose, Some(*n + 1))
-                    .0
-                {
-                    // The diagnosing pass took what the fast one did not.
-                    Ok(_) => Ok(true),
-                    Err(Fail::Stop) => Ok(false),
-                    Err(fail) => Err(fail.error().unwrap_or_else(ParseError::undiagnosed)),
+            Stop::Failed(fail) => self.failed(fail, rules, n, f, pass, mode),
+        }
+    }
+
+    /// An item that failed ([`Stop::Failed`]): the error, or the item parsed
+    /// again with the diagnosing pass for what the fast one did not record.
+    ///
+    /// A function of its own, and `n` by reference: [`Stream::settle`] is
+    /// inlined beside the item loop, and what a failure does there takes
+    /// registers from it - numbering the item cost every item that matches
+    /// an instruction (`held_profile each`).
+    #[cold]
+    #[inline(never)]
+    fn failed<F>(
+        &mut self,
+        fail: Fail,
+        rules: &'static [&'static str],
+        n: &usize,
+        f: &mut F,
+        pass: &Pass,
+        mode: Diagnose,
+    ) -> Result<bool, ParseError>
+    where
+        F: for<'w> FnMut(&mut Held<'w, K, S>, &Pass, usize, B::Shelf<'w>) -> Result<bool, Fail>,
+    {
+        let last = pass.last;
+        let diagnose = Pass {
+            diagnose: true,
+            last,
+            replay: false,
+        };
+        if pass.diagnose {
+            let e = fail.error().map(|e| {
+                // A cut leaving the item is numbered as a backtrack
+                // leaving it is: `in item 3` either way.
+                let mut e = e.item(*n + 1);
+                for r in rules.iter().rev() {
+                    e.push_rule(r);
                 }
+                let e = shift(e, self.origin_at(self.pos));
+                match &self.furthest {
+                    Some(f) => f.clone().merge(e),
+                    None => e,
+                }
+            });
+            Err(e.unwrap_or_else(ParseError::undiagnosed))
+        } else if mode == Diagnose::Off {
+            Err(ParseError::undiagnosed())
+        } else {
+            self.flush();
+            let keep = self.context().user_state.clone();
+            self.replay_prev(rules, f, Some(*n + 1), last);
+            self.context().user_state = keep;
+            match self
+                .attempt_held(self.pos, rules, f, diagnose, Some(*n + 1))
+                .0
+            {
+                // The diagnosing pass took what the fast one did not.
+                Ok(_) => Ok(true),
+                Err(Fail::Stop) => Ok(false),
+                Err(fail) => Err(fail.error().unwrap_or_else(ParseError::undiagnosed)),
             }
         }
     }
@@ -2822,6 +2850,11 @@ fn attempt_result<T, S>(
         Err(fail) => {
             let cut = matches!(fail, Fail::Cut(_));
             let e = fail.error().map(|mut e| {
+                // A cut leaving an item is numbered as a backtrack leaving
+                // it is.
+                if let (true, Some(k)) = (cut, item) {
+                    e = e.item(k);
+                }
                 for r in rules.iter().rev() {
                     e.push_rule(r);
                 }
