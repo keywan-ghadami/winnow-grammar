@@ -3,6 +3,19 @@
 
 ## [0.2.0] - Unreleased
 
+### Added
+
+- **`recover(rule, sync, |error, range| value)` makes a value of what failed
+  (Nikaia #5074).** The optional third argument is called for each item that
+  failed, with its `ParseError` and the range skipped, and the construct then
+  yields `rule`'s own type instead of an `Option`. The error is there in
+  every `Diagnose` mode: an item that failed in the fast pass, and only that,
+  is parsed once more with the diagnosing engine, so its actions run twice.
+  The error's offset is the whole input's and it carries its line, in a stream
+  too. Without the third argument `recover` is generated as before. In the
+  model, `Pattern::Recover` and `ModelPattern::Recover` have a new field
+  `make`; `StepDrops` (hidden) has three more and is no longer `Copy`.
+
 ### Changed
 
 - **`peek(p)` gives an alternative its first byte (Nikaia #4572).** The

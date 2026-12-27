@@ -913,6 +913,58 @@ rule T = "bool"
   byte that is not UTF-8, and an action that returns `ErrMode::Cut` itself.
   The failure of a parser the grammar does not define is recovered from.
   Where `sync` is never found, `recover` fails as `rule` did.
+- **`recover(rule, sync, |error, range| value)`**: the same, and what the
+  closure returns is the value of a `rule` that failed. The construct yields
+  `rule`'s own type, not an `Option` of it, so a mistake stands in the tree at
+  its place:
+
+  ```rust
+  # use winnow_grammar::grammar;
+  #[derive(Debug, PartialEq)]
+  pub enum Stmt { Let(i64), Broken(String, std::ops::Range<usize>) }
+
+  grammar! {
+      grammar Block {
+          pub block -> Vec<Stmt> =
+              "{" xs:recover(stmt, ";", |e, at| Stmt::Broken(e.headline(), at))* "}" -> { xs }
+          stmt -> Stmt = "let" n:NUM ";" -> { Stmt::Let(n) }
+          NUM -> i64 = n:dec<i64>(digit+) -> { n }
+      }
+  }
+  # use winnow::{stream::LocatingSlice, Parser};
+  # fn main() {
+  # let mut input = winnow_grammar::ParseInput {
+  #     input: LocatingSlice::new("{ let 1; let x; }"),
+  #     state: winnow_grammar::ParseContext::<()>::default(),
+  # };
+  # let said = "expected a digit; found unexpected token `x`".to_string();
+  # assert_eq!(
+  #     Block::parse_block().parse_next(&mut input).unwrap(),
+  #     [Stmt::Let(1), Stmt::Broken(said, 9..15)]
+  # );
+  # }
+  ```
+
+  * `error` is a `ParseError`: the failure of `rule`, the best of what it
+    found, as at the end of a parse. It names the rules from the one the
+    `recover` is written in inward, not those around it, and what the parse
+    recorded before `rule` began does not compete with it. Its offset is the
+    whole input's, a stream's included, and it carries its line, so
+    `render_excerpt()` prints it without the source.
+  * `range` is what a span bound with `@` around the `recover` would be: from
+    where `rule` began to where the parse goes on, what `sync` matched
+    included unless it stands in a `peek`. The closure may read `input`, as an
+    action does.
+  * It is called only where the parse goes on: not where `sync` is never
+    found, nor for the two failures that end the parse. A stream that parses
+    an item again with more input calls it again, and keeps the last value.
+  * It works in every `Diagnose` mode, `Off` included. The fast pass has no
+    error, so where `rule` failed, and only there, `rule` runs once more from
+    its start with the diagnosing engine: **the actions of an item that failed
+    run twice**, what they write to the state or emit included. An item that
+    matches costs what it does without the closure.
+  * `ParseContext::recoveries` counts these too; `recovered` holds their
+    errors under `Diagnose::Eager`, as those of a plain `recover`.
 - **`par_fold(rule, init, step, merge)`**: `fold` plus a merge, over a `#[frame]`
   rule — see **Frames and parallel parsing** below.
 - **`fold(rule, init, step)`**: Repeats `rule` zero or more times (bounded by
@@ -1619,7 +1671,9 @@ is the error that says so. For YAML's documents the sync point is the next
 marker: `recover(document, peek(("---" (" " | "\n"))))`.
 
 An item may commit with `=>` for its better messages: a cut inside `recover`
-commits within its rule, and the record is skipped (see `recover` above). An
+commits within its rule, and the record is skipped (see `recover` above). With
+a closure, `recover(entry, "\n", |e, at| Rec::Broken(e, at))`, the item says
+what was wrong with the record, at its place in the stream. An
 `until(t; keep: n)` may not stand in there, since the skip starts where the
 item began and the stream may have dropped part of it (ADR 31).
 

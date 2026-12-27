@@ -117,3 +117,9 @@ error: the literal "\n" in rule `NL` can consume the boundary "\n" of frame `LIN
     |
 182 |         NL -> () = "\n" -> { () }
     |                    ^^^^
+
+error: `recover(…)` in rule `RECORD` skips input up to a synchronization token that is then consumed; under the boundary "\n" of frame `RECORD` that skip cannot be kept inside the frame. Recover per frame instead, with an alternative that takes the rest of the frame: `(… | until(frame_end)) frame_end`
+   --> tests/ui/frames.rs:194:27
+    |
+194 |         RECORD -> i32 = v:recover(ITEM, ";", |_, _| 0) ";" "\n" -> { v }
+    |                           ^^^^^^^

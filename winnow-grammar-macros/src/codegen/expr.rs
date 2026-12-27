@@ -2054,9 +2054,11 @@ impl<'a> Codegen<'a> {
                     quote_spanned! {span=> (|i: &mut #input_ty| ::winnow_grammar::rt::recorded_commit(i)) }
                 }
             }
-            ModelPattern::Recover { body, sync, .. } => {
-                self.with_covering(false, || self.recover_parser(body, sync, is_lexical))
-            }
+            ModelPattern::Recover {
+                body, sync, make, ..
+            } => self.with_covering(false, || {
+                self.recover_parser(body, sync, make.as_deref(), is_lexical)
+            }),
             // Unbound, what `peek` matched is never read either.
             // What lookahead matched lies past where it stops: checked in
             // full wherever it stands (`edge::covered_rules`).
@@ -2141,11 +2143,14 @@ impl<'a> Codegen<'a> {
     }
 
     /// `recover(body, sync)`: the body, or - when it fails - a skip to the
-    /// synchronization point and the point itself.
+    /// synchronization point and the point itself. With `make`, the closure
+    /// of `recover(body, sync, |e, at| …)`, the value of a failed body is
+    /// what it returns (`rt::recover_with`).
     fn recover_parser(
         &self,
         body: &ModelPattern,
         sync: &ModelPattern,
+        make: Option<&syn::Expr>,
         is_lexical: bool,
     ) -> TokenStream {
         let span = Span::mixed_site();
@@ -2157,16 +2162,45 @@ impl<'a> Codegen<'a> {
         // reached exactly when a file has many errors.
         let skip = self.edge(self.generate_skip_to(sync, is_lexical), None);
         use winnow_grammar_model::recover::{cuts, tells_apart};
-        let recover = if !cuts(self.grammar, body) {
-            "recover_recording"
+        let (recover, recovers) = if !cuts(self.grammar, body) {
+            ("recover_recording", quote! { Backtracks })
         } else if !tells_apart(self.grammar, body) {
-            "recover_cut"
+            ("recover_cut", quote! { Cuts })
         } else {
-            "recover_noted"
+            ("recover_noted", quote! { NotedCuts })
         };
         // Whether the fast pass keeps the cut stash (`rt::recorded_commit`).
         let books = self.generic_ctx.then(|| quote! { true });
         let books = books.unwrap_or_else(|| quote! { false });
+        if let Some(make) = make {
+            let input = &self.input_ident;
+            let input_ty = self.input_ty();
+            let rule = self.current_rule.borrow().clone();
+            // The body a second time, over the diagnosing engine's error: an
+            // alias in the closure's block stands for the rule's `__WgEr`,
+            // which the body's code names. The closure is called where
+            // `input` is the parse's, as in an action, and through a function
+            // whose bound gives its parameters their types.
+            return quote_spanned! {span=>
+                ::winnow_grammar::rt::recover_with(
+                    #body_parser,
+                    |#input: &mut #input_ty| -> ::winnow::Result<_, ::winnow::error::ErrMode<::winnow_grammar::ParseError>> {
+                        #[allow(dead_code, non_camel_case_types)]
+                        type __WgEr = ::winnow_grammar::ParseError;
+                        (#body_parser).parse_next(#input)
+                    },
+                    #skip,
+                    #sync_parser,
+                    |__error, __range, #input: &#input_ty| {
+                        let _ = #input;
+                        ::winnow_grammar::rt::made_by(#make, __error, __range)
+                    },
+                    ::winnow_grammar::rt::Recovers::#recovers,
+                    #books,
+                    #rule,
+                )
+            };
+        }
         let books = (recover != "recover_recording").then(|| quote! { #books, });
         let recover = quote::format_ident!("{}", recover, span = span);
         quote_spanned! {span=>
