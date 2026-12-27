@@ -378,3 +378,38 @@ fn a_cut_failure_counts_from_the_window_its_item_was_in() {
         }
     }
 }
+
+#[test]
+fn a_cut_failure_in_a_stream_says_which_item_it_was_in() {
+    // Through the reader, however the input trickles in, and the slice, in
+    // every mode, as in memory; a context used again counts from the start.
+    for mode in EVERY_MODE {
+        let mut ctx = ParseContext::<()> {
+            diagnose: *mode,
+            ..Default::default()
+        };
+        for (input, item) in [
+            ("ab;ab;ab;ac;", "item 4"),
+            ("ab;ac;", "item 2"),
+            ("ac;", "item 1"),
+        ] {
+            for reading in [TINY, SMALL] {
+                for step in [1, 2, 3, 1 << 20] {
+                    let e = ManyItems::parse_pairs_reader(
+                        Trickle(input.as_bytes(), step),
+                        &mut ctx,
+                        reading,
+                    )
+                    .unwrap_err();
+                    assert_eq!(
+                        e.rule_stack,
+                        ["pair", item, "pairs"],
+                        "{mode:?} step {step}"
+                    );
+                }
+            }
+            let e = ManyItems::parse_pairs_slice(input.as_bytes(), &mut ctx).unwrap_err();
+            assert_eq!(e.rule_stack, ["pair", item, "pairs"], "{mode:?} slice");
+        }
+    }
+}
