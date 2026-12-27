@@ -1476,12 +1476,7 @@ impl<
                     if let Some(s) = snapshot {
                         input.state.user_state = s;
                     }
-                    // A cut leaving the item is numbered as a backtrack
-                    // leaving it is: `in item 3` either way.
-                    let fail = match fail {
-                        Fail::Cut(e) => Fail::Cut(e.map(|e| e.item(*n + 1))),
-                        fail => fail,
-                    };
+                    // A cut: [`Stream::settle`] numbers it, off this loop.
                     break Stop::Failed(fail);
                 }
             }
@@ -1554,7 +1549,10 @@ impl<
                 Ok(false)
             }
             Stop::Failed(fail) if pass.diagnose => {
-                let e = fail.error().map(|mut e| {
+                let e = fail.error().map(|e| {
+                    // A cut leaving the item is numbered as a backtrack
+                    // leaving it is: `in item 3` either way.
+                    let mut e = e.item(*n + 1);
                     for r in rules.iter().rev() {
                         e.push_rule(r);
                     }
