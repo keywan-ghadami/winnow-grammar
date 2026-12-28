@@ -792,6 +792,54 @@ pub fn reached_rules<'r>(
     reached
 }
 
+/// The rules that reach themselves by nesting: those a parse with a limit on
+/// how deep it goes counts (`#[depth]`). A left-recursive alternative
+/// (`e = e "+" t`) is a loop over what it has, not a level, so its leading
+/// call of the rule itself says nothing; a call in an argument or through a
+/// template does, and so does the `WS` a syntactic rule skips.
+pub fn nesting_rules(grammar: &GrammarDefinition) -> HashSet<String> {
+    let user_rules: HashSet<String> = grammar.rules.iter().map(|r| r.name.to_string()).collect();
+    let has_user_ws = user_rules.contains("WS");
+    let calls: BTreeMap<String, Vec<String>> = grammar
+        .rules
+        .iter()
+        .map(|rule| {
+            let mut calls = Vec::new();
+            let (recursive, base) =
+                crate::analysis::split_left_recursive(&rule.name, &rule.variants);
+            for v in recursive {
+                collect_calls(&v.pattern[1..], &user_rules, &mut calls);
+            }
+            for v in base {
+                collect_calls(&v.pattern, &user_rules, &mut calls);
+            }
+            if has_user_ws && !rule.is_lexical && rule.name != "WS" {
+                calls.push("WS".to_string());
+            }
+            (rule.name.to_string(), calls)
+        })
+        .collect();
+    calls
+        .keys()
+        .filter(|name| {
+            let mut seen: HashSet<&str> = HashSet::new();
+            let mut open: Vec<&str> = vec![name];
+            while let Some(at) = open.pop() {
+                for next in calls.get(at).into_iter().flatten() {
+                    if next == *name {
+                        return true;
+                    }
+                    if seen.insert(next) {
+                        open.push(next);
+                    }
+                }
+            }
+            false
+        })
+        .cloned()
+        .collect()
+}
+
 /// The rules `frame` reaches, outermost first. With `consuming_only`, calls
 /// that only lookahead reaches are not followed: `peek(X)` and `not(X)` run
 /// `X` without consuming anything, so nothing `X` contains can carry the

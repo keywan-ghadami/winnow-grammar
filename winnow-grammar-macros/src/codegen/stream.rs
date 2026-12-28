@@ -9,7 +9,7 @@
 //! runs them through `rt::stream::Stream` in order, the fold's loop and every
 //! action of the path in between, where no view into the input is alive.
 
-use super::Codegen;
+use super::{Codegen, Limit, Passes, has_depth};
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
 use winnow_grammar_model::model::{ModelPattern, Rule};
@@ -28,47 +28,62 @@ impl Codegen<'_> {
         }
     }
 
+    /// The function of the stream's end step, over `ws` (`end_skip`).
+    fn end_step(&self, path: &StreamPath, end_fn: &syn::Ident, ws: &syn::Ident) -> TokenStream {
+        let span = Span::mixed_site();
+        let (input_ty, rt_error, state_bound) =
+            (self.input_ty(), self.rt_error(), self.state_bound());
+        let emits_bound = self.path_emits_bound(path);
+        let end_body = self.end_skip(ws);
+        quote_spanned! {span=>
+            #[allow(dead_code, non_snake_case)]
+            fn #end_fn<'a, __WgC: ::winnow_grammar::Ctx<State: ::std::fmt::Debug + Clone #state_bound> #emits_bound, __WgEr: #rt_error>(
+                input: &mut #input_ty,
+            ) -> ::winnow::Result<(), ::winnow::error::ErrMode<__WgEr>> {
+                #end_body
+            }
+        }
+    }
+
+    /// The entries of a `#[stream]` rule, and for a `#[depth]` rule the same
+    /// again with a limit.
     pub fn generate_stream_fns(&self, rule: &Rule) -> TokenStream {
+        let plain = self.stream_fns(rule);
+        if !has_depth(rule) {
+            return plain;
+        }
+        let limited = self.with_limit(|| self.stream_fns(rule));
+        quote! { #plain #limited }
+    }
+
+    fn stream_fns(&self, rule: &Rule) -> TokenStream {
         let ws = self.ws();
         let name = rule.name.to_string();
         let Some(path) = self.streams.paths.get(&name) else {
             return quote! {};
         };
         let span = Span::mixed_site();
+        let Limit {
+            limit, limit_param, ..
+        } = self.limit();
         let state_bound = self.state_bound();
-        let input_ty = self.input_ty();
         let vis = &rule.vis;
         let (kind, view) = (self.stream_kind(), self.stream_view());
         let (k, reach, plain_buf) = (self.edge_k, self.reach, self.plain_buffer());
-        let reader_fn = format_ident!("parse_{}_reader", rule.name, span = span);
+        let reader_fn = self.entry_name(format!("parse_{}_reader", rule.name));
         let ret = &rule.return_type;
         let params: Vec<TokenStream> = rule
             .params
             .iter()
             .map(|p| {
-                let n = &p.name;
-                let t =
-                    p.ty.as_ref()
-                        .expect("a stream rule's parameters are values");
+                let (n, t) = (&p.name, p.ty.as_ref());
+                let t = t.expect("a stream rule's parameters are values");
                 quote! { #n: #t }
             })
             .collect();
         let names: Vec<&syn::Ident> = rule.params.iter().map(|p| &p.name).collect();
-        let rt_error = self.rt_error();
-        let emits_bound = self.path_emits_bound(path);
-        let end_def = |end_fn: &syn::Ident, ws: &syn::Ident| {
-            let end_body = self.end_skip(ws);
-            quote_spanned! {span=>
-                #[allow(dead_code, non_snake_case)]
-                fn #end_fn<'a, __WgC: ::winnow_grammar::Ctx<State: ::std::fmt::Debug + Clone #state_bound> #emits_bound, __WgEr: #rt_error>(
-                    input: &mut #input_ty,
-                ) -> ::winnow::Result<(), ::winnow::error::ErrMode<__WgEr>> {
-                    #end_body
-                }
-            }
-        };
         let end_fn = self.step_name(format!("__stream_{}_end", rule.name));
-        let mut helpers = end_def(&end_fn, &ws);
+        let mut helpers = self.end_step(path, &end_fn, &ws);
         // The reader's body: a prefix, a suffix and the end call their plain
         // copy under `Pass::last`, the fold's item does not (`plain_items`).
         let body = self.with_plain_calls(false, || {
@@ -89,14 +104,21 @@ impl Codegen<'_> {
             self.plain_steps.set(true);
             self.streaming.set(false);
             let plain_end = self.step_name(format!("__stream_{}_end", rule.name));
-            helpers.extend(end_def(&plain_end, &self.ws()));
+            helpers.extend(self.end_step(path, &plain_end, &self.ws()));
             let _ = self.stream_level(path, 0, &view, &mut helpers, false);
             self.streaming.set(true);
             self.plain_steps.set(false);
         }
         let finish = |plain: bool, send: bool| {
-            let call = step_call(&view, &end_fn, &[], plain, (false, false, false));
-            let keep = step_keep(&kind, &view, &end_fn, &[], send);
+            let call = step_call(
+                &view,
+                &end_fn,
+                &[],
+                plain,
+                (false, false, false),
+                &self.passes(),
+            );
+            let keep = step_keep(&kind, &view, &end_fn, &[], send, &self.passes());
             quote! { #call, #keep }
         };
         let async_finish = path.asynch.then(|| finish(self.dual, true));
@@ -118,6 +140,12 @@ impl Codegen<'_> {
             Some(f) => self.stream_async_fns(rule, path, (&view, &kind), f, &params),
             None => quote! {},
         };
+        // The entries with a limit are more callers of the same steps.
+        let helpers = if self.limited.get() {
+            quote! {}
+        } else {
+            helpers
+        };
         quote_spanned! {span=>
             #helpers
             #each_fn
@@ -132,9 +160,11 @@ impl Codegen<'_> {
             #vis fn #reader_fn<__WgS: ::std::fmt::Debug + Clone #state_bound>(
                 reader: impl ::std::io::Read,
                 context: &mut ::winnow_grammar::ParseContext<__WgS>,
+                #limit_param
                 reading: ::winnow_grammar::rt::Reading,
                 #(#params),*
             ) -> ::core::result::Result<#ret, ::winnow_grammar::ParseError> {
+                #limit
                 let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, _, __WgS, #reach #plain_buf>::new(
                     reader, context, reading, #k,
                 );
@@ -165,12 +195,15 @@ impl Codegen<'_> {
         params: &[TokenStream],
     ) -> TokenStream {
         let span = Span::mixed_site();
+        let Limit {
+            limit, limit_param, ..
+        } = self.limit();
         let state_bound = self.state_bound();
         let vis = &rule.vis;
         let ret = &rule.return_type;
         let (k, reach) = (self.edge_k, self.reach);
         let plain_buf = self.plain_buffer();
-        let async_fn = format_ident!("parse_{}_reader_async", rule.name, span = span);
+        let async_fn = self.entry_name(format!("parse_{}_reader_async", rule.name));
         let reader_doc = format!(
             " [`parse_{}_reader`], reading from `source` in a task: only its reads are\n              awaited, the steps between two of them parse what has arrived. The answer\n              and the errors are those of the blocking reader.",
             rule.name
@@ -183,7 +216,7 @@ impl Codegen<'_> {
         let end = awaited(true, quote_spanned! {span=> __stream.chunk(&[], #finish) });
         let at_end = awaited(true, quote_spanned! {span=> __stream.end_of_input() });
         let each = if path.each {
-            let each_fn = format_ident!("parse_{}_reader_each_async", rule.name, span = span);
+            let each_fn = self.entry_name(format!("parse_{}_reader_each_async", rule.name));
             let each_doc = format!(
                 " [`parse_{}_reader_each`], reading from `source` in a task, as\n              [`parse_{}_reader_async`] does.",
                 rule.name, rule.name
@@ -205,6 +238,7 @@ impl Codegen<'_> {
                 #vis async fn #each_fn<__WgS: ::std::fmt::Debug + Clone #state_bound, __WgB>(
                     mut source: impl ::winnow_grammar::rt::AsyncRefill,
                     context: &mut ::winnow_grammar::ParseContext<__WgS>,
+                    #limit_param
                     reading: ::winnow_grammar::rt::Reading,
                     #(#params,)*
                     mut each: impl for<'a> FnMut(&#item) -> ::core::ops::ControlFlow<__WgB>,
@@ -212,6 +246,7 @@ impl Codegen<'_> {
                     let mut __broken: ::core::option::Option<__WgB> = ::core::option::Option::None;
                     let __again = false;
                     let mut __wg_spare = #spare_async;
+                    #limit
                     let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, ::winnow_grammar::rt::stream::Deferred, __WgS, #reach #buf_ty>::new(
                         ::core::default::Default::default(), context, reading, #k,
                     );
@@ -231,9 +266,11 @@ impl Codegen<'_> {
             #vis async fn #async_fn<__WgS: ::std::fmt::Debug + Clone #state_bound>(
                 mut source: impl ::winnow_grammar::rt::AsyncRefill,
                 context: &mut ::winnow_grammar::ParseContext<__WgS>,
+                #limit_param
                 reading: ::winnow_grammar::rt::Reading,
                 #(#params),*
             ) -> ::core::result::Result<#ret, ::winnow_grammar::ParseError> {
+                #limit
                 let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, ::winnow_grammar::rt::stream::Deferred, __WgS, #reach #plain_buf>::new(
                     ::core::default::Default::default(), context, reading, #k,
                 );
@@ -260,14 +297,19 @@ impl Codegen<'_> {
         (params, names): (&[TokenStream], &[&syn::Ident]),
     ) -> TokenStream {
         let span = Span::mixed_site();
+        let Limit {
+            limit,
+            limit_param,
+            limit_arg,
+        } = self.limit();
         let plain_whole = self.plain_whole();
         let state_bound = self.state_bound();
         let vis = &rule.vis;
         let ret = &rule.return_type;
         let kind = self.stream_kind();
         let (k, reach) = (self.edge_k, self.reach);
-        let slice_fn = format_ident!("parse_{}_slice", rule.name, span = span);
-        let whole_fn = format_ident!("__wg_{}_whole", rule.name, span = span);
+        let slice_fn = self.entry_name(format!("parse_{}_slice", rule.name));
+        let whole_fn = self.entry_name(format!("__wg_{}_whole", rule.name));
         let doc = slice_doc(&format!("parse_{}_reader", rule.name));
         let str_entry = self.str_entry(
             rule,
@@ -282,11 +324,13 @@ impl Codegen<'_> {
                 input: &[u8],
                 checked: bool,
                 context: &mut ::winnow_grammar::ParseContext<__WgS>,
+                #limit_param
                 #(#params),*
             ) -> ::core::result::Result<#ret, ::winnow_grammar::ParseError> {
                 let mut __run = |context: &mut ::winnow_grammar::ParseContext<__WgS>, #(#params),*|
                     -> ::core::result::Result<#ret, ::winnow_grammar::ParseError>
                 {
+                    #limit
                     let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, _, __WgS, #reach, true #plain_whole>::whole(
                         input, checked, context, #k,
                     );
@@ -304,9 +348,10 @@ impl Codegen<'_> {
             #vis fn #slice_fn<__WgS: ::std::fmt::Debug + Clone #state_bound>(
                 input: &[u8],
                 context: &mut ::winnow_grammar::ParseContext<__WgS>,
+                #limit_param
                 #(#params),*
             ) -> ::core::result::Result<#ret, ::winnow_grammar::ParseError> {
-                #whole_fn(input, false, context, #(#names),*)
+                #whole_fn(input, false, context, #limit_arg #(#names),*)
             }
 
             #str_entry
@@ -328,17 +373,22 @@ impl Codegen<'_> {
             return quote! {};
         }
         let span = Span::mixed_site();
+        let Limit {
+            limit_param,
+            limit_arg,
+            ..
+        } = self.limit();
         let state_bound = self.state_bound();
         let vis = &rule.vis;
         let (str_fn, slice_fn, generics) = if each.is_empty() {
             (
-                format_ident!("parse_{}_str", rule.name, span = span),
+                self.entry_name(format!("parse_{}_str", rule.name)),
                 format!("parse_{}_slice", rule.name),
                 quote! {},
             )
         } else {
             (
-                format_ident!("parse_{}_str_each", rule.name, span = span),
+                self.entry_name(format!("parse_{}_str_each", rule.name)),
                 format!("parse_{}_slice_each", rule.name),
                 quote! { , __WgB },
             )
@@ -358,35 +408,18 @@ impl Codegen<'_> {
             #vis fn #str_fn<__WgS: ::std::fmt::Debug + Clone #state_bound #generics>(
                 input: &str,
                 context: &mut ::winnow_grammar::ParseContext<__WgS>,
+                #limit_param
                 #(#params,)*
                 #(#each)*
             ) -> #ret {
-                #whole_fn(input.as_bytes(), true, context, #(#names,)* #each_arg)
+                #whole_fn(input.as_bytes(), true, context, #limit_arg #(#names,)* #each_arg)
             }
         }
     }
 
-    /// `parse_<rule>_reader_each` of a stream rule whose fold has `each`:
-    /// the reader function, showing every item to a callback.
-    fn stream_each_fn(
-        &self,
-        rule: &Rule,
-        path: &StreamPath,
-        view: &TokenStream,
-        kind: &TokenStream,
-        (finish, slice_finish): (&TokenStream, &TokenStream),
-        (params, names): (&[TokenStream], &[&syn::Ident]),
-    ) -> TokenStream {
-        let span = Span::mixed_site();
-        let state_bound = self.state_bound();
-        let vis = &rule.vis;
-        let ret = &rule.return_type;
-        let k = self.edge_k;
-        let reach = self.reach;
-        let each_fn = format_ident!("parse_{}_reader_each", rule.name, span = span);
-        let slice_each_fn = format_ident!("parse_{}_slice_each", rule.name, span = span);
-        let slice_doc = slice_doc(&format!("parse_{}_reader_each", rule.name));
-        let (buf_ty, whole_ty) = self.each_buffer(path);
+    /// The bodies of the `_each` entries: the reader's, that of an input all in
+    /// memory, and the one whose items come with a hold on their buffer.
+    fn each_bodies(&self, path: &StreamPath, view: &TokenStream) -> [TokenStream; 3] {
         self.each_body.set(true);
         let body = self.with_plain_calls(false, || {
             self.stream_level(path, 0, view, &mut TokenStream::new(), true)
@@ -401,9 +434,39 @@ impl Codegen<'_> {
         self.held_body.set(false);
         self.each_body.set(false);
         self.shelf_body.set(false);
+        [body, slice_body, held_body]
+    }
+
+    /// `parse_<rule>_reader_each` of a stream rule whose fold has `each`:
+    /// the reader function, showing every item to a callback.
+    fn stream_each_fn(
+        &self,
+        rule: &Rule,
+        path: &StreamPath,
+        view: &TokenStream,
+        kind: &TokenStream,
+        (finish, slice_finish): (&TokenStream, &TokenStream),
+        (params, names): (&[TokenStream], &[&syn::Ident]),
+    ) -> TokenStream {
+        let span = Span::mixed_site();
+        let Limit {
+            limit,
+            limit_param,
+            limit_arg,
+        } = self.limit();
+        let state_bound = self.state_bound();
+        let vis = &rule.vis;
+        let ret = &rule.return_type;
+        let k = self.edge_k;
+        let reach = self.reach;
+        let each_fn = self.entry_name(format!("parse_{}_reader_each", rule.name));
+        let slice_each_fn = self.entry_name(format!("parse_{}_slice_each", rule.name));
+        let slice_doc = slice_doc(&format!("parse_{}_reader_each", rule.name));
+        let (buf_ty, whole_ty) = self.each_buffer(path);
+        let [body, slice_body, held_body] = self.each_bodies(path, view);
         let item = self.stream_item_type(path);
         let held = self.stream_held_fn(rule, path, &held_body, finish, params);
-        let whole_each_fn = format_ident!("__wg_{}_whole_each", rule.name, span = span);
+        let whole_each_fn = self.entry_name(format!("__wg_{}_whole_each", rule.name));
         let str_each = self.str_entry(
             rule,
             &whole_each_fn,
@@ -425,6 +488,7 @@ impl Codegen<'_> {
             #vis fn #each_fn<__WgS: ::std::fmt::Debug + Clone #state_bound, __WgB>(
                 reader: impl ::std::io::Read,
                 context: &mut ::winnow_grammar::ParseContext<__WgS>,
+                #limit_param
                 reading: ::winnow_grammar::rt::Reading,
                 #(#params,)*
                 mut each: impl for<'a> FnMut(&#item) -> ::core::ops::ControlFlow<__WgB>,
@@ -433,6 +497,7 @@ impl Codegen<'_> {
                 let __again = false;
                 // The room of the steps' sinks, from one attempt to the next.
                 let mut __wg_spare = #spare;
+                #limit
                 let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, _, __WgS, #reach #buf_ty>::new(
                     reader, context, reading, #k,
                 );
@@ -450,6 +515,7 @@ impl Codegen<'_> {
                 input: &[u8],
                 checked: bool,
                 context: &mut ::winnow_grammar::ParseContext<__WgS>,
+                #limit_param
                 #(#params,)*
                 mut each: impl for<'a> FnMut(&#item) -> ::core::ops::ControlFlow<__WgB>,
             ) -> ::core::result::Result<::core::ops::ControlFlow<__WgB, #ret>, ::winnow_grammar::ParseError> {
@@ -458,6 +524,7 @@ impl Codegen<'_> {
                 {
                     let mut __broken: ::core::option::Option<__WgB> = ::core::option::Option::None;
                     let mut __wg_spare = #spare_slice;
+                    #limit
                     let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, _, __WgS, #reach, true #whole_ty>::whole(
                         input, checked, context, #k,
                     );
@@ -478,10 +545,11 @@ impl Codegen<'_> {
             #vis fn #slice_each_fn<__WgS: ::std::fmt::Debug + Clone #state_bound, __WgB>(
                 input: &[u8],
                 context: &mut ::winnow_grammar::ParseContext<__WgS>,
+                #limit_param
                 #(#params,)*
                 mut each: impl for<'a> FnMut(&#item) -> ::core::ops::ControlFlow<__WgB>,
             ) -> ::core::result::Result<::core::ops::ControlFlow<__WgB, #ret>, ::winnow_grammar::ParseError> {
-                #whole_each_fn(input, false, context, #(#names,)* each)
+                #whole_each_fn(input, false, context, #limit_arg #(#names,)* each)
             }
 
             #str_each
@@ -563,12 +631,15 @@ impl Codegen<'_> {
         params: &[TokenStream],
     ) -> TokenStream {
         let span = Span::mixed_site();
+        let Limit {
+            limit, limit_param, ..
+        } = self.limit();
         let places = self.places();
         let state_bound = self.state_bound();
         let vis = &rule.vis;
         let ret = &rule.return_type;
         let (kind, k, reach) = (self.stream_kind(), self.edge_k, self.reach);
-        let held_fn = format_ident!("parse_{}_reader_each_held", rule.name, span = span);
+        let held_fn = self.entry_name(format!("parse_{}_reader_each_held", rule.name));
         let family = format_ident!("{}_item", rule.name);
         let item = named_type(&self.stream_item_type(path));
         let family_doc = format!(
@@ -580,29 +651,39 @@ impl Codegen<'_> {
             rule.name
         );
         let spare_held = spare_for(body);
-        quote_spanned! {span=>
-            #[doc = #family_doc]
-            #[allow(non_camel_case_types, dead_code)]
-            #vis struct #family {}
+        // One family for both entries of the rule.
+        let family_def = if self.limited.get() {
+            quote! {}
+        } else {
+            quote_spanned! {span=>
+                #[doc = #family_doc]
+                #[allow(non_camel_case_types, dead_code)]
+                #vis struct #family {}
 
-            impl ::winnow_grammar::rt::HeldItem for #family {
-                type Of<'a> = #item;
-                fn shorten<'s>(item: &'s Self::Of<'static>) -> &'s Self::Of<'s> {
-                    item
+                impl ::winnow_grammar::rt::HeldItem for #family {
+                    type Of<'a> = #item;
+                    fn shorten<'s>(item: &'s Self::Of<'static>) -> &'s Self::Of<'s> {
+                        item
+                    }
                 }
             }
+        };
+        quote_spanned! {span=>
+            #family_def
 
             #[doc = #held_doc]
             #[allow(dead_code, non_snake_case, unused_mut, unused_variables, clippy::let_unit_value)]
             #vis fn #held_fn<__WgS: ::std::fmt::Debug + Clone #state_bound, __WgB>(
                 reader: impl ::std::io::Read,
                 context: &mut ::winnow_grammar::ParseContext<__WgS>,
+                #limit_param
                 reading: ::winnow_grammar::rt::Reading,
                 #(#params,)*
                 mut each: impl for<'a> FnMut(&#item, ::winnow_grammar::rt::Hold<'a, #family>) -> ::core::ops::ControlFlow<__WgB>,
             ) -> ::core::result::Result<::core::ops::ControlFlow<__WgB, #ret>, ::winnow_grammar::ParseError> {
                 let mut __broken: ::core::option::Option<__WgB> = ::core::option::Option::None;
                 let mut __wg_spare = #spare_held;
+                #limit
                 let mut __stream = ::winnow_grammar::rt::stream::Stream::<#kind, _, __WgS, #reach, false, ::winnow_grammar::rt::Pool #places>::new(
                     reader, context, reading, #k,
                 );
@@ -824,6 +905,7 @@ impl Codegen<'_> {
                 self.held_body.get(),
                 self.shelf_body.get(),
             ),
+            &self.passes(),
         );
         let prefix_keep = step_keep(
             &self.stream_kind(),
@@ -831,6 +913,7 @@ impl Codegen<'_> {
             &prefix_fn,
             &clones(&params),
             self.async_body.get(),
+            &self.passes(),
         );
         let stopped = chunk_stopped(self.each_body.get());
         let chunk = chunk_fn(self.each_body.get());
@@ -912,6 +995,7 @@ impl Codegen<'_> {
                 self.held_body.get(),
                 self.shelf_body.get(),
             ),
+            &self.passes(),
         );
         let suffix_keep = step_keep(
             &self.stream_kind(),
@@ -919,6 +1003,7 @@ impl Codegen<'_> {
             &suffix_fn,
             &clones(&s_in),
             self.async_body.get(),
+            &self.passes(),
         );
         let stopped = chunk_stopped(self.each_body.get());
         let chunk = chunk_fn(self.each_body.get());
@@ -1129,13 +1214,13 @@ impl Codegen<'_> {
         let (bounds, at_max, short) =
             fold_bounds(computed.as_deref(), *min, *max, self.async_body.get());
         let item_keep = item_keep(
-            &self.stream_kind(),
-            view,
+            (&self.stream_kind(), view),
             &item_fn,
             &sep_arg,
             &args,
             &at_max_check(computed.as_deref(), *max, quote! { () }),
             self.async_body.get(),
+            &self.passes(),
         );
         // The step is always taken into the reader's loop: called, it was a
         // frame of its own around the item rule every item, once that rule's
@@ -1184,13 +1269,19 @@ impl Codegen<'_> {
         args: &[TokenStream],
     ) -> TokenStream {
         let span = Span::mixed_site();
+        let Passes {
+            edge,
+            slow,
+            restart,
+            ..
+        } = self.passes();
         let plain_item = self.plain_item_call(item_fn, sep_arg, args);
         let parse = quote_spanned! {span=>
             #plain_item if pass.diagnose() {
-                #item_fn::<_, ::winnow_grammar::ParseError>(input, #sep_arg #(#args),*)
+                #item_fn::<_, #slow>(input, #sep_arg #(#args),*)
                     .map_err(::winnow_grammar::rt::stream::Fail::from)?
             } else {
-                #item_fn::<_, ::winnow_grammar::rt::stream::EdgeEmpty>(input, #sep_arg #(#args),*)
+                #item_fn::<_, #edge>(input, #sep_arg #(#args),*)
                     .map_err(::winnow_grammar::rt::stream::Fail::from)?
             }
         };
@@ -1198,7 +1289,7 @@ impl Codegen<'_> {
             let shelf = shelf_arg(self.shelf_body.get());
             quote_spanned! {span=>
                 let (__r, mut __wg_sink) = ::winnow_grammar::rt::stream::emitting(input, &mut __wg_spare, #shelf, #[inline(always)] |input| {
-                    ::core::result::Result::<_, ::winnow_grammar::rt::stream::Fail>::Ok(#parse)
+                    ::core::result::Result::<_, ::winnow_grammar::rt::stream::Fail>::Ok({ #restart #parse })
                 });
                 // An item that fails gives the room back too: at the end of
                 // every window one does.
@@ -1211,7 +1302,7 @@ impl Codegen<'_> {
                 };
             }
         } else {
-            quote_spanned! {span=> let __v = #parse; }
+            quote_spanned! {span=> #restart let __v = #parse; }
         }
     }
 
@@ -1228,14 +1319,15 @@ impl Codegen<'_> {
             return quote! {};
         }
         let span = Span::mixed_site();
+        let Passes { fast, slow, .. } = self.passes();
         let fp = format_ident!("{}_plain", item_fn, span = span);
         quote_spanned! {span=>
             if pass.last() {
                 if pass.diagnose() {
-                    #fp::<_, ::winnow_grammar::ParseError>(input, #sep_arg #(#args),*)
+                    #fp::<_, #slow>(input, #sep_arg #(#args),*)
                         .map_err(::winnow_grammar::rt::stream::Fail::from)?
                 } else {
-                    #fp::<_, ::winnow::error::EmptyError>(input, #sep_arg #(#args),*)
+                    #fp::<_, #fast>(input, #sep_arg #(#args),*)
                         .map_err(::winnow_grammar::rt::stream::Fail::from)?
                 }
             } else
@@ -1371,8 +1463,15 @@ fn step_call(
     args: &[TokenStream],
     plain: bool,
     (each, held, shelving): (bool, bool, bool),
+    passes: &Passes,
 ) -> TokenStream {
     let span = Span::mixed_site();
+    let Passes {
+        fast,
+        edge,
+        slow,
+        restart,
+    } = passes;
     // With the input all there, the step function from the plain rules:
     // the end of the window cannot be what a parse depended on.
     let plain_call = if plain {
@@ -1380,10 +1479,10 @@ fn step_call(
         quote_spanned! {span=>
             if pass.last() {
                 return if pass.diagnose() {
-                    #fp::<_, ::winnow_grammar::ParseError>(input, #(#args),*)
+                    #fp::<_, #slow>(input, #(#args),*)
                         .map_err(::winnow_grammar::rt::stream::Fail::from)
                 } else {
-                    #fp::<_, ::winnow::error::EmptyError>(input, #(#args),*)
+                    #fp::<_, #fast>(input, #(#args),*)
                         .map_err(::winnow_grammar::rt::stream::Fail::from)
                 };
             }
@@ -1392,12 +1491,13 @@ fn step_call(
         quote! {}
     };
     let call = quote_spanned! {span=>
+        #restart
         #plain_call
         if pass.diagnose() {
-            #f::<_, ::winnow_grammar::ParseError>(input, #(#args),*)
+            #f::<_, #slow>(input, #(#args),*)
                 .map_err(::winnow_grammar::rt::stream::Fail::from)
         } else {
-            #f::<_, ::winnow_grammar::rt::stream::EdgeEmpty>(input, #(#args),*)
+            #f::<_, #edge>(input, #(#args),*)
                 .map_err(::winnow_grammar::rt::stream::Fail::from)
         }
     };
@@ -1447,15 +1547,16 @@ fn replayer_fn(send: bool) -> syn::Ident {
 /// (`rt::stream::Replayer`): its arguments as they are when the fold ends,
 /// nothing taken.
 fn item_keep(
-    kind: &TokenStream,
-    view: &TokenStream,
+    (kind, view): (&TokenStream, &TokenStream),
     item_fn: &syn::Ident,
     sep_arg: &TokenStream,
     args: &[TokenStream],
     at_max: &TokenStream,
     send: bool,
+    passes: &Passes,
 ) -> TokenStream {
     let span = Span::mixed_site();
+    let Passes { slow, restart, .. } = passes;
     let names: Vec<syn::Ident> = (0..args.len())
         .map(|i| format_ident!("__wg_keep{}", i, span = span))
         .collect();
@@ -1465,8 +1566,9 @@ fn item_keep(
             #(let #names = #args;)*
             ::winnow_grammar::rt::stream::#replayer::<#kind, __WgS, _, _>(
                 move |input: &mut #view, _: &::winnow_grammar::rt::stream::Pass, __item: usize| {
+                    #restart
                     #at_max
-                    #item_fn::<_, ::winnow_grammar::ParseError>(
+                    #item_fn::<_, #slow>(
                         input, #sep_arg #(::core::clone::Clone::clone(&#names)),*
                     )
                     .map(|_| ())
@@ -1486,8 +1588,10 @@ fn step_keep(
     f: &syn::Ident,
     args: &[TokenStream],
     send: bool,
+    passes: &Passes,
 ) -> TokenStream {
     let span = Span::mixed_site();
+    let Passes { slow, restart, .. } = passes;
     let names: Vec<syn::Ident> = (0..args.len())
         .map(|i| format_ident!("__wg_keep{}", i, span = span))
         .collect();
@@ -1497,7 +1601,8 @@ fn step_keep(
             #(let #names = #args;)*
             ::winnow_grammar::rt::stream::#replayer::<#kind, __WgS, _, _>(
                 move |input: &mut #view, _: &::winnow_grammar::rt::stream::Pass, _: usize| {
-                    #f::<_, ::winnow_grammar::ParseError>(
+                    #restart
+                    #f::<_, #slow>(
                         input, #(::core::clone::Clone::clone(&#names)),*
                     )
                     .map_err(::winnow_grammar::rt::stream::Fail::from)

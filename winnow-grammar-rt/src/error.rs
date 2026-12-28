@@ -861,6 +861,11 @@ pub trait Diagnostics: Sized {
     /// recorded error for this type. `false` skips both.
     const RECORDING: bool;
 
+    /// Whether a rule that reaches itself counts its levels against the
+    /// limit of the parse ([`Nested`]). `false`, a constant, for every parse
+    /// without one: nothing of the count is compiled into it.
+    const COUNTS: bool = false;
+
     /// `fail("…")` at the current position: a verbatim message that beats
     /// every other error at the same position - but not one that got further.
     fn fail<I: Stream + Location + AsBStr>(input: &I, message: &'static str) -> Self;
@@ -1043,6 +1048,120 @@ impl Diagnostics for ParseError {
         let mut e = Self::from_stream(input).with_priority(PRIO_STRUCTURAL);
         e.invalid_utf8 = Some(byte);
         e
+    }
+}
+
+/// **The error type of a parse with a limit on how deep it nests**: `E`, and
+/// the rules that reach themselves count their levels
+/// ([`Diagnostics::COUNTS`], `rt::depth`). The rules are generic over their
+/// error type, so a parse with a limit runs a copy of its own, and one
+/// without runs what it ran before there was a count.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Nested<E>(pub E);
+
+impl<I: Stream, E: ParserError<I>> ParserError<I> for Nested<E> {
+    type Inner = Self;
+
+    #[inline(always)]
+    fn from_input(input: &I) -> Self {
+        Nested(E::from_input(input))
+    }
+
+    #[inline(always)]
+    fn append(self, input: &I, start: &<I as Stream>::Checkpoint) -> Self {
+        Nested(self.0.append(input, start))
+    }
+
+    #[inline(always)]
+    fn or(self, other: Self) -> Self {
+        Nested(self.0.or(other.0))
+    }
+
+    #[inline(always)]
+    fn into_inner(self) -> Result<Self::Inner, Self> {
+        Ok(self)
+    }
+}
+
+impl<I: Stream, C, E: AddContext<I, C>> AddContext<I, C> for Nested<E> {
+    #[inline(always)]
+    fn add_context(self, input: &I, start: &<I as Stream>::Checkpoint, context: C) -> Self {
+        Nested(self.0.add_context(input, start, context))
+    }
+}
+
+impl<I, X, E: FromExternalError<I, X>> FromExternalError<I, X> for Nested<E> {
+    #[inline(always)]
+    fn from_external_error(input: &I, e: X) -> Self {
+        Nested(E::from_external_error(input, e))
+    }
+}
+
+impl<E: fmt::Display> fmt::Display for Nested<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl<E: Diagnostics> Diagnostics for Nested<E> {
+    const RECORDING: bool = E::RECORDING;
+    const COUNTS: bool = true;
+
+    fn fail<I: Stream + Location + AsBStr>(input: &I, message: &'static str) -> Self {
+        Nested(E::fail(input, message))
+    }
+
+    fn item(self, index: usize) -> Self {
+        Nested(self.0.item(index))
+    }
+
+    fn labelled(self, start: usize, label: &'static str) -> Self {
+        Nested(self.0.labelled(start, label))
+    }
+
+    fn expected(self, start: usize, what: &'static str) -> Self {
+        Nested(self.0.expected(start, what))
+    }
+
+    fn record<S>(&self, ctx: &mut crate::ParseContext<S>, start: usize) {
+        self.0.record(ctx, start);
+    }
+
+    fn in_lookahead(self) -> Self {
+        Nested(self.0.in_lookahead())
+    }
+
+    fn record_if_begun<S>(&self, ctx: &mut crate::ParseContext<S>, start: usize) {
+        self.0.record_if_begun(ctx, start);
+    }
+
+    fn keep<S>(self, ctx: &mut crate::ParseContext<S>, start: usize) {
+        self.0.keep(ctx, start);
+    }
+
+    fn counted_from(self, at: usize) -> Self {
+        Nested(self.0.counted_from(at))
+    }
+
+    fn from_parse_error(e: ParseError) -> Self {
+        Nested(E::from_parse_error(e))
+    }
+
+    fn into_parse_error(self) -> Option<ParseError> {
+        self.0.into_parse_error()
+    }
+
+    fn external<I: Stream + Location + AsBStr, X: fmt::Display>(input: &I, e: X) -> Self {
+        Nested(E::external(input, e))
+    }
+
+    fn refusal<I: Stream + Location + AsBStr, X: fmt::Display>(input: &I, e: X) -> Self {
+        Nested(E::refusal(input, e))
+    }
+
+    fn invalid_utf8<I: Stream + Location + AsBStr>(input: &I, byte: u8) -> Self {
+        Nested(E::invalid_utf8(input, byte))
     }
 }
 

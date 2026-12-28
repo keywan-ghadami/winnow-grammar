@@ -1788,6 +1788,47 @@ memory: every item then begins its first try cut short, which is where a
 missing `touch` shows. `tests/stream_extern_test.rs` does exactly that, with
 and without the `touch` above.
 
+## A limit on nesting: `#[depth]`
+
+A rule that reaches itself - `value` through `array`, `expr` through a
+parenthesis - goes one call deeper with every level of its input, and an
+input nested deep enough overflows the stack. `#[depth]` on a rule gives its
+entry points a second copy that takes a limit:
+
+```rust
+# use winnow::{stream::LocatingSlice, Parser};
+# use winnow_grammar::{grammar, ParseInput};
+grammar! {
+    grammar Lists {
+        #[depth]
+        pub list -> usize = "[" xs:item* "]" -> { xs.into_iter().max().unwrap_or(0) + 1 }
+        item -> usize = n:list -> { n } | digit1 -> { 0 }
+    }
+}
+
+// At most 500 levels; `parse_list()` has no limit.
+let input = ParseInput::<()> {
+    input: LocatingSlice::new("[[1]]"),
+    state: Default::default(),
+};
+assert_eq!(Lists::parse_list_depth(500).parse(input).unwrap(), 2);
+```
+
+* Beside `parse_<rule>` stands `parse_<rule>_depth(depth, …)`, and beside
+  every `parse_<rule>_…` a reader, slice or piece function takes, the same
+  with `_depth`, whose `depth` comes after its context:
+  `parse_<rule>_reader_each_depth(reader, &mut context, depth, reading, each)`.
+* **A level is a rule that reaches itself**, from where it is entered until it
+  is left, whichever rule of its cycle it is: `[[1]]` above is four, `list`,
+  `item`, `list`, `item`. A rule that was only tried is none, and a
+  left-recursive rule is a loop: `1+1+1` is one `sum`, however long.
+* **One level more is an error where it begins**, `nested more than 500 levels
+  deep, the limit that `depth: 500` sets`. It ends the parse: no alternative,
+  repetition or `recover(…)` goes on past it.
+* A stream counts from each step, so an item has the whole limit to itself, and
+  a `par_fold` from the start of each piece.
+* An entry without `_depth` does not count and is compiled without the count.
+
 ## Error Messages
 
 Every generated parser reports failures as `winnow_grammar::ParseError`. The

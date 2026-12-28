@@ -5,6 +5,16 @@
 
 ### Added
 
+- **`#[depth]` gives a rule's entries a limit on how deep the input nests
+  (Nikaia #4794, ADR 32).** Beside every entry point of the rule stands one
+  with the suffix `_depth` that takes the limit: `parse_<rule>_depth(500)`,
+  `parse_<rule>_reader_each_depth(reader, &mut context, 500, reading, each)`.
+  The rules that reach themselves count their levels against it, all rules of
+  a cycle together; one level more is a parse error where it begins, which no
+  alternative and no `recover(…)` goes on past. Before, such an input could
+  only overflow the stack. An entry without a limit is compiled without the
+  count, and a grammar without the attribute generates what it did.
+
 - **`recover(rule, sync, |error, range| value)` makes a value of what failed
   (Nikaia #5074).** The optional third argument is called for each item that
   failed, with its `ParseError` and the range skipped, and the construct then

@@ -8,6 +8,7 @@
 //! [`ParseError`], and that error goes to the closure. An item that matches
 //! costs what it costs under a plain `recover`.
 
+use super::depth::passed;
 use super::reader::{count_lines, Lines};
 use super::{cut_begin, CutBy, InputOf, RtError, Slice, TRIVIA_UNSEEN};
 use crate::error::{Excerpt, ParseError};
@@ -95,7 +96,7 @@ where
             Ok(v) => return Ok(v),
             Err(e) => e,
         };
-        if !recovers.from(&e, input.state.cx().cut_by, B::TEXT) {
+        if passed::<_, _, E>(input) || !recovers.from(&e, input.state.cx().cut_by, B::TEXT) {
             return Err(e);
         }
         input.state.cx_mut().cut_by = CutBy::Unnoted;
@@ -152,7 +153,11 @@ where
             outer.rejoin(input);
             return Ok(v);
         }
-        Err(e) if recovers.from(&e, input.state.cx().cut_by, B::TEXT) => e,
+        Err(e)
+            if !passed::<_, _, E>(input) && recovers.from(&e, input.state.cx().cut_by, B::TEXT) =>
+        {
+            e
+        }
         Err(e) => {
             outer.rejoin_open(input);
             return Err(e);

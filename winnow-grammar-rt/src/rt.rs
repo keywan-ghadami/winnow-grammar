@@ -22,6 +22,8 @@ use winnow::stream::{AsBStr, FindSlice, Location, Offset, Stream, StreamIsPartia
 use winnow::Parser;
 
 pub mod bytes;
+#[doc(hidden)]
+pub mod depth;
 mod find;
 mod pool;
 pub(crate) mod reader;
@@ -2149,6 +2151,7 @@ where
         match body.parse_next(input) {
             Ok(v) => return Ok(Some(v)),
             Err(e) if !B::TEXT && input.state.cx().cut_by == CutBy::Utf8 => return Err(e),
+            Err(e) if depth::passed::<_, _, E>(input) => return Err(e),
             Err(_) => {}
         }
         input.reset(&cp);
@@ -2160,6 +2163,7 @@ where
     }
     let e = match body.parse_next(input) {
         Ok(v) => return Ok(Some(v)),
+        Err(e) if depth::passed::<_, _, E>(input) => return Err(e),
         Err(ErrMode::Backtrack(e)) => e,
         Err(ErrMode::Cut(e))
             if match input.state.cx().cut_by {

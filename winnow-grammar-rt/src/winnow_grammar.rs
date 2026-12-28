@@ -31,6 +31,8 @@ pub mod state;
 pub mod test_result;
 pub mod testing;
 
+#[doc(hidden)]
+pub use error::Nested;
 pub use error::{
     Diagnostics, Excerpt, ParseError, Positions, PRIO_AGGREGATED, PRIO_LABELED, PRIO_NORMAL,
     PRIO_STRUCTURAL,
@@ -256,6 +258,9 @@ pub struct StepDrops {
     pub place: Option<rt::Place>,
     /// A step failed for want of `place`: it is parsed again with it.
     pub place_wanted: bool,
+    /// How deep a parse with a limit may nest, how deep it is now, and
+    /// whether it went past (`rt::depth`).
+    pub depth: rt::depth::Levels,
 }
 
 impl Default for StepDrops {
@@ -267,6 +272,7 @@ impl Default for StepDrops {
             places: false,
             place: None,
             place_wanted: false,
+            depth: rt::depth::Levels::default(),
         }
     }
 }

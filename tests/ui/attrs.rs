@@ -28,4 +28,21 @@ grammar! {
     }
 }
 
+// `#[depth]` asks for entries that take the limit; it has none itself.
+grammar! {
+    grammar DepthArgument {
+        #[depth(64)]
+        pub C -> usize = "(" n:C ")" -> { n + 1 } | "x" -> { 0 }
+    }
+}
+
+grammar! {
+    grammar DepthOnTemplate {
+        pub D -> usize = n:TWICE(p=E) -> { n }
+        E -> usize = "x" -> { 1 }
+        #[depth]
+        TWICE(p: Rule) -> usize = a:p b:p -> { a + b }
+    }
+}
+
 fn main() {}
