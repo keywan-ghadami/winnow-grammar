@@ -67,7 +67,7 @@ impl<'a> Codegen<'a> {
             quote! {}
         };
 
-        let inner_fn = self.inner_fn(rule, &inner_params_tokens, &body, &where_preds);
+        let inner_fn = self.inner_fn(rule, is_lexical, &inner_params_tokens, &body, &where_preds);
 
         // The tracked copy of a grammar with a `#[stream]` rule is the inner
         // parser and what the stream readers are made of; the entry points
@@ -119,6 +119,18 @@ impl<'a> Codegen<'a> {
             }
         };
 
+        let limited_fn = if super::has_depth(rule) {
+            self.limited_entry(
+                rule,
+                &outer_generics,
+                &params_tokens,
+                &arg_names,
+                &where_preds,
+            )
+        } else {
+            quote! {}
+        };
+
         let frame_fns = self.generate_frame_fns(rule);
         let stream_fns = if self.dual {
             quote! {}
@@ -129,8 +141,47 @@ impl<'a> Codegen<'a> {
         quote! {
             #inner_fn
             #outer_fn
+            #limited_fn
             #frame_fns
             #stream_fns
+        }
+    }
+
+    /// `parse_<rule>_depth`, the entry of a `#[depth]` rule with a limit: the
+    /// passes of `parse_<rule>`, over the error types that count.
+    fn limited_entry(
+        &self,
+        rule: &Rule,
+        outer_generics: &TokenStream,
+        params_tokens: &[TokenStream],
+        arg_names: &[TokenStream],
+        where_preds: &TokenStream,
+    ) -> TokenStream {
+        let span = Span::mixed_site();
+        let (rule_name, vis, ret_type) = (&rule.name, &rule.vis, &rule.return_type);
+        let input_ty = self.input_ty();
+        let body = self.with_limit(|| self.entry_body(rule, arg_names));
+        let limited_fn = format_ident!("parse_{}_depth", rule_name, span = span);
+        let doc = format!(
+            " [`parse_{rule_name}`] for an input that nests at most `depth` levels deep. A\n \
+             rule that reaches itself is a level from where it is entered until it is\n \
+             left, whichever rule of its cycle it is; one level more is an error where\n \
+             it begins."
+        );
+        quote_spanned! {span=>
+            #[doc = #doc]
+            #[allow(dead_code)]
+            #vis fn #limited_fn<#outer_generics> (depth: usize, #(#params_tokens),*) -> impl ::winnow::Parser<
+                #input_ty,
+                #ret_type,
+                ::winnow_grammar::ParseError
+            >
+            where
+                #where_preds
+            {
+                let __wg_depth = depth;
+                #body
+            }
         }
     }
 
@@ -188,6 +239,7 @@ impl<'a> Codegen<'a> {
     fn inner_fn(
         &self,
         rule: &Rule,
+        is_lexical: bool,
         inner_params_tokens: &[TokenStream],
         body: &TokenStream,
         where_preds: &TokenStream,
@@ -227,6 +279,8 @@ impl<'a> Codegen<'a> {
             quote! {}
         };
 
+        let (enter, leave, fast_body) = self.count_levels(rule, is_lexical);
+
         quote_spanned! {span=>
             #[allow(dead_code)]
             fn #inner_fn_name<#all_generics>(#input: &mut #input_ty, #(#inner_params_tokens),*) -> ::winnow::Result<#ret_type, #inner_err_type>
@@ -237,6 +291,7 @@ impl<'a> Codegen<'a> {
 
                 #ws_shadow
 
+                #enter
                 let mut body = |#input: &mut #input_ty| -> ::winnow::Result<#ret_type, #inner_err_type> {
                     use ::winnow::prelude::*;
                     #body
@@ -248,7 +303,7 @@ impl<'a> Codegen<'a> {
                 // error is three words (`examples/alt_profile.rs`, #52).
                 #[cfg(not(feature = "trace"))]
                 if !<__WgEr as ::winnow_grammar::Diagnostics>::RECORDING {
-                    return body(#input);
+                    #fast_body
                 }
                 let mut parser = ::winnow::Parser::context(body, ::winnow::error::StrContext::Label(#rule_name_str));
 
@@ -272,9 +327,61 @@ impl<'a> Codegen<'a> {
                 if <__WgEr as ::winnow_grammar::Diagnostics>::RECORDING {
                     ::winnow_grammar::Ctx::cx_mut(&mut #input.state).rules.pop();
                 }
+                #leave
                 result
             }
         }
+    }
+
+    /// What `inner_fn` does before the body and after it, and its call of the
+    /// body in the fast pass. A rule that reaches itself counts its levels
+    /// where the parse has a limit: a constant of the error type, so any other
+    /// parse is compiled without.
+    fn count_levels(
+        &self,
+        rule: &Rule,
+        is_lexical: bool,
+    ) -> (TokenStream, TokenStream, TokenStream) {
+        let span = Span::mixed_site();
+        let input = &self.input_ident;
+        if !self.nesting_rules.contains(&rule.name.to_string()) {
+            let fast_body = quote_spanned! {span=> return body(#input); };
+            return (quote! {}, quote! {}, fast_body);
+        }
+        let (ws, input_ty) = (self.ws(), self.input_ty());
+        // The skip before a syntactic rule's first token, for the place of an
+        // error alone.
+        let trivia = if is_lexical || self.ws_empty {
+            quote_spanned! {span=> |_: &mut #input_ty| {} }
+        } else {
+            quote_spanned! {span=>
+                |input: &mut #input_ty| {
+                    let _: ::winnow::Result<(), ::winnow::error::ErrMode<__WgEr>> =
+                        ::winnow_grammar::rt::skip_trivia(#ws, input);
+                }
+            }
+        };
+        let enter = quote_spanned! {span=>
+            if <__WgEr as ::winnow_grammar::Diagnostics>::COUNTS {
+                ::winnow_grammar::rt::depth::enter::<_, _, __WgEr>(#input, #trivia)?;
+            }
+        };
+        let leave = quote_spanned! {span=>
+            if <__WgEr as ::winnow_grammar::Diagnostics>::COUNTS {
+                return ::winnow_grammar::rt::depth::leave(#input, result);
+            }
+        };
+        // Two calls, so that the pass that does not count is the code it is
+        // without `#[depth]`: a result named for both cost it two
+        // instructions a rule.
+        let fast_body = quote_spanned! {span=>
+            if <__WgEr as ::winnow_grammar::Diagnostics>::COUNTS {
+                let result = body(#input);
+                return ::winnow_grammar::rt::depth::leave(#input, result);
+            }
+            return body(#input);
+        };
+        (enter, leave, fast_body)
     }
 
     /// The body of the public `parse_<rule>()`: the entry point running the
@@ -314,7 +421,26 @@ impl<'a> Codegen<'a> {
         let fast_err =
             quote_spanned! {span=> ::winnow::error::ErrMode<::winnow::error::EmptyError> };
         let slow_err = quote_spanned! {span=> ::winnow::error::ErrMode<#err_type> };
-        let pass = |err: &TokenStream| {
+        let limited = self.limited.get();
+        let super::Passes {
+            fast: fast_rule,
+            slow: slow_rule,
+            ..
+        } = self.passes();
+        let pass = |err: &TokenStream, rule_err: &TokenStream| {
+            if limited {
+                return quote! {
+                    |input: &mut #input_ty| -> ::winnow::Result<#ret_type, #err> {
+                        ::winnow_grammar::rt::depth::restart(input);
+                        #ws_before
+                        let result: ::winnow::Result<#ret_type, ::winnow::error::ErrMode<#rule_err>> =
+                            #inner_fn_name(input, #(#arg_names),*);
+                        let result = result.map_err(|e| e.map(|e| e.0))?;
+                        #ws_after
+                        ::core::result::Result::Ok(result)
+                    }
+                };
+            }
             quote! {
                 |input: &mut #input_ty| -> ::winnow::Result<#ret_type, #err> {
                     #ws_before
@@ -325,8 +451,8 @@ impl<'a> Codegen<'a> {
                 }
             }
         };
-        let fast = pass(&fast_err);
-        let slow = pass(&slow_err);
+        let fast = pass(&fast_err, &fast_rule);
+        let slow = pass(&slow_err, &slow_rule);
         // A `par_fold` rule replays from the item the fast pass stopped in.
         let entry = if is_par_fold {
             quote_spanned! {span=> ::winnow_grammar::rt::entry_framed }
@@ -340,10 +466,22 @@ impl<'a> Codegen<'a> {
         } else {
             quote! {}
         };
+        let limit = if limited {
+            let depth = format_ident!("__wg_depth", span = span);
+            quote! {
+                ::winnow_grammar::rt::depth::limit(
+                    ::winnow_grammar::Ctx::cx_mut(&mut input.state),
+                    #depth,
+                );
+            }
+        } else {
+            quote! {}
+        };
 
         quote! {
             move |input: &mut #input_ty| -> ::winnow::Result<#ret_type, #err_type> {
                 #forget
+                #limit
                 #entry(input, #fast, #slow)
             }
         }
@@ -362,8 +500,6 @@ impl<'a> Codegen<'a> {
     ///   the `rayon` feature the pieces run in parallel, without it in
     ///   sequence - same cut, same answer.
     fn generate_frame_fns(&self, rule: &Rule) -> TokenStream {
-        // A piece holds its own context, made by `new_context`.
-        let input_ty = self.held_input_ty();
         let rts = self.rts();
         // What the entry points take: `&str`, or `&[u8]` under `input bytes;`.
         let slice = if self.is_bytes() {
@@ -371,7 +507,6 @@ impl<'a> Codegen<'a> {
         } else {
             quote! { str }
         };
-        let state_bound = self.state_bound();
         let span = Span::mixed_site();
         let rule_name_str = rule.name.to_string();
         let vis = &rule.vis;
@@ -409,20 +544,17 @@ impl<'a> Codegen<'a> {
         let driver = match merge {
             Some(m) => {
                 let merge_fn = format_ident!("merge_{}", rule.name, span = span);
-                let pieces_fn = format_ident!("parse_{}_pieces", rule.name, span = span);
-                let pieces_with_fn = format_ident!("parse_{}_pieces_with", rule.name, span = span);
                 let inner_fn = format_ident!("parse_{}_inner", rule.name, span = span);
                 let ret_type = &rule.return_type;
-                let reader = if borrows_input(&quote! { #ret_type }) {
-                    // A block lives for one step; a result that borrows it
-                    // cannot outlive it (ADR 27 §1).
-                    quote! {}
+                let pieces = self.generate_pieces_fns(rule, &boundary, &inner_fn, &merge_fn);
+                let limited = if super::has_depth(rule) {
+                    self.with_limit(|| {
+                        self.generate_pieces_fns(rule, &boundary, &inner_fn, &merge_fn)
+                    })
                 } else {
-                    self.generate_reader_fns(rule, &boundary, &inner_fn, &merge_fn)
+                    quote! {}
                 };
                 quote_spanned! {span=>
-                    #reader
-
                     /// The merge given to `par_fold`: combines the results of
                     /// two pieces.
                     #[allow(dead_code)]
@@ -431,64 +563,8 @@ impl<'a> Codegen<'a> {
                         merge(a, b)
                     }
 
-                    /// Parses `input` in pieces and merges: the cut is
-                    /// `frames_…`, the per-piece parser the rule's own (fast
-                    /// pass, then the diagnosing replay from the failing item -
-                    /// ADR 17), the merge `merge_…`. A piece's error is
-                    /// reported at its offset in `input`.
-                    ///
-                    /// Every piece parses with a clone of `context`, so the
-                    /// interner inside it is *shared* - symbols from two
-                    /// pieces mean the same thing, which is what ADR 14 asks
-                    /// for and what nothing used to do. A `user_state` that
-                    /// must start empty per piece instead of being copied
-                    /// wants `parse_…_pieces_with` - ADR 19.
-                    #[allow(dead_code)]
-                    #vis fn #pieces_fn<'a, __WgS: ::std::fmt::Debug + Clone #state_bound>(
-                        input: &'a #slice,
-                        context: &::winnow_grammar::ParseContext<__WgS>,
-                        how: ::winnow_grammar::rt::Parallelism,
-                    ) -> ::core::result::Result<#ret_type, ::winnow_grammar::ParseError>
-                    where
-                        __WgS: ::std::fmt::Debug + Clone + Sync,
-                        #ret_type: Send,
-                    {
-                        #pieces_with_fn(input, || context.clone(), how)
-                    }
-
-                    /// [`#pieces_fn`] with a context *built* per piece rather
-                    /// than cloned: for a `user_state` that has to start empty
-                    /// in every piece - a table whose slots are the piece's
-                    /// own, an accumulator that must not be copied.
-                    ///
-                    /// The closure is where an interner is shared, by cloning
-                    /// one into each context; a closure that builds a fresh
-                    /// interner gives every piece its own numbering, and
-                    /// symbols from two pieces are then not comparable.
-                    #[allow(dead_code)]
-                    #vis fn #pieces_with_fn<'a, __WgS: ::std::fmt::Debug + Clone #state_bound>(
-                        input: &'a #slice,
-                        new_context: impl Fn() -> ::winnow_grammar::ParseContext<__WgS> + Sync,
-                        how: ::winnow_grammar::rt::Parallelism,
-                    ) -> ::core::result::Result<#ret_type, ::winnow_grammar::ParseError>
-                    where
-                        __WgS: ::std::fmt::Debug + Clone,
-                        #ret_type: Send,
-                    {
-                        ::winnow_grammar::rt::fold_pieces(
-                            input,
-                            #boundary,
-                            how,
-                            new_context,
-                            |piece: &mut #input_ty| -> ::winnow::Result<#ret_type, ::winnow::error::ErrMode<::winnow::error::EmptyError>> {
-                                #inner_fn(piece)
-                            },
-                            |piece: &mut #input_ty| -> ::winnow::Result<#ret_type, ::winnow::error::ErrMode<::winnow_grammar::ParseError>> {
-                                #inner_fn(piece)
-                            },
-                            #merge_fn,
-                        )
-                    }
+                    #pieces
+                    #limited
                 }
             }
             None => quote! {},
@@ -498,6 +574,140 @@ impl<'a> Codegen<'a> {
             #frames
             #driver
         }
+    }
+
+    /// `parse_<rule>_pieces`, `parse_<rule>_pieces_with` and the readers of a
+    /// `par_fold` rule.
+    fn generate_pieces_fns(
+        &self,
+        rule: &Rule,
+        boundary: &str,
+        inner_fn: &proc_macro2::Ident,
+        merge_fn: &proc_macro2::Ident,
+    ) -> TokenStream {
+        // A piece holds its own context, made by `new_context`.
+        let input_ty = self.held_input_ty();
+        let slice = if self.is_bytes() {
+            quote! { [u8] }
+        } else {
+            quote! { str }
+        };
+        let state_bound = self.state_bound();
+        let span = Span::mixed_site();
+        let vis = &rule.vis;
+        let pieces_fn = self.entry_name(format!("parse_{}_pieces", rule.name));
+        let pieces_with_fn = self.entry_name(format!("parse_{}_pieces_with", rule.name));
+        let ret_type = &rule.return_type;
+        let super::Limit {
+            limit_param,
+            limit_arg,
+            ..
+        } = self.limit();
+        let new_piece = self.new_piece();
+        let (fast_pass, slow_pass) = self.piece_passes(inner_fn);
+        let reader = if borrows_input(&quote! { #ret_type }) {
+            // A block lives for one step; a result that borrows it
+            // cannot outlive it (ADR 27 §1).
+            quote! {}
+        } else {
+            self.generate_reader_fns(rule, boundary, inner_fn, merge_fn)
+        };
+        quote_spanned! {span=>
+            #reader
+
+            /// Parses `input` in pieces and merges: the cut is
+            /// `frames_…`, the per-piece parser the rule's own (fast
+            /// pass, then the diagnosing replay from the failing item -
+            /// ADR 17), the merge `merge_…`. A piece's error is
+            /// reported at its offset in `input`.
+            ///
+            /// Every piece parses with a clone of `context`, so the
+            /// interner inside it is *shared* - symbols from two
+            /// pieces mean the same thing, which is what ADR 14 asks
+            /// for and what nothing used to do. A `user_state` that
+            /// must start empty per piece instead of being copied
+            /// wants `parse_…_pieces_with` - ADR 19.
+            #[allow(dead_code)]
+            #vis fn #pieces_fn<'a, __WgS: ::std::fmt::Debug + Clone #state_bound>(
+                input: &'a #slice,
+                context: &::winnow_grammar::ParseContext<__WgS>,
+                #limit_param
+                how: ::winnow_grammar::rt::Parallelism,
+            ) -> ::core::result::Result<#ret_type, ::winnow_grammar::ParseError>
+            where
+                __WgS: ::std::fmt::Debug + Clone + Sync,
+                #ret_type: Send,
+            {
+                #pieces_with_fn(input, || context.clone(), #limit_arg how)
+            }
+
+            /// [`#pieces_fn`] with a context *built* per piece rather
+            /// than cloned: for a `user_state` that has to start empty
+            /// in every piece - a table whose slots are the piece's
+            /// own, an accumulator that must not be copied.
+            ///
+            /// The closure is where an interner is shared, by cloning
+            /// one into each context; a closure that builds a fresh
+            /// interner gives every piece its own numbering, and
+            /// symbols from two pieces are then not comparable.
+            #[allow(dead_code)]
+            #vis fn #pieces_with_fn<'a, __WgS: ::std::fmt::Debug + Clone #state_bound>(
+                input: &'a #slice,
+                new_context: impl Fn() -> ::winnow_grammar::ParseContext<__WgS> + Sync,
+                #limit_param
+                how: ::winnow_grammar::rt::Parallelism,
+            ) -> ::core::result::Result<#ret_type, ::winnow_grammar::ParseError>
+            where
+                __WgS: ::std::fmt::Debug + Clone,
+                #ret_type: Send,
+            {
+                ::winnow_grammar::rt::fold_pieces(
+                    input,
+                    #boundary,
+                    how,
+                    #new_piece,
+                    |piece: &mut #input_ty| -> ::winnow::Result<#ret_type, ::winnow::error::ErrMode<::winnow::error::EmptyError>> {
+                        #fast_pass
+                    },
+                    |piece: &mut #input_ty| -> ::winnow::Result<#ret_type, ::winnow::error::ErrMode<::winnow_grammar::ParseError>> {
+                        #slow_pass
+                    },
+                    #merge_fn,
+                )
+            }
+        }
+    }
+
+    /// What makes a piece's context from `new_context`: with a limit, one that
+    /// has it.
+    fn new_piece(&self) -> TokenStream {
+        if !self.limited.get() {
+            return quote_spanned! {Span::mixed_site()=> new_context };
+        }
+        quote_spanned! {Span::mixed_site()=>
+            || {
+                let mut context = new_context();
+                ::winnow_grammar::rt::depth::limit(&mut context, __wg_depth);
+                context
+            }
+        }
+    }
+
+    /// The bodies of a piece's fast and diagnosing pass over `piece`.
+    fn piece_passes(&self, inner_fn: &proc_macro2::Ident) -> (TokenStream, TokenStream) {
+        if !self.limited.get() {
+            let plain = quote_spanned! {Span::mixed_site()=> #inner_fn(piece) };
+            return (plain.clone(), plain);
+        }
+        let super::Passes { fast, slow, .. } = self.passes();
+        let of = |e: TokenStream| {
+            quote_spanned! {Span::mixed_site()=>
+                ::winnow_grammar::rt::depth::restart(piece);
+                let result: ::winnow::Result<_, ::winnow::error::ErrMode<#e>> = #inner_fn(piece);
+                result.map_err(|e| e.map(|e| e.0))
+            }
+        };
+        (of(fast), of(slow))
     }
 
     /// `parse_<rule>_reader` and `parse_<rule>_reader_with` on a `par_fold`
@@ -522,8 +732,15 @@ impl<'a> Codegen<'a> {
         let state_bound = self.state_bound();
         let vis = &rule.vis;
         let ret_type = &rule.return_type;
-        let reader_fn = format_ident!("parse_{}_reader", rule.name, span = span);
-        let reader_with_fn = format_ident!("parse_{}_reader_with", rule.name, span = span);
+        let reader_fn = self.entry_name(format!("parse_{}_reader", rule.name));
+        let reader_with_fn = self.entry_name(format!("parse_{}_reader_with", rule.name));
+        let super::Limit {
+            limit_param,
+            limit_arg,
+            ..
+        } = self.limit();
+        let new_piece = self.new_piece();
+        let (fast_pass, slow_pass) = self.piece_passes(inner_fn);
         let view = if self.is_bytes() {
             quote! {}
         } else {
@@ -541,6 +758,7 @@ impl<'a> Codegen<'a> {
             #vis fn #reader_fn<__WgS: ::std::fmt::Debug + Clone #state_bound>(
                 reader: impl ::std::io::Read,
                 context: &::winnow_grammar::ParseContext<__WgS>,
+                #limit_param
                 how: ::winnow_grammar::rt::Parallelism,
                 reading: ::winnow_grammar::rt::Reading,
             ) -> ::core::result::Result<#ret_type, ::winnow_grammar::ParseError>
@@ -548,7 +766,7 @@ impl<'a> Codegen<'a> {
                 __WgS: ::std::fmt::Debug + Clone + Sync,
                 #ret_type: Send,
             {
-                #reader_with_fn(reader, || context.clone(), how, reading)
+                #reader_with_fn(reader, || context.clone(), #limit_arg how, reading)
             }
 
             /// [`#reader_fn`] with a context *built* per piece rather than
@@ -557,6 +775,7 @@ impl<'a> Codegen<'a> {
             #vis fn #reader_with_fn<__WgS: ::std::fmt::Debug + Clone #state_bound>(
                 reader: impl ::std::io::Read,
                 new_context: impl Fn() -> ::winnow_grammar::ParseContext<__WgS> + Sync,
+                #limit_param
                 how: ::winnow_grammar::rt::Parallelism,
                 reading: ::winnow_grammar::rt::Reading,
             ) -> ::core::result::Result<#ret_type, ::winnow_grammar::ParseError>
@@ -578,12 +797,12 @@ impl<'a> Codegen<'a> {
                             block,
                             #boundary,
                             how,
-                            &new_context,
+                            &#new_piece,
                             |piece: &mut #input_ty_elided| -> ::winnow::Result<#ret_type, ::winnow::error::ErrMode<::winnow::error::EmptyError>> {
-                                #inner_fn(piece)
+                                #fast_pass
                             },
                             |piece: &mut #input_ty_elided| -> ::winnow::Result<#ret_type, ::winnow::error::ErrMode<::winnow_grammar::ParseError>> {
-                                #inner_fn(piece)
+                                #slow_pass
                             },
                             #merge_fn,
                         )

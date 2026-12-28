@@ -169,7 +169,7 @@ pub fn validate<B: Backend>(grammar: &GrammarDefinition) -> syn::Result<Validate
 /// `doc` is forwarded to the generated parser. Anything else is a mistake:
 /// nothing in the generator would look at it, so accepting it silently turns a
 /// typo (`#[frmae(boundary = "\n")]`) into a rule that quietly is not a frame.
-const RULE_ATTRS: &[&str] = &["frame", "stream", "doc"];
+const RULE_ATTRS: &[&str] = &["frame", "stream", "depth", "doc"];
 
 fn validate_attributes(grammar: &GrammarDefinition) -> syn::Result<()> {
     let check = |attrs: &[syn::Attribute], what: &str| -> syn::Result<()> {
@@ -187,7 +187,7 @@ fn validate_attributes(grammar: &GrammarDefinition) -> syn::Result<()> {
             return Err(syn::Error::new(
                 attr.path().span(),
                 format!(
-                    "unknown attribute `{name}` on {what}; a rule takes `#[frame(…)]`, `#[stream]` and doc comments, \
+                    "unknown attribute `{name}` on {what}; a rule takes `#[frame(…)]`, `#[stream]`, `#[depth]` and doc comments, \
                      and nothing else here reads an attribute"
                 ),
             ));
@@ -196,9 +196,51 @@ fn validate_attributes(grammar: &GrammarDefinition) -> syn::Result<()> {
     };
     for rule in &grammar.rules {
         check(&rule.attrs, &format!("rule `{}`", rule.name))?;
+        check_depth(rule)?;
     }
     for er in &grammar.extern_rules {
         check(&er.attrs, &format!("extern rule `{}`", er.name))?;
+        if let Some(attr) = er.attrs.iter().find(|a| a.path().is_ident("depth")) {
+            return Err(syn::Error::new(
+                attr.span(),
+                format!(
+                    "`#[depth]` on extern rule `{}`: an extern rule has no entry of its own to take a limit",
+                    er.name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `#[depth]` asks for more entry points of a rule, and the limit is theirs to
+/// take: it has no argument, and a template, which has no entry, cannot have it.
+fn check_depth(rule: &Rule) -> syn::Result<()> {
+    let Some(attr) = rule.attrs.iter().find(|a| a.path().is_ident("depth")) else {
+        return Ok(());
+    };
+    if attr.meta.require_path_only().is_err() {
+        return Err(syn::Error::new(
+            attr.span(),
+            format!(
+                "`#[depth]` on rule `{0}` takes no argument: the limit is given to `parse_{0}_depth` at each parse",
+                rule.name
+            ),
+        ));
+    }
+    let template = rule.params.iter().any(|p| match &p.ty {
+        None => true,
+        Some(syn::Type::Path(t)) => t.path.segments.last().is_some_and(|s| s.ident == "Rule"),
+        Some(_) => false,
+    });
+    if template {
+        return Err(syn::Error::new(
+            attr.span(),
+            format!(
+                "`#[depth]` on rule `{}`: a rule with a parser parameter is a template, which has no entry of its own to take a limit",
+                rule.name
+            ),
+        ));
     }
     Ok(())
 }

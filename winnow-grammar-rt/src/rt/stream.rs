@@ -485,6 +485,21 @@ impl From<ErrMode<EmptyError>> for Fail {
     }
 }
 
+/// A step of a parse with a limit on how deep it nests fails as any other.
+/// Written out per error type: over any `E`, the search for what `Fail` is
+/// made from would not end.
+macro_rules! fail_from_nested {
+    ($($e:ty),*) => {$(
+        impl From<ErrMode<crate::error::Nested<$e>>> for Fail {
+            #[inline(always)]
+            fn from(e: ErrMode<crate::error::Nested<$e>>) -> Self {
+                e.map(|e| e.0).into()
+            }
+        }
+    )*};
+}
+fail_from_nested!(winnow::error::EmptyError, EdgeEmpty, ParseError);
+
 impl From<ErrMode<ParseError>> for Fail {
     fn from(e: ErrMode<ParseError>) -> Self {
         match e {

@@ -29,6 +29,35 @@ use winnow_grammar_model::stream::{StreamPath, Streams};
 /// Previously only the first form counted as a template. The second went down
 /// the path for runtime parameters, whose inner function names the parameter
 /// `item_wrapper` while the body says `item` - hence ``cannot find value `item` ``.
+/// Whether the rule asks for the entries that take a limit on how deep the
+/// input nests: `#[depth]`.
+pub(crate) fn has_depth(rule: &winnow_grammar_model::model::Rule) -> bool {
+    rule.attrs.iter().any(|a| a.path().is_ident("depth"))
+}
+
+/// The error types the passes of an entry instantiate the rules with, and
+/// what each attempt does first.
+pub(crate) struct Passes {
+    /// The fast pass (`EmptyError`).
+    pub fast: TokenStream,
+    /// The fast pass of the tracked copy (`rt::stream::EdgeEmpty`).
+    pub edge: TokenStream,
+    /// The diagnosing pass (`ParseError`).
+    pub slow: TokenStream,
+    /// Nothing, or `rt::depth::restart` where levels are counted.
+    pub restart: TokenStream,
+}
+
+/// How an entry takes its limit on how deep the input nests.
+pub(crate) struct Limit {
+    /// Sets it in the entry's `context`.
+    pub limit: TokenStream,
+    /// The entry's parameter, after its `context`.
+    pub limit_param: TokenStream,
+    /// The same handed on.
+    pub limit_arg: TokenStream,
+}
+
 pub(crate) fn is_template(rule: &winnow_grammar_model::model::Rule) -> bool {
     rule.params.iter().any(|p| match &p.ty {
         None => true,
@@ -185,6 +214,14 @@ pub struct Codegen<'a> {
     /// `parse_<rule>_reader_each_async` is generated: every step is called
     /// again after the read it stopped for is awaited (`Stream::refill`).
     pub async_body: std::cell::Cell<bool>,
+    /// Set while the entries that take a limit on how deep the input nests
+    /// are generated (`parse_<rule>_…_depth` of a `#[depth]` rule): their
+    /// passes run the rules over [`Nested`](::winnow_grammar::Nested) errors.
+    pub limited: std::cell::Cell<bool>,
+    /// The rules that count a level each time they are entered, in a grammar
+    /// with a `#[depth]` rule (`frame::nesting_rules`); none in any other,
+    /// whose rules are generated without a count.
+    pub nesting_rules: HashSet<String>,
     /// The rule whose code is being generated, for the items its context
     /// takes ([`Self::emits_bound`]): set by `generate_rule`, and to `WS`
     /// for the grammar's whitespace parser.
@@ -520,6 +557,61 @@ impl Codegen<'_> {
         }
     }
 
+    /// The error types of the entry being generated: the plain ones, or under
+    /// `limited` the ones that count levels.
+    pub(crate) fn passes(&self) -> Passes {
+        let span = Span::mixed_site();
+        let limited = self.limited.get();
+        let of = |e: TokenStream| {
+            if limited {
+                quote_spanned! {span=> ::winnow_grammar::Nested<#e> }
+            } else {
+                e
+            }
+        };
+        Passes {
+            fast: of(quote_spanned! {span=> ::winnow::error::EmptyError }),
+            edge: of(quote_spanned! {span=> ::winnow_grammar::rt::stream::EdgeEmpty }),
+            slow: of(quote_spanned! {span=> ::winnow_grammar::ParseError }),
+            restart: if limited {
+                quote_spanned! {span=> ::winnow_grammar::rt::depth::restart(input); }
+            } else {
+                quote! {}
+            },
+        }
+    }
+
+    /// `name`, or under `limited` the entry's name beside it.
+    pub(crate) fn entry_name(&self, name: String) -> syn::Ident {
+        let suffix = if self.limited.get() { "_depth" } else { "" };
+        syn::Ident::new(&format!("{name}{suffix}"), Span::mixed_site())
+    }
+
+    /// The limit of the entry being generated; nothing unless `limited`.
+    pub(crate) fn limit(&self) -> Limit {
+        if !self.limited.get() {
+            return Limit {
+                limit: quote! {},
+                limit_param: quote! {},
+                limit_arg: quote! {},
+            };
+        }
+        let span = Span::mixed_site();
+        Limit {
+            limit: quote_spanned! {span=> ::winnow_grammar::rt::depth::limit(context, __wg_depth); },
+            limit_param: quote_spanned! {span=> __wg_depth: usize, },
+            limit_arg: quote_spanned! {span=> __wg_depth, },
+        }
+    }
+
+    /// Generates with `limited` set.
+    pub(crate) fn with_limit<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.limited.set(true);
+        let r = f();
+        self.limited.set(false);
+        r
+    }
+
     /// Where the runtime helpers that yield what they matched live:
     /// `rt` for text, `rt::bytes` for a byte grammar. The helpers that only
     /// step and record are shared and stay `rt::…`.
@@ -568,6 +660,12 @@ impl<'a> Codegen<'a> {
             held_body: std::cell::Cell::new(false),
             shelf_body: std::cell::Cell::new(false),
             async_body: std::cell::Cell::new(false),
+            limited: std::cell::Cell::new(false),
+            nesting_rules: if grammar.rules.iter().any(has_depth) {
+                winnow_grammar_model::frame::nesting_rules(grammar)
+            } else {
+                HashSet::new()
+            },
             current_rule: RefCell::new(String::new()),
             emit_bounds: std::cell::OnceCell::new(),
             shelve_rules: std::cell::OnceCell::new(),

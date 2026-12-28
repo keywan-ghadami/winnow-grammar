@@ -1,17 +1,29 @@
-error: unknown attribute `frmae` on rule `ROW`; a rule takes `#[frame(…)]`, `#[stream]` and doc comments, and nothing else here reads an attribute
+error: unknown attribute `frmae` on rule `ROW`; a rule takes `#[frame(…)]`, `#[stream]`, `#[depth]` and doc comments, and nothing else here reads an attribute
  --> tests/ui/attrs.rs:8:11
   |
 8 |         #[frmae(boundary = "\n")]
   |           ^^^^^
 
-error: unknown attribute `allow` on rule `A`; a rule takes `#[frame(…)]`, `#[stream]` and doc comments, and nothing else here reads an attribute
+error: unknown attribute `allow` on rule `A`; a rule takes `#[frame(…)]`, `#[stream]`, `#[depth]` and doc comments, and nothing else here reads an attribute
   --> tests/ui/attrs.rs:15:11
    |
 15 |         #[allow(dead_code)]
    |           ^^^^^
 
-error: unknown attribute `frmae` on extern rule `outside`; a rule takes `#[frame(…)]`, `#[stream]` and doc comments, and nothing else here reads an attribute
+error: unknown attribute `frmae` on extern rule `outside`; a rule takes `#[frame(…)]`, `#[stream]`, `#[depth]` and doc comments, and nothing else here reads an attribute
   --> tests/ui/attrs.rs:24:11
    |
 24 |         #[frmae(boundary = "\n")]
    |           ^^^^^
+
+error: `#[depth]` on rule `C` takes no argument: the limit is given to `parse_C_depth` at each parse
+  --> tests/ui/attrs.rs:34:9
+   |
+34 |         #[depth(64)]
+   |         ^
+
+error: `#[depth]` on rule `TWICE`: a rule with a parser parameter is a template, which has no entry of its own to take a limit
+  --> tests/ui/attrs.rs:43:9
+   |
+43 |         #[depth]
+   |         ^
